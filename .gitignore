@@ -1,0 +1,5 @@
+/target/
+/dist/
+*.yuzb
+/docs/
+/.local/

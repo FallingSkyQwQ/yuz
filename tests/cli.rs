@@ -1,0 +1,147 @@
+use std::{
+    path::PathBuf,
+    process::{Command, Output},
+    sync::atomic::{AtomicUsize, Ordering},
+};
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+fn dir() -> PathBuf {
+    let d = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target/cli-new")
+        .join(format!(
+            "{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+fn tool(d: &PathBuf, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_yuz"))
+        .current_dir(d)
+        .args(args)
+        .output()
+        .unwrap()
+}
+fn ok(o: &Output) {
+    assert!(
+        o.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+}
+#[test]
+fn source_bytecode_and_standalone_agree() {
+    let d = dir();
+    std::fs::write(d.join("main.yuz"),"use std.io;func sum(n int) int{var s=0;for i in 0..n{s+=i;}return s;}func main(){io.println(sum(5));}").unwrap();
+    let source = tool(&d, &["run", "main.yuz"]);
+    ok(&source);
+    assert_eq!(source.stdout, b"10\n");
+    ok(&tool(&d, &["build", "main.yuz", "-o", "app.yuzb"]));
+    let p = tool(&d, &["run", "app.yuzb", "--engine", "vm"]);
+    ok(&p);
+    assert_eq!(p.stdout, source.stdout);
+    let exe = if cfg!(windows) { "app.exe" } else { "app" };
+    ok(&tool(
+        &d,
+        &[
+            "build",
+            "main.yuz",
+            "--standalone",
+            "--experimental-interpreter-only",
+            "-o",
+            exe,
+        ],
+    ));
+    let isolated = dir();
+    let o = Command::new(d.join(exe))
+        .current_dir(isolated)
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    ok(&o);
+    assert_eq!(o.stdout, source.stdout);
+}
+#[test]
+fn embedded_resources_and_business_error_exit() {
+    let d = dir();
+    std::fs::create_dir(d.join("src")).unwrap();
+    std::fs::write(
+        d.join("yuz.toml"),
+        "[package]\nname='app'\n[resources]\nmessage='message.txt'\n",
+    )
+    .unwrap();
+    std::fs::write(d.join("message.txt"), "embedded").unwrap();
+    std::fs::write(d.join("src/main.yuz"),"use std.io;use std.resource;func main() throws{io.println(try resource.readText(\"message\"));}").unwrap();
+    let exe = if cfg!(windows) {
+        "resource.exe"
+    } else {
+        "resource"
+    };
+    ok(&tool(
+        &d,
+        &[
+            "build",
+            "--standalone",
+            "--experimental-interpreter-only",
+            "-o",
+            exe,
+        ],
+    ));
+    let o = Command::new(d.join(exe))
+        .current_dir(dir())
+        .output()
+        .unwrap();
+    ok(&o);
+    assert_eq!(o.stdout, b"embedded\n");
+    std::fs::write(
+        d.join("bad.yuz"),
+        "func main() throws{throw Error(\"failed\");}",
+    )
+    .unwrap();
+    let o = tool(&d, &["run", "bad.yuz"]);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("failed"));
+}
+#[test]
+fn build_rejects_invalid_source_and_overwrites() {
+    let d = dir();
+    let text = "func main(){const x=1;x=2;}";
+    std::fs::write(d.join("bad.yuz"), text).unwrap();
+    assert!(
+        !tool(&d, &["build", "bad.yuz", "-o", "bad.yuzb"])
+            .status
+            .success()
+    );
+    assert!(!d.join("bad.yuzb").exists());
+    std::fs::write(d.join("main.yuz"), "func main(){}").unwrap();
+    assert!(
+        !tool(&d, &["build", "main.yuz", "-o", "main.yuz"])
+            .status
+            .success()
+    );
+    assert_eq!(
+        std::fs::read_to_string(d.join("main.yuz")).unwrap(),
+        "func main(){}"
+    );
+    assert!(
+        !tool(&d, &["build", "main.yuz", "--standalone"])
+            .status
+            .success()
+    );
+}
+#[test]
+fn tests_and_concise_version() {
+    let d = dir();
+    std::fs::write(
+        d.join("tests.yuz"),
+        "func test_a(){assert(true);}func test_b(){assert_eq(2+2,4);}",
+    )
+    .unwrap();
+    let o = tool(&d, &["test", "tests.yuz"]);
+    ok(&o);
+    assert!(String::from_utf8_lossy(&o.stdout).contains("2 passed"));
+    let version = tool(&d, &["--version"]);
+    ok(&version);
+    assert_eq!(String::from_utf8_lossy(&version.stdout).trim(), "yuz 0.2.0");
+}

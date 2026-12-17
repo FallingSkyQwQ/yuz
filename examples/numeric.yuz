@@ -1,0 +1,13 @@
+use std.io;
+
+func sum(n int) int {
+    var total = 0;
+    for index in 0..n {
+        total += index;
+    }
+    return total;
+}
+
+func main() {
+    io.println(sum(1000));
+}

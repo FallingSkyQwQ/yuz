@@ -1,0 +1,6 @@
+use std.io;
+use app.config.answer;
+
+func main() {
+    io.println(answer());
+}

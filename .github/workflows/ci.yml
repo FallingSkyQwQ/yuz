@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - name: Linux x64
+            os: ubuntu-latest
+            suffix: ''
+            artifact: yuz-linux-x64
+          - name: Windows x64
+            os: windows-latest
+            suffix: '.exe'
+            artifact: yuz-windows-x64
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          toolchain: '1.99.1'
+      - name: Cache build dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-rust-1.99.1-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.cargo/config.toml') }}
+      - name: Test
+        run: cargo test --locked -- --test-threads=1
+      - name: Build release runtime
+        run: cargo build --locked --release
+      - name: Package experimental single-file program
+        env:
+          EXE_SUFFIX: ${{ matrix.suffix }}
+        run: |
+          mkdir -p dist
+          cp "target/release/yuz${EXE_SUFFIX}" "dist/yuz${EXE_SUFFIX}"
+          "target/release/yuz${EXE_SUFFIX}" build examples/hello.yuz --standalone --experimental-interpreter-only --release -o "dist/hello${EXE_SUFFIX}"
+          actual="$("dist/hello${EXE_SUFFIX}")"
+          test "$actual" = '10'
+      - name: Upload runtime and example
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14

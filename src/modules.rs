@@ -1,0 +1,882 @@
+//! File-based own-package linking into the existing flat AST/runtime namespace.
+//! No source concatenation, global imports, or AST changes are involved.
+use crate::ast::*;
+use crate::parser;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+const MAX_MODULES: usize = 256;
+const MAX_IMPORT_DEPTH: usize = 32;
+type ModuleId = Vec<String>;
+type Result<T> = std::result::Result<T, String>;
+
+/// Load own-package modules, resolve lexically scoped aliases, and flatten names.
+/// Standard imports are retained with unique internal aliases; their references
+/// are rewritten to canonical `std::...` paths before scopes are flattened.
+pub fn load(
+    source: &str,
+    source_name: &str,
+    src_root: &Path,
+    package_name: &str,
+) -> Result<Program> {
+    if !identifier(package_name) || package_name == "std" {
+        return Err(format!(
+            "{source_name}: error: invalid or reserved package name {package_name:?}"
+        ));
+    }
+    let root = src_root.canonicalize().map_err(|e| {
+        format!(
+            "{source_name}: error: cannot resolve source root {}: {e}",
+            src_root.display()
+        )
+    })?;
+    if !root.is_dir() {
+        return Err(format!(
+            "{source_name}: error: source root is not a directory: {}",
+            root.display()
+        ));
+    }
+    let program = parser::parse(source).map_err(|e| e.render(source_name, source))?;
+    let module = Module::new(vec![], source_name.into(), source.into(), program)?;
+    let mut loader = Loader {
+        root,
+        package: package_name.into(),
+        modules: BTreeMap::from([(vec![], module)]),
+        files: BTreeMap::new(),
+        states: BTreeMap::new(),
+        stack: vec![],
+        std_imports: BTreeMap::new(),
+    };
+    // An import of the actual entry file must not silently duplicate root globals.
+    if let Ok(file) = Path::new(source_name).canonicalize() {
+        if file.starts_with(&loader.root) {
+            loader.files.insert(file, vec![]);
+        }
+    }
+    loader.visit(&vec![])?;
+    loader.finish()
+}
+
+fn identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(|c| c == '_' || c.is_alphabetic())
+        && chars.all(|c| c == '_' || c.is_alphanumeric())
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeclKind {
+    Function,
+    Struct,
+    Enum,
+    Interface,
+}
+#[derive(Clone)]
+struct Module {
+    id: ModuleId,
+    source_name: String,
+    source: String,
+    program: Program,
+    symbols: BTreeMap<String, DeclKind>,
+}
+impl Module {
+    fn new(id: ModuleId, source_name: String, source: String, program: Program) -> Result<Self> {
+        let mut symbols = BTreeMap::new();
+        for item in &program.items {
+            if let Some((name, kind, span)) = declaration(item) {
+                if symbols.insert(name.into(), kind).is_some() {
+                    return Err(Diagnostic::new(
+                        format!("duplicate declaration '{name}' in module"),
+                        span,
+                    )
+                    .render(&source_name, &source));
+                }
+            }
+        }
+        Ok(Self {
+            id,
+            source_name,
+            source,
+            program,
+            symbols,
+        })
+    }
+    fn error(&self, span: Span, message: impl Into<String>) -> String {
+        Diagnostic::new(message, span).render(&self.source_name, &self.source)
+    }
+}
+fn declaration(item: &Item) -> Option<(&str, DeclKind, Span)> {
+    Some(match item {
+        Item::Function(f) => (&f.name, DeclKind::Function, f.span),
+        Item::Struct(s) => (&s.name, DeclKind::Struct, s.span),
+        Item::Enum(e) => (&e.name, DeclKind::Enum, e.span),
+        Item::Interface(i) => (&i.name, DeclKind::Interface, i.span),
+        _ => return None,
+    })
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum State {
+    Visiting,
+    Done,
+}
+struct Located {
+    id: ModuleId,
+    file: Option<PathBuf>,
+    suffix: Vec<String>,
+}
+struct Loader {
+    root: PathBuf,
+    package: String,
+    modules: BTreeMap<ModuleId, Module>,
+    files: BTreeMap<PathBuf, ModuleId>,
+    states: BTreeMap<ModuleId, State>,
+    stack: Vec<ModuleId>,
+    std_imports: BTreeMap<Vec<String>, UseDecl>,
+}
+impl Loader {
+    fn flat(&self, id: &[String], name: &str) -> String {
+        if id.is_empty() {
+            name.into()
+        } else {
+            format!("{}__{}__{name}", self.package, id.join("__"))
+        }
+    }
+    fn label(&self, id: &[String]) -> String {
+        if id.is_empty() {
+            self.package.clone()
+        } else {
+            format!("{}::{}", self.package, id.join("::"))
+        }
+    }
+    fn locate(&self, path: &[String], caller: &Module, span: Span) -> Result<Located> {
+        if path.first() != Some(&self.package) {
+            return Err(caller.error(
+                span,
+                format!(
+                    "foreign package imports are not supported: {}",
+                    path.join("::")
+                ),
+            ));
+        }
+        let parts = &path[1..];
+        if parts.is_empty() {
+            return Ok(Located {
+                id: vec![],
+                file: None,
+                suffix: vec![],
+            });
+        }
+        if parts.iter().any(|p| !identifier(p)) {
+            return Err(caller.error(
+                span,
+                "invalid module path component; paths cannot escape the source root",
+            ));
+        }
+        // Prefer the longest existing file/directory module prefix, not the first.
+        for length in (1..=parts.len()).rev() {
+            let mut base = self.root.clone();
+            for part in &parts[..length] {
+                base.push(part);
+            }
+            // append, rather than replace an extension that a path may contain
+            let leaf = base.with_extension("yuz");
+            let index = base.join("index.yuz");
+            let leaf_exists = leaf.is_file();
+            let index_exists = index.is_file();
+            if leaf_exists && index_exists {
+                return Err(caller.error(
+                    span,
+                    format!(
+                        "ambiguous module '{}': both {} and {} exist",
+                        parts[..length].join("::"),
+                        leaf.display(),
+                        index.display()
+                    ),
+                ));
+            }
+            if leaf_exists || index_exists {
+                let file = if leaf_exists { leaf } else { index };
+                let file = file.canonicalize().map_err(|e| {
+                    caller.error(
+                        span,
+                        format!("cannot resolve module {}: {e}", file.display()),
+                    )
+                })?;
+                if !file.starts_with(&self.root) {
+                    return Err(caller.error(
+                        span,
+                        format!("module path escapes source root: {}", file.display()),
+                    ));
+                }
+                return Ok(Located {
+                    id: parts[..length].to_vec(),
+                    file: Some(file),
+                    suffix: parts[length..].to_vec(),
+                });
+            }
+        }
+        // Root declarations retain their names, including explicit app::main.
+        if self
+            .modules
+            .get(&vec![])
+            .is_some_and(|m| m.symbols.contains_key(&parts[0]))
+        {
+            return Ok(Located {
+                id: vec![],
+                file: None,
+                suffix: parts.to_vec(),
+            });
+        }
+        Err(caller.error(
+            span,
+            format!(
+                "module or declaration not found: {}; searched {} for .yuz/index.yuz modules",
+                path.join("::"),
+                self.root.display()
+            ),
+        ))
+    }
+    fn dependency(
+        &mut self,
+        path: &[String],
+        caller: &Module,
+        span: Span,
+        explicit: bool,
+    ) -> Result<()> {
+        let located = self.locate(path, caller, span)?;
+        if explicit && located.id == caller.id {
+            return Ok(());
+        }
+        if self.states.get(&located.id) == Some(&State::Visiting) {
+            let mut chain: Vec<_> = self.stack.iter().map(|id| self.label(id)).collect();
+            chain.push(self.label(&located.id));
+            return Err(caller.error(span, format!("module import cycle: {}", chain.join(" -> "))));
+        }
+        if !self.modules.contains_key(&located.id) {
+            if self.modules.len() >= MAX_MODULES {
+                return Err(caller.error(span, "module count limit exceeded"));
+            }
+            let Some(file) = located.file else {
+                return Err(caller.error(span, "root module was not registered"));
+            };
+            if let Some(other) = self.files.get(&file) {
+                return Err(caller.error(
+                    span,
+                    format!(
+                        "duplicate module file {} is already loaded as {}; cannot also load as {}",
+                        file.display(),
+                        self.label(other),
+                        self.label(&located.id)
+                    ),
+                ));
+            }
+            let source_name = file.display().to_string();
+            let source = std::fs::read_to_string(&file).map_err(|e| {
+                caller.error(span, format!("cannot read UTF-8 module {source_name}: {e}"))
+            })?;
+            let program = parser::parse(&source).map_err(|e| e.render(&source_name, &source))?;
+            let module = Module::new(located.id.clone(), source_name, source, program)?;
+            self.files.insert(file, located.id.clone());
+            self.modules.insert(located.id.clone(), module);
+        }
+        self.visit(&located.id)?;
+        // Imports of named declarations must resolve, not become wildcard aliases.
+        self.resolve(path, caller, span, true)?;
+        Ok(())
+    }
+    fn visit(&mut self, id: &ModuleId) -> Result<()> {
+        if self.states.get(id) == Some(&State::Done) {
+            return Ok(());
+        }
+        let module = self
+            .modules
+            .get(id)
+            .cloned()
+            .ok_or_else(|| "internal module lookup failed".to_string())?;
+        if self.stack.len() >= MAX_IMPORT_DEPTH {
+            return Err(module.error(Span::default(), "module import nesting limit exceeded"));
+        }
+        self.states.insert(id.clone(), State::Visiting);
+        self.stack.push(id.clone());
+        let mut aliases = BTreeMap::new();
+        for item in &module.program.items {
+            let Item::Use(u) = item else {
+                continue;
+            };
+            let Some(first) = u.path.first() else {
+                return Err(module.error(u.span, "empty use path"));
+            };
+            let alias = u
+                .alias
+                .as_ref()
+                .or_else(|| u.path.last())
+                .cloned()
+                .ok_or_else(|| module.error(u.span, "empty import alias"))?;
+            if aliases.contains_key(&alias) || module.symbols.contains_key(&alias) {
+                return Err(module.error(
+                    u.span,
+                    format!("duplicate import alias or declaration '{alias}'"),
+                ));
+            }
+            if first == "std" {
+                self.std_imports
+                    .entry(u.path.clone())
+                    .and_modify(|old| old.public |= u.public)
+                    .or_insert_with(|| u.clone());
+            } else if first == &self.package {
+                if u.public {
+                    return Err(module.error(
+                        u.span,
+                        "public own-package re-exports are not supported in this module linker",
+                    ));
+                }
+                self.dependency(&u.path, &module, u.span, false)?;
+            } else {
+                return Err(module.error(
+                    u.span,
+                    format!(
+                        "foreign package imports are not supported: {}",
+                        u.path.join("::")
+                    ),
+                ));
+            }
+            aliases.insert(alias, u.path.clone());
+        }
+        // Discovery finishes its AST traversal before following dependencies.
+        // Thus module recursion cannot accumulate nested expression visitor frames.
+        let requests = {
+            let mut discover = Rewriter::new(self, &module, aliases.clone(), true);
+            discover.program(module.program.clone())?;
+            discover.requests
+        };
+        for (path, span) in requests {
+            self.dependency(&path, &module, span, true)?;
+        }
+        let linked =
+            Rewriter::new(self, &module, aliases, false).program(module.program.clone())?;
+        if let Some(stored) = self.modules.get_mut(id) {
+            stored.program = linked;
+        }
+        self.stack.pop();
+        self.states.insert(id.clone(), State::Done);
+        Ok(())
+    }
+    fn resolve(
+        &self,
+        path: &[String],
+        caller: &Module,
+        span: Span,
+        allow_namespace: bool,
+    ) -> Result<Resolved> {
+        let located = self.locate(path, caller, span)?;
+        if located.suffix.is_empty() {
+            if allow_namespace {
+                return Ok(Resolved {
+                    path: path.to_vec(),
+                    kind: None,
+                    suffix: 0,
+                });
+            }
+            return Err(caller.error(
+                span,
+                format!(
+                    "module namespaces are not first-class values or types: {}",
+                    path.join("::")
+                ),
+            ));
+        }
+        let target = self.modules.get(&located.id).ok_or_else(|| {
+            caller.error(
+                span,
+                format!("module was not loaded: {}", self.label(&located.id)),
+            )
+        })?;
+        let name = &located.suffix[0];
+        let kind = target.symbols.get(name).copied().ok_or_else(|| {
+            caller.error(
+                span,
+                format!(
+                    "unknown declaration '{name}' in module {} ({})",
+                    self.label(&located.id),
+                    target.source_name
+                ),
+            )
+        })?;
+        if located.suffix.len() > 1 && matches!(kind, DeclKind::Function | DeclKind::Interface) {
+            return Err(caller.error(
+                span,
+                format!("declaration '{name}' is not a nested namespace"),
+            ));
+        }
+        if located.suffix.len() > 2 {
+            return Err(caller.error(span, "nested associated namespace paths are not supported"));
+        }
+        let mut flat = vec![self.flat(&located.id, name)];
+        flat.extend_from_slice(&located.suffix[1..]);
+        Ok(Resolved {
+            path: flat,
+            kind: Some(kind),
+            suffix: located.suffix.len() - 1,
+        })
+    }
+    fn finish(self) -> Result<Program> {
+        let mut names = BTreeSet::new();
+        let mut items = Vec::new();
+        for module in self.modules.values() {
+            for item in &module.program.items {
+                if let Some((name, _, span)) = declaration(item) {
+                    if !names.insert(name.to_string()) {
+                        return Err(module.error(span, format!("flat namespace collision for '{name}'; module/declaration names containing '__' may collide")));
+                    }
+                }
+                items.push(item.clone());
+            }
+        }
+        let mut imports = Vec::new();
+        let mut next = 0usize;
+        for mut u in self.std_imports.into_values() {
+            loop {
+                let alias = format!("__yuz_std_{next}");
+                next += 1;
+                if names.insert(alias.clone()) {
+                    u.alias = Some(alias);
+                    break;
+                }
+            }
+            imports.push(Item::Use(u));
+        }
+        imports.extend(items);
+        Ok(Program { items: imports })
+    }
+}
+struct Resolved {
+    path: Vec<String>,
+    kind: Option<DeclKind>,
+    suffix: usize,
+}
+struct Rewriter<'a> {
+    loader: &'a Loader,
+    module: &'a Module,
+    aliases: BTreeMap<String, Vec<String>>,
+    locals: Vec<BTreeSet<String>>,
+    generics: BTreeSet<String>,
+    self_type: Option<Type>,
+    discover: bool,
+    requests: Vec<(Vec<String>, Span)>,
+}
+impl<'a> Rewriter<'a> {
+    fn new(
+        loader: &'a Loader,
+        module: &'a Module,
+        aliases: BTreeMap<String, Vec<String>>,
+        discover: bool,
+    ) -> Self {
+        Self {
+            loader,
+            module,
+            aliases,
+            locals: vec![],
+            generics: BTreeSet::new(),
+            self_type: None,
+            discover,
+            requests: vec![],
+        }
+    }
+    fn local(&self, name: &str) -> bool {
+        self.locals.iter().rev().any(|scope| scope.contains(name))
+    }
+    fn bind(&mut self, name: &str) {
+        if let Some(scope) = self.locals.last_mut() {
+            scope.insert(name.into());
+        }
+    }
+    fn namespace_root(&self, name: &str) -> bool {
+        !self.local(name)
+            && (name == self.loader.package || name == "std" || self.aliases.contains_key(name))
+    }
+    fn path(&mut self, original: &[String], span: Span, values: bool) -> Result<Resolved> {
+        let Some(first) = original.first() else {
+            return Err(self.module.error(span, "empty symbol path"));
+        };
+        if (values && self.local(first)) || (!values && self.generics.contains(first)) {
+            return Ok(Resolved {
+                path: original.to_vec(),
+                kind: None,
+                suffix: original.len() - 1,
+            });
+        }
+        let expanded = if let Some(alias) = self.aliases.get(first) {
+            let mut path = alias.clone();
+            path.extend_from_slice(&original[1..]);
+            path
+        } else if self.module.symbols.contains_key(first) {
+            let mut path = vec![self.loader.package.clone()];
+            path.extend(self.module.id.clone());
+            path.extend_from_slice(original);
+            path
+        } else {
+            original.to_vec()
+        };
+        if expanded.first() == Some(&self.loader.package) {
+            if self.discover {
+                self.requests.push((expanded.clone(), span));
+                Ok(Resolved {
+                    path: original.to_vec(),
+                    kind: None,
+                    suffix: 0,
+                })
+            } else {
+                self.loader.resolve(&expanded, self.module, span, false)
+            }
+        } else if expanded[0] == "std" {
+            Ok(Resolved {
+                path: expanded,
+                kind: None,
+                suffix: 0,
+            })
+        } else if original.len() > 1 && !matches!(first.as_str(), "Option" | "Result") {
+            Err(self.module.error(span, format!("unresolved namespace or foreign package '{}'; add an own-package use declaration", first)))
+        } else {
+            Ok(Resolved {
+                path: expanded,
+                kind: None,
+                suffix: 0,
+            })
+        }
+    }
+    fn ty(&mut self, ty: &mut Type, span: Span) -> Result<()> {
+        match ty {
+            Type::Named(name, args) => {
+                for arg in args.iter_mut() {
+                    self.ty(arg, span)?;
+                }
+                if name == "Self" {
+                    if let Some(target) = &self.self_type {
+                        if !args.is_empty() {
+                            return Err(self
+                                .module
+                                .error(span, "Self cannot have explicit generic arguments"));
+                        }
+                        *ty = target.clone();
+                    }
+                    return Ok(());
+                }
+                let original: Vec<_> = name.split("::").map(str::to_owned).collect();
+                let resolved = self.path(&original, span, false)?;
+                if !self.discover
+                    && (resolved.suffix > 0 || resolved.kind == Some(DeclKind::Function))
+                {
+                    return Err(self.module.error(
+                        span,
+                        format!("expected a type, found {}", original.join("::")),
+                    ));
+                }
+                *name = standard_type(&resolved.path).unwrap_or_else(|| resolved.path.join("::"));
+            }
+            Type::Dyn(name) => {
+                let original = name.split("::").map(str::to_owned).collect::<Vec<_>>();
+                let resolved = self.path(&original, span, false)?;
+                if !self.discover
+                    && resolved
+                        .kind
+                        .is_some_and(|kind| kind != DeclKind::Interface)
+                {
+                    return Err(self.module.error(span, "dyn target must be an interface"));
+                }
+                *name = resolved.path.join("::");
+            }
+            Type::Array(element, _) | Type::Slice(element) | Type::Nullable(element) => {
+                self.ty(element, span)?
+            }
+            Type::Unit | Type::Infer => {}
+        }
+        Ok(())
+    }
+    fn generic_params(&mut self, params: &mut [GenericParam], span: Span) -> Result<()> {
+        self.generics.extend(params.iter().map(|g| g.name.clone()));
+        for param in params {
+            for bound in &mut param.bounds {
+                self.ty(bound, span)?;
+            }
+        }
+        Ok(())
+    }
+    fn function(&mut self, f: &mut Function, rename: bool) -> Result<()> {
+        let saved_generics = self.generics.clone();
+        self.generic_params(&mut f.generics, f.span)?;
+        if rename {
+            f.name = self.loader.flat(&self.module.id, &f.name);
+        }
+        self.locals.push(BTreeSet::new());
+        for param in &mut f.params {
+            self.ty(&mut param.ty, param.span)?;
+            self.bind(&param.name);
+        }
+        self.ty(&mut f.return_type, f.span)?;
+        self.body(&mut f.body)?;
+        self.locals.pop();
+        self.generics = saved_generics;
+        Ok(())
+    }
+    fn program(&mut self, mut p: Program) -> Result<Program> {
+        p.items.retain(|item| !matches!(item, Item::Use(_)));
+        for item in &mut p.items {
+            self.generics.clear();
+            self.locals.clear();
+            self.self_type = None;
+            match item {
+                Item::Function(f) => self.function(f, true)?,
+                Item::Struct(s) => {
+                    self.generic_params(&mut s.generics, s.span)?;
+                    s.name = self.loader.flat(&self.module.id, &s.name);
+                    for field in &mut s.fields {
+                        self.ty(&mut field.ty, field.span)?;
+                    }
+                }
+                Item::Enum(e) => {
+                    self.generic_params(&mut e.generics, e.span)?;
+                    e.name = self.loader.flat(&self.module.id, &e.name);
+                    for variant in &mut e.variants {
+                        for ty in &mut variant.payload {
+                            self.ty(ty, variant.span)?;
+                        }
+                    }
+                }
+                Item::Interface(i) => {
+                    self.generic_params(&mut i.generics, i.span)?;
+                    i.name = self.loader.flat(&self.module.id, &i.name);
+                    for method in &mut i.methods {
+                        self.function(method, false)?;
+                    }
+                }
+                Item::Impl(i) => {
+                    self.generic_params(&mut i.generics, i.span)?;
+                    self.ty(&mut i.target, i.span)?;
+                    if let Some(interface) = &mut i.interface {
+                        self.ty(interface, i.span)?;
+                    }
+                    self.self_type = Some(i.target.clone());
+                    for method in &mut i.methods {
+                        self.function(method, false)?;
+                    }
+                }
+                Item::Use(_) => {}
+            }
+        }
+        Ok(p)
+    }
+    fn body(&mut self, body: &mut [Stmt]) -> Result<()> {
+        self.locals.push(BTreeSet::new());
+        for stmt in body {
+            self.stmt(stmt)?;
+        }
+        self.locals.pop();
+        Ok(())
+    }
+    fn stmt(&mut self, stmt: &mut Stmt) -> Result<()> {
+        match &mut stmt.kind {
+            StmtKind::Let {
+                name, ty, value, ..
+            } => {
+                if let Some(ty) = ty {
+                    self.ty(ty, stmt.span)?;
+                }
+                self.expr(value)?;
+                self.bind(name);
+            }
+            StmtKind::Assign { target, value, .. } => {
+                self.expr(target)?;
+                self.expr(value)?;
+            }
+            StmtKind::Throw(expr) | StmtKind::Expr(expr) | StmtKind::Return(Some(expr)) => {
+                self.expr(expr)?
+            }
+            StmtKind::TryCatch {
+                body,
+                error,
+                catch_body,
+            } => {
+                self.body(body)?;
+                self.locals.push(BTreeSet::from([error.clone()]));
+                self.body(catch_body)?;
+                self.locals.pop();
+            }
+            StmtKind::If {
+                condition,
+                then_body,
+                else_body,
+            } => {
+                self.expr(condition)?;
+                self.body(then_body)?;
+                self.body(else_body)?;
+            }
+            StmtKind::While { condition, body } => {
+                self.expr(condition)?;
+                self.body(body)?;
+            }
+            StmtKind::For {
+                name,
+                iterable,
+                body,
+            } => {
+                self.expr(iterable)?;
+                self.locals.push(BTreeSet::from([name.clone()]));
+                self.body(body)?;
+                self.locals.pop();
+            }
+            StmtKind::Loop(body)
+            | StmtKind::Block(body)
+            | StmtKind::Scope(body)
+            | StmtKind::Defer(body) => self.body(body)?,
+            StmtKind::Match { value, arms } => {
+                self.expr(value)?;
+                for arm in arms {
+                    self.locals.push(BTreeSet::new());
+                    self.pattern(&mut arm.pattern, arm.span)?;
+                    self.body(&mut arm.body)?;
+                    self.locals.pop();
+                }
+            }
+            StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => {}
+        }
+        Ok(())
+    }
+    fn pattern(&mut self, pattern: &mut Pattern, span: Span) -> Result<()> {
+        match pattern {
+            Pattern::Binding(name) => {
+                if let Some(alias) = self.aliases.get(name).cloned() {
+                    // The parser cannot know that an imported unit variant alias
+                    // is a constructor rather than a new binding.
+                    if alias.first() == Some(&self.loader.package) {
+                        if self.discover {
+                            self.requests.push((alias, span));
+                        } else {
+                            let resolved = self.loader.resolve(&alias, self.module, span, false)?;
+                            if resolved.kind == Some(DeclKind::Enum) && resolved.suffix == 1 {
+                                *pattern = Pattern::Variant(resolved.path, vec![]);
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+                self.bind(name);
+            }
+            Pattern::Variant(path, payload) => {
+                *path = self.path(path, span, false)?.path;
+                for pattern in payload {
+                    self.pattern(pattern, span)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    fn expr(&mut self, expr: &mut Expr) -> Result<()> {
+        // Collapse syntactic namespace dot chains before visiting their base.
+        // A local of the same name always wins, so cfg.field remains a field.
+        if matches!(expr.kind, ExprKind::Field { .. }) {
+            if let Some(chain) = field_path(expr) {
+                if chain.first().is_some_and(|name| self.namespace_root(name)) {
+                    expr.kind = ExprKind::Path(self.path(&chain, expr.span, true)?.path);
+                    return Ok(());
+                }
+            }
+        }
+        match &mut expr.kind {
+            ExprKind::Path(path) => *path = self.path(path, expr.span, true)?.path,
+            ExprKind::Array(values) | ExprKind::Vec(values) => {
+                for value in values {
+                    self.expr(value)?;
+                }
+            }
+            ExprKind::Struct { name, fields } => {
+                let resolved = self.path(name, expr.span, false)?;
+                if !self.discover && resolved.kind.is_some_and(|kind| kind != DeclKind::Struct) {
+                    return Err(self
+                        .module
+                        .error(expr.span, "constructor target must be a struct"));
+                }
+                *name = resolved.path;
+                for (_, value) in fields {
+                    self.expr(value)?;
+                }
+            }
+            ExprKind::Unary { expr, .. } | ExprKind::Try(expr) => self.expr(expr)?,
+            ExprKind::Coalesce { left, right } | ExprKind::Binary { left, right, .. } => {
+                self.expr(left)?;
+                self.expr(right)?;
+            }
+            ExprKind::Call {
+                callee,
+                type_args,
+                args,
+            } => {
+                self.expr(callee)?;
+                for ty in type_args {
+                    self.ty(ty, expr.span)?;
+                }
+                for arg in args {
+                    self.expr(&mut arg.value)?;
+                }
+            }
+            ExprKind::SafeField { base, .. } | ExprKind::Field { base, .. } => self.expr(base)?,
+            ExprKind::Index { base, index } => {
+                self.expr(base)?;
+                self.expr(index)?;
+            }
+            ExprKind::Range { start, end, .. } => {
+                if let Some(start) = start {
+                    self.expr(start)?;
+                }
+                if let Some(end) = end {
+                    self.expr(end)?;
+                }
+            }
+            ExprKind::Cast { expr: value, ty } => {
+                self.expr(value)?;
+                self.ty(ty, expr.span)?;
+            }
+            ExprKind::Closure {
+                params,
+                return_type,
+                body,
+                ..
+            } => {
+                self.locals.push(BTreeSet::new());
+                for param in params {
+                    self.ty(&mut param.ty, param.span)?;
+                    self.bind(&param.name);
+                }
+                self.ty(return_type, expr.span)?;
+                self.body(body)?;
+                self.locals.pop();
+            }
+            ExprKind::Spawn(body) => self.body(body)?,
+            _ => {}
+        }
+        Ok(())
+    }
+}
+fn field_path(expr: &Expr) -> Option<Vec<String>> {
+    let mut current = expr;
+    let mut fields = Vec::new();
+    while let ExprKind::Field { base, name } = &current.kind {
+        fields.push(name.clone());
+        current = base;
+    }
+    let ExprKind::Path(path) = &current.kind else {
+        return None;
+    };
+    let mut chain = path.clone();
+    chain.extend(fields.into_iter().rev());
+    Some(chain)
+}
+fn standard_type(path: &[String]) -> Option<String> {
+    let name = path.join("::");
+    match name.as_str() {
+        "std::option::Option" => Some("Option".into()),
+        "std::result::Result" => Some("Result".into()),
+        "std::io::IoError" | "std::fs::IoError" => Some("IoError".into()),
+        "std::resource::ResourceError" => Some("ResourceError".into()),
+        "std::task::TaskError" => Some("TaskError".into()),
+        _ => None,
+    }
+}

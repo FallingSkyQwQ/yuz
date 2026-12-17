@@ -1,0 +1,176 @@
+//! Typed register bytecode shared by lowering, verification and execution.
+use crate::ast::{BinaryOp, Diagnostic, Span, UnaryOp};
+use serde::{Deserialize, Serialize};
+
+pub type Register = u32;
+pub type FunctionId = u32;
+pub const FORMAT_VERSION: u32 = 1;
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ValueType {
+    Unit,
+    Bool,
+    Int { bits: u8, signed: bool },
+    Float { bits: u8 },
+    String,
+    Array { element: Box<ValueType>, len: usize },
+    Slice { element: Box<ValueType> },
+}
+impl ValueType {
+    pub fn int() -> Self {
+        Self::Int {
+            bits: 64,
+            signed: true,
+        }
+    }
+    pub fn float() -> Self {
+        Self::Float { bits: 64 }
+    }
+    pub fn is_numeric(&self) -> bool {
+        matches!(self, Self::Int { .. } | Self::Float { .. })
+    }
+    pub fn element(&self) -> Option<&Self> {
+        match self {
+            Self::Array { element, .. } | Self::Slice { element } => Some(element),
+            _ => None,
+        }
+    }
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Constant {
+    Unit,
+    Bool(bool),
+    Int(u64),
+    Float(f64),
+    String(String),
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Parameter {
+    pub ty: ValueType,
+    pub mutable: bool,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Builtin {
+    Print,
+    Println,
+    Assert,
+    AssertEq,
+    Sqrt,
+    Abs,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Op {
+    Constant {
+        dst: Register,
+        value: Constant,
+    },
+    Copy {
+        dst: Register,
+        src: Register,
+    },
+    Unary {
+        dst: Register,
+        op: UnaryOp,
+        src: Register,
+    },
+    Binary {
+        dst: Register,
+        op: BinaryOp,
+        left: Register,
+        right: Register,
+    },
+    Cast {
+        dst: Register,
+        src: Register,
+    },
+    Jump {
+        target: u32,
+    },
+    Branch {
+        condition: Register,
+        if_true: u32,
+        if_false: u32,
+    },
+    Call {
+        dst: Register,
+        function: FunctionId,
+        args: Vec<Register>,
+    },
+    Return {
+        src: Register,
+    },
+    Array {
+        dst: Register,
+        values: Vec<Register>,
+    },
+    Index {
+        dst: Register,
+        base: Register,
+        index: Register,
+    },
+    StoreIndex {
+        base: Register,
+        index: Register,
+        value: Register,
+    },
+    Slice {
+        dst: Register,
+        base: Register,
+        start: Option<Register>,
+        end: Option<Register>,
+        inclusive: bool,
+    },
+    Len {
+        dst: Register,
+        base: Register,
+    },
+    Builtin {
+        dst: Register,
+        builtin: Builtin,
+        args: Vec<Register>,
+    },
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Instruction {
+    pub op: Op,
+    pub span: Span,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Function {
+    pub name: String,
+    pub params: Vec<Parameter>,
+    pub return_type: ValueType,
+    /// Parameters occupy registers 0..params.len().
+    pub registers: Vec<ValueType>,
+    pub code: Vec<Instruction>,
+    pub span: Span,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Module {
+    pub version: u32,
+    pub entry: FunctionId,
+    pub functions: Vec<Function>,
+}
+#[derive(Debug, Clone, PartialEq)]
+pub enum LowerError {
+    Unsupported(Diagnostic),
+    Invalid(Diagnostic),
+}
+impl LowerError {
+    pub fn unsupported(message: impl Into<String>, span: Span) -> Self {
+        Self::Unsupported(Diagnostic::new(message, span))
+    }
+    pub fn invalid(message: impl Into<String>, span: Span) -> Self {
+        Self::Invalid(Diagnostic::new(message, span))
+    }
+    pub fn diagnostic(&self) -> &Diagnostic {
+        match self {
+            Self::Unsupported(d) | Self::Invalid(d) => d,
+        }
+    }
+}
+impl std::fmt::Display for LowerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.diagnostic().fmt(f)
+    }
+}
+impl std::error::Error for LowerError {}

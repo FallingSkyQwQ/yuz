@@ -1,0 +1,15 @@
+func identity[T](value T) T {
+    return value;
+}
+
+func test_arithmetic() {
+    assert_eq(identity(42), 42);
+    assert_eq(2 + 3 * 4, 14);
+}
+
+func test_list() {
+    const values = [1, 2, 3];
+    values.push(4);
+    var doubled = values.map(x => x * 2);
+    assert_eq(doubled[3], 8);
+}

@@ -1,0 +1,14 @@
+use std.io;
+
+func sum(values View[float]) float {
+    var total = 0.0;
+    for value in values {
+        total += value;
+    }
+    return total;
+}
+
+func main() {
+    var values = [1.0, 2.0, 3.0, 4.0];
+    io.println(sum(values));
+}

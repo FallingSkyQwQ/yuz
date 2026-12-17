@@ -1,0 +1,3105 @@
+use crate::ast::*;
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    rc::Rc,
+};
+
+type Cell = Rc<RefCell<Value>>;
+type Storage = Rc<RefCell<Vec<Value>>>;
+
+/// Values exposed by the reference interpreter. Clone implements language value
+/// copying (including arrays/structs), while List and slice backing is shared.
+pub enum Value {
+    Int(i64),
+    Integer {
+        value: i64,
+        bits: u8,
+        unsigned: bool,
+    },
+    Float(f64),
+    Float32(f32),
+    Bool(bool),
+    String(String),
+    Char(char),
+    Unit,
+    Null,
+    Array(Storage),
+    Vec(VectorValue),
+    Slice(SliceValue),
+    Struct {
+        name: String,
+        fields: BTreeMap<String, Value>,
+    },
+    Variant {
+        enum_name: String,
+        name: String,
+        values: Vec<Value>,
+    },
+    Range {
+        start: Option<i64>,
+        end: Option<i64>,
+        inclusive: bool,
+    },
+    Function(String),
+    Closure(Rc<ClosureValue>),
+    #[doc(hidden)]
+    Namespace(String),
+}
+/// Shared vector header; slices hold the backing, not this header. Growth
+/// replaces backing for every Vec alias, while existing slices keep the old one.
+#[derive(Clone)]
+pub struct VectorValue {
+    inner: Rc<RefCell<VectorState>>,
+}
+struct VectorState {
+    storage: Storage,
+    len: usize,
+    element_type: Option<Type>,
+}
+impl VectorValue {
+    fn new(values: Vec<Value>) -> Self {
+        let len = values.len();
+        Self {
+            inner: Rc::new(RefCell::new(VectorState {
+                storage: Rc::new(RefCell::new(values)),
+                len,
+                element_type: None,
+            })),
+        }
+    }
+    fn backing(&self) -> (Storage, usize) {
+        let state = self.inner.borrow();
+        (state.storage.clone(), state.len)
+    }
+}
+#[derive(Clone)]
+pub struct SliceValue {
+    storage: Storage,
+    start: usize,
+    len: usize,
+}
+pub struct ClosureValue {
+    params: Vec<Parameter>,
+    return_type: Type,
+    throws: bool,
+    types: BTreeMap<String, Type>,
+    body: Vec<Stmt>,
+    environment: Rc<Environment>,
+}
+
+impl Value {
+    /// Snapshot the contents of an array, vector, or slice.
+    pub fn elements(&self) -> Option<Vec<Value>> {
+        match self {
+            Self::Array(s) => Some(s.borrow().clone()),
+            Self::Vec(v) => {
+                let (s, len) = v.backing();
+                Some(s.borrow().get(..len)?.to_vec())
+            }
+            Self::Slice(s) => s
+                .storage
+                .borrow()
+                .get(s.start..s.start + s.len)
+                .map(|v| v.to_vec()),
+            _ => None,
+        }
+    }
+    pub fn as_int(&self) -> Option<i64> {
+        match self {
+            Self::Int(v) | Self::Integer { value: v, .. } => Some(*v),
+            _ => None,
+        }
+    }
+    pub fn as_bool(&self) -> Option<bool> {
+        if let Self::Bool(v) = self {
+            Some(*v)
+        } else {
+            None
+        }
+    }
+    pub fn as_str(&self) -> Option<&str> {
+        if let Self::String(v) = self {
+            Some(v)
+        } else {
+            None
+        }
+    }
+    fn shallow(&self) -> Self {
+        match self {
+            Self::Array(s) => Self::Array(s.clone()),
+            Self::Struct { name, fields } => Self::Struct {
+                name: name.clone(),
+                fields: fields
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.shallow()))
+                    .collect(),
+            },
+            Self::Variant {
+                enum_name,
+                name,
+                values,
+            } => Self::Variant {
+                enum_name: enum_name.clone(),
+                name: name.clone(),
+                values: values.iter().map(Self::shallow).collect(),
+            },
+            _ => self.clone(),
+        }
+    }
+    fn type_name(&self) -> &str {
+        match self {
+            Self::Int(_) => "int64",
+            Self::Integer { bits, unsigned, .. } => match (*bits, *unsigned) {
+                (8, false) => "int8",
+                (16, false) => "int16",
+                (32, false) => "int32",
+                (8, true) => "uint8",
+                (16, true) => "uint16",
+                (32, true) => "uint32",
+                (64, true) => "uint64",
+                _ => "int64",
+            },
+            Self::Float(_) => "float64",
+            Self::Float32(_) => "float32",
+            Self::Bool(_) => "bool",
+            Self::String(_) => "string",
+            Self::Char(_) => "char",
+            Self::Unit => "()",
+            Self::Null => "null",
+            Self::Array(_) => "array",
+            Self::Vec(_) => "List",
+            Self::Slice(_) => "slice",
+            Self::Struct { name, .. } => name,
+            Self::Variant { enum_name, .. } => enum_name,
+            Self::Range { .. } => "range",
+            Self::Function(_) | Self::Closure(_) => "function",
+            Self::Namespace(_) => "namespace",
+        }
+    }
+}
+impl Clone for Value {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Int(v) => Self::Int(*v),
+            Self::Integer {
+                value,
+                bits,
+                unsigned,
+            } => Self::Integer {
+                value: *value,
+                bits: *bits,
+                unsigned: *unsigned,
+            },
+            Self::Float(v) => Self::Float(*v),
+            Self::Float32(v) => Self::Float32(*v),
+            Self::Bool(v) => Self::Bool(*v),
+            Self::String(v) => Self::String(v.clone()),
+            Self::Char(v) => Self::Char(*v),
+            Self::Unit => Self::Unit,
+            Self::Null => Self::Null,
+            Self::Array(v) => Self::Array(Rc::new(RefCell::new(v.borrow().clone()))),
+            Self::Vec(v) => Self::Vec(v.clone()),
+            Self::Slice(v) => Self::Slice(v.clone()),
+            Self::Struct { name, fields } => Self::Struct {
+                name: name.clone(),
+                fields: fields.clone(),
+            },
+            Self::Variant {
+                enum_name,
+                name,
+                values,
+            } => Self::Variant {
+                enum_name: enum_name.clone(),
+                name: name.clone(),
+                values: values.clone(),
+            },
+            Self::Range {
+                start,
+                end,
+                inclusive,
+            } => Self::Range {
+                start: *start,
+                end: *end,
+                inclusive: *inclusive,
+            },
+            Self::Function(v) => Self::Function(v.clone()),
+            Self::Closure(v) => Self::Closure(v.clone()),
+            Self::Namespace(v) => Self::Namespace(v.clone()),
+        }
+    }
+}
+fn format_value(v: &Value, f: &mut fmt::Formatter<'_>, depth: usize) -> fmt::Result {
+    format_inner(v, f, depth, &mut BTreeSet::new())
+}
+fn collection_identity(v: &Value) -> Option<(usize, usize, usize)> {
+    match v {
+        Value::Array(s) => Some((Rc::as_ptr(s) as usize, 0, s.borrow().len())),
+        Value::Vec(v) => {
+            let (s, len) = v.backing();
+            Some((Rc::as_ptr(&s) as usize, 0, len))
+        }
+        Value::Slice(s) => Some((Rc::as_ptr(&s.storage) as usize, s.start, s.len)),
+        _ => None,
+    }
+}
+fn format_inner(
+    v: &Value,
+    f: &mut fmt::Formatter<'_>,
+    depth: usize,
+    seen: &mut BTreeSet<(usize, usize, usize)>,
+) -> fmt::Result {
+    if depth > 64 {
+        return f.write_str("<recursive value>");
+    }
+    let identity = collection_identity(v);
+    if identity.is_some_and(|key| !seen.insert(key)) {
+        return f.write_str("<cycle>");
+    }
+    let result = match v {
+        Value::Int(v) => write!(f, "{v}"),
+        Value::Integer {
+            value,
+            unsigned: true,
+            ..
+        } => write!(f, "{}", *value as u64),
+        Value::Integer { value, .. } => write!(f, "{value}"),
+        Value::Float(v) => write!(f, "{v}"),
+        Value::Float32(v) => write!(f, "{v}"),
+        Value::Bool(v) => write!(f, "{v}"),
+        Value::String(v) => f.write_str(v),
+        Value::Char(v) => write!(f, "{v}"),
+        Value::Unit => f.write_str("()"),
+        Value::Null => f.write_str("null"),
+        Value::Vec(v) => {
+            let (s, len) = v.backing();
+            let data = s.borrow();
+            f.write_str("[")?;
+            for (i, v) in data.iter().take(len).enumerate() {
+                if i > 0 {
+                    f.write_str(", ")?;
+                }
+                format_inner(v, f, depth + 1, seen)?;
+            }
+            f.write_str("]")
+        }
+        Value::Array(s) => {
+            f.write_str("[")?;
+            for (i, v) in s.borrow().iter().enumerate() {
+                if i > 0 {
+                    f.write_str(", ")?;
+                }
+                format_inner(v, f, depth + 1, seen)?;
+            }
+            f.write_str("]")
+        }
+        Value::Slice(s) => {
+            let data = s.storage.borrow();
+            f.write_str("[")?;
+            if let Some(vs) = data.get(s.start..s.start + s.len) {
+                for (i, v) in vs.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    format_inner(v, f, depth + 1, seen)?;
+                }
+            }
+            f.write_str("]")
+        }
+        Value::Struct { name, fields } => {
+            write!(f, "{name} {{ ")?;
+            for (i, (k, v)) in fields.iter().enumerate() {
+                if i > 0 {
+                    f.write_str(", ")?;
+                }
+                write!(f, "{k}: ")?;
+                format_inner(v, f, depth + 1, seen)?;
+            }
+            f.write_str(" }")
+        }
+        Value::Variant { name, values, .. } => {
+            f.write_str(name)?;
+            if !values.is_empty() {
+                f.write_str("(")?;
+                for (i, v) in values.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    format_inner(v, f, depth + 1, seen)?;
+                }
+                f.write_str(")")?;
+            }
+            Ok(())
+        }
+        Value::Range {
+            start,
+            end,
+            inclusive,
+        } => {
+            if let Some(v) = start {
+                write!(f, "{v}")?;
+            }
+            f.write_str(if *inclusive { "..=" } else { ".." })?;
+            if let Some(v) = end {
+                write!(f, "{v}")?;
+            }
+            Ok(())
+        }
+        Value::Function(name) => write!(f, "<fn {name}>"),
+        Value::Closure(_) => f.write_str("<closure>"),
+        Value::Namespace(n) => write!(f, "<namespace {n}>"),
+    };
+    if let Some(key) = identity {
+        seen.remove(&key);
+    }
+    result
+}
+impl fmt::Display for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        format_value(self, f, 0)
+    }
+}
+impl fmt::Debug for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        format_value(self, f, 0)
+    }
+}
+impl PartialEq for Value {
+    fn eq(&self, other: &Self) -> bool {
+        values_equal(self, other, 0)
+    }
+}
+fn integer(v: &Value) -> Option<(i64, u8, bool)> {
+    match v {
+        Value::Int(i) => Some((*i, 64, false)),
+        Value::Integer {
+            value,
+            bits,
+            unsigned,
+        } => Some((*value, *bits, *unsigned)),
+        _ => None,
+    }
+}
+fn floating(v: &Value) -> Option<(f64, bool)> {
+    match v {
+        Value::Float(v) => Some((*v, false)),
+        Value::Float32(v) => Some((*v as f64, true)),
+        _ => None,
+    }
+}
+fn scalar(v: &Value) -> bool {
+    matches!(
+        v,
+        Value::Int(_)
+            | Value::Integer { .. }
+            | Value::Float(_)
+            | Value::Float32(_)
+            | Value::Bool(_)
+            | Value::String(_)
+            | Value::Char(_)
+            | Value::Null
+    )
+}
+fn integer_value(raw: i64, bits: u8, unsigned: bool) -> Value {
+    let value = if bits == 64 {
+        raw
+    } else if unsigned {
+        (raw as u64 & ((1u64 << bits) - 1)) as i64
+    } else {
+        let shift = 64 - bits;
+        (raw << shift) >> shift
+    };
+    if bits == 64 && !unsigned {
+        Value::Int(value)
+    } else {
+        Value::Integer {
+            value,
+            bits,
+            unsigned,
+        }
+    }
+}
+fn values_equal(a: &Value, b: &Value, depth: usize) -> bool {
+    equal_inner(a, b, depth, &mut BTreeSet::new())
+}
+type CollectionIdentity = (usize, usize, usize);
+type EqualitySeen = BTreeSet<(CollectionIdentity, CollectionIdentity)>;
+fn equal_inner(a: &Value, b: &Value, depth: usize, seen: &mut EqualitySeen) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    if let (Some((a, _, au)), Some((b, _, bu))) = (integer(a), integer(b)) {
+        return if au == bu {
+            a == b
+        } else {
+            a >= 0 && b >= 0 && a == b
+        };
+    }
+    if let (Some((a, _)), Some((b, _))) = (floating(a), floating(b)) {
+        return a == b;
+    }
+    if let (Some(a), Some(b)) = (collection_identity(a), collection_identity(b))
+        && !seen.insert((a, b))
+    {
+        return true;
+    }
+    match (a, b) {
+        (Value::Int(a), Value::Int(b)) => a == b,
+        (Value::Float(a), Value::Float(b)) => a == b,
+        (Value::Bool(a), Value::Bool(b)) => a == b,
+        (Value::String(a), Value::String(b)) => a == b,
+        (Value::Char(a), Value::Char(b)) => a == b,
+        (Value::Unit, Value::Unit) | (Value::Null, Value::Null) => true,
+        (Value::Array(_), Value::Array(_))
+        | (Value::Vec(_), Value::Vec(_))
+        | (Value::Slice(_), Value::Slice(_)) => {
+            let aa = a.elements();
+            let bb = b.elements();
+            match (aa, bb) {
+                (Some(a), Some(b)) => {
+                    a.len() == b.len()
+                        && a.iter()
+                            .zip(&b)
+                            .all(|(a, b)| equal_inner(a, b, depth + 1, seen))
+                }
+                _ => false,
+            }
+        }
+        (
+            Value::Struct {
+                name: a,
+                fields: af,
+            },
+            Value::Struct {
+                name: b,
+                fields: bf,
+            },
+        ) => {
+            a == b
+                && af.len() == bf.len()
+                && af.iter().all(|(k, a)| {
+                    bf.get(k)
+                        .is_some_and(|b| equal_inner(a, b, depth + 1, seen))
+                })
+        }
+        (
+            Value::Variant {
+                enum_name: a,
+                name: an,
+                values: av,
+            },
+            Value::Variant {
+                enum_name: b,
+                name: bn,
+                values: bv,
+            },
+        ) => {
+            a == b
+                && an == bn
+                && av.len() == bv.len()
+                && av
+                    .iter()
+                    .zip(bv)
+                    .all(|(a, b)| equal_inner(a, b, depth + 1, seen))
+        }
+        (
+            Value::Range {
+                start: a,
+                end: b,
+                inclusive: c,
+            },
+            Value::Range {
+                start: x,
+                end: y,
+                inclusive: z,
+            },
+        ) => a == x && b == y && c == z,
+        (Value::Function(a), Value::Function(b)) => a == b,
+        (Value::Closure(a), Value::Closure(b)) => Rc::ptr_eq(a, b),
+        _ => false,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Execution {
+    pub stdout: String,
+    pub value: Value,
+    pub steps: u64,
+}
+/// Work and stack limits are independent: even small recursive programs must not
+/// overflow the host stack. The hard call-depth ceiling is 16 in this evaluator.
+#[derive(Debug, Clone)]
+pub struct ExecutionOptions {
+    pub instruction_limit: u64,
+    pub call_depth_limit: usize,
+}
+impl Default for ExecutionOptions {
+    fn default() -> Self {
+        Self {
+            instruction_limit: 1_000_000,
+            call_depth_limit: 16,
+        }
+    }
+}
+pub fn execute(program: &Program) -> Result<Execution, Diagnostic> {
+    execute_function(program, "main")
+}
+pub fn execute_function(program: &Program, name: &str) -> Result<Execution, Diagnostic> {
+    execute_function_with_config(
+        program,
+        name,
+        &BTreeMap::new(),
+        &ExecutionOptions::default(),
+    )
+}
+pub fn execute_with_resources(
+    program: &Program,
+    resources: &BTreeMap<String, Vec<u8>>,
+) -> Result<Execution, Diagnostic> {
+    execute_function_with_resources(program, "main", resources)
+}
+pub fn execute_function_with_resources(
+    program: &Program,
+    name: &str,
+    resources: &BTreeMap<String, Vec<u8>>,
+) -> Result<Execution, Diagnostic> {
+    execute_function_with_config(program, name, resources, &ExecutionOptions::default())
+}
+pub fn execute_with_options(
+    program: &Program,
+    options: &ExecutionOptions,
+) -> Result<Execution, Diagnostic> {
+    execute_function_with_options(program, "main", options)
+}
+pub fn execute_function_with_options(
+    program: &Program,
+    name: &str,
+    options: &ExecutionOptions,
+) -> Result<Execution, Diagnostic> {
+    execute_function_with_config(program, name, &BTreeMap::new(), options)
+}
+pub fn execute_function_with_config(
+    program: &Program,
+    name: &str,
+    resources: &BTreeMap<String, Vec<u8>>,
+    options: &ExecutionOptions,
+) -> Result<Execution, Diagnostic> {
+    let mut rt = Runtime::new(program, resources, options)?;
+    let function =
+        rt.functions.get(name).cloned().ok_or_else(|| {
+            Diagnostic::new(format!("function `{name}` not found"), Span::default())
+        })?;
+    let value = rt
+        .invoke(&function, vec![], None, function.span)
+        .map_err(|s| rt.unhandled(s, function.span))?;
+    Ok(Execution {
+        stdout: rt.stdout,
+        value,
+        steps: rt.steps,
+    })
+}
+
+#[derive(Clone)]
+struct Place {
+    root: Cell,
+    projections: Vec<Projection>,
+    binding_depth: usize,
+    writable: bool,
+    ty: Option<Type>,
+}
+#[derive(Clone)]
+enum Projection {
+    Field(String),
+    Index(usize),
+}
+#[derive(Clone)]
+struct Binding {
+    place: Place,
+    borrowed: bool,
+}
+struct Environment {
+    parent: Option<Rc<Environment>>,
+    bindings: RefCell<BTreeMap<String, Binding>>,
+}
+impl Environment {
+    fn new(parent: Option<Rc<Self>>) -> Rc<Self> {
+        Rc::new(Self {
+            parent,
+            bindings: RefCell::new(BTreeMap::new()),
+        })
+    }
+    fn lookup(self: &Rc<Self>, name: &str) -> Option<Binding> {
+        let mut env = Some(self.clone());
+        while let Some(e) = env {
+            if let Some(v) = e.bindings.borrow().get(name) {
+                return Some(v.clone());
+            }
+            env = e.parent.clone();
+        }
+        None
+    }
+    fn captures_borrow(self: &Rc<Self>) -> bool {
+        let mut env = Some(self.clone());
+        while let Some(e) = env {
+            if e.bindings.borrow().values().any(|b| b.borrowed) {
+                return true;
+            }
+            env = e.parent.clone();
+        }
+        false
+    }
+}
+enum Signal {
+    Error(Diagnostic),
+    Throw(Value, Span),
+    Return(Value),
+    Break(Span),
+    Continue(Span),
+}
+type Eval<T> = Result<T, Signal>;
+impl From<Diagnostic> for Signal {
+    fn from(value: Diagnostic) -> Self {
+        Self::Error(value)
+    }
+}
+struct Frame {
+    name: String,
+    span: Span,
+    return_type: Type,
+    types: BTreeMap<String, Type>,
+}
+struct Runtime<'a> {
+    functions: BTreeMap<String, Function>,
+    structs: BTreeMap<String, StructDef>,
+    enums: BTreeMap<String, EnumDef>,
+    error_types: BTreeSet<String>,
+    aliases: BTreeMap<String, String>,
+    resources: &'a BTreeMap<String, Vec<u8>>,
+    options: &'a ExecutionOptions,
+    stdout: String,
+    steps: u64,
+    frames: Vec<Frame>,
+    expression_depth: usize,
+    block_depth: usize,
+    type_depth: std::cell::Cell<usize>,
+}
+struct CallArg {
+    value: Value,
+    place: Option<Place>,
+    mutable: bool,
+}
+impl<'a> Runtime<'a> {
+    fn new(
+        program: &Program,
+        resources: &'a BTreeMap<String, Vec<u8>>,
+        options: &'a ExecutionOptions,
+    ) -> Result<Self, Diagnostic> {
+        let mut r = Self {
+            functions: BTreeMap::new(),
+            structs: BTreeMap::new(),
+            enums: BTreeMap::new(),
+            error_types: BTreeSet::new(),
+            aliases: BTreeMap::new(),
+            resources,
+            options,
+            stdout: String::new(),
+            steps: 0,
+            frames: vec![],
+            expression_depth: 0,
+            block_depth: 0,
+            type_depth: std::cell::Cell::new(0),
+        };
+        for item in &program.items {
+            match item {
+                Item::Function(f) => {
+                    if r.functions.insert(f.name.clone(), f.clone()).is_some() {
+                        return Err(Diagnostic::new(
+                            format!("duplicate function `{}`", f.name),
+                            f.span,
+                        ));
+                    }
+                }
+                Item::Struct(s) => {
+                    if r.structs.insert(s.name.clone(), s.clone()).is_some() {
+                        return Err(Diagnostic::new(
+                            format!("duplicate struct `{}`", s.name),
+                            s.span,
+                        ));
+                    }
+                }
+                Item::Enum(e) => {
+                    if r.enums.insert(e.name.clone(), e.clone()).is_some() {
+                        return Err(Diagnostic::new(
+                            format!("duplicate enum `{}`", e.name),
+                            e.span,
+                        ));
+                    }
+                }
+                Item::Impl(i) => {
+                    let Type::Named(target, _) = &i.target else {
+                        return Err(Diagnostic::new(
+                            "impl target not implemented: expected a named type",
+                            i.span,
+                        ));
+                    };
+                    if matches!(&i.interface, Some(Type::Named(n, _)) if n == "Error" || n == "std::Error")
+                    {
+                        r.error_types.insert(target.clone());
+                    }
+                    for f in &i.methods {
+                        let mut f = f.clone();
+                        let mut generics = i.generics.clone();
+                        generics.extend(f.generics.clone());
+                        f.generics = generics;
+                        if let Some(receiver) = f.params.first_mut()
+                            && receiver.name == "this"
+                        {
+                            receiver.ty = i.target.clone();
+                        }
+                        let key = format!("{target}::{}", f.name);
+                        if r.functions.insert(key.clone(), f.clone()).is_some() {
+                            return Err(Diagnostic::new(
+                                format!("duplicate method `{key}`"),
+                                f.span,
+                            ));
+                        }
+                    }
+                }
+                Item::Use(u) => {
+                    if let Some(last) = u.path.last() {
+                        let alias = u.alias.as_ref().unwrap_or(last).clone();
+                        if r.aliases.insert(alias.clone(), u.path.join("::")).is_some() {
+                            return Err(Diagnostic::new(
+                                format!("duplicate import alias `{alias}`"),
+                                u.span,
+                            ));
+                        }
+                    } else {
+                        return Err(Diagnostic::new("empty import path", u.span));
+                    }
+                }
+                // Interfaces are declarations only. Dynamic interface values/casts
+                // are rejected below; ordinary struct methods dispatch by name.
+                Item::Interface(_) => {}
+            }
+        }
+        Ok(r)
+    }
+    fn error(&self, message: impl Into<String>, span: Span) -> Signal {
+        let mut message = message.into();
+        if !self.frames.is_empty() {
+            message.push_str("\ncall stack:");
+            for f in self.frames.iter().rev() {
+                message.push_str(&format!(
+                    "\n  at {} ({}..{})",
+                    f.name, f.span.start, f.span.end
+                ));
+            }
+        }
+        Signal::Error(Diagnostic::new(message, span))
+    }
+    fn unhandled(&mut self, s: Signal, span: Span) -> Diagnostic {
+        match s {
+            Signal::Error(d) => d,
+            Signal::Throw(value, at) => match self.thrown_message(&value, at) {
+                Ok(message) => Diagnostic::new(format!("uncaught Error: {message}"), at),
+                Err(Signal::Error(diagnostic)) => diagnostic,
+                Err(_) => Diagnostic::new(
+                    "Error.message() failed while reporting an uncaught Error",
+                    at,
+                ),
+            },
+            Signal::Return(_) => Diagnostic::new("return outside a function", span),
+            Signal::Break(s) => Diagnostic::new("break outside a loop", s),
+            Signal::Continue(s) => Diagnostic::new("continue outside a loop", s),
+        }
+    }
+    fn nesting_units(&self) -> usize {
+        self.frames.len() + self.block_depth + self.expression_depth
+    }
+    fn tick(&mut self, span: Span) -> Eval<()> {
+        if self.steps >= self.options.instruction_limit {
+            return Err(self.error(
+                format!(
+                    "instruction limit ({}) exceeded",
+                    self.options.instruction_limit
+                ),
+                span,
+            ));
+        }
+        self.steps += 1;
+        Ok(())
+    }
+    fn canonical(&self, path: &[String]) -> String {
+        let mut p = path.to_vec();
+        let mut seen = BTreeSet::new();
+        for _ in 0..32 {
+            let Some(first) = p.first() else { break };
+            let Some(alias) = self.aliases.get(first) else {
+                break;
+            };
+            if !seen.insert(first.clone()) {
+                break;
+            };
+            let mut next: Vec<String> = alias.split("::").map(str::to_owned).collect();
+            next.extend_from_slice(&p[1..]);
+            p = next;
+        }
+        p.join("::")
+    }
+    fn bind(
+        &self,
+        env: &Rc<Environment>,
+        name: &str,
+        value: Value,
+        mutable: bool,
+        ty: Option<Type>,
+        span: Span,
+    ) -> Eval<()> {
+        if env.bindings.borrow().contains_key(name) {
+            return Err(self.error(format!("duplicate local binding `{name}`"), span));
+        }
+        env.bindings.borrow_mut().insert(
+            name.to_owned(),
+            Binding {
+                place: Place {
+                    root: Rc::new(RefCell::new(value)),
+                    projections: vec![],
+                    binding_depth: 0,
+                    writable: mutable,
+                    ty,
+                },
+                borrowed: false,
+            },
+        );
+        Ok(())
+    }
+    fn read_place(&self, p: &Place, span: Span, copy: bool) -> Eval<Value> {
+        let mut v = p.root.borrow().shallow();
+        for projection in &p.projections {
+            v = match projection {
+                Projection::Field(n) => match &v {
+                    Value::Struct { fields, .. } => fields
+                        .get(n)
+                        .map(Value::shallow)
+                        .ok_or_else(|| self.error(format!("unknown field `{n}`"), span))?,
+                    _ => return Err(self.error("field access requires a struct", span)),
+                },
+                Projection::Index(i) => self.index(&v, *i, span, false)?,
+            };
+        }
+        Ok(if copy { v.clone() } else { v })
+    }
+    fn index(&self, v: &Value, i: usize, span: Span, copy: bool) -> Eval<Value> {
+        let value = match v {
+            Value::Array(s) => s.borrow().get(i).map(Value::shallow),
+            Value::Vec(v) => {
+                let (s, len) = v.backing();
+                if i < len {
+                    s.borrow().get(i).map(Value::shallow)
+                } else {
+                    None
+                }
+            }
+            Value::Slice(s) => {
+                if i < s.len {
+                    s.storage.borrow().get(s.start + i).map(Value::shallow)
+                } else {
+                    None
+                }
+            }
+            Value::String(s) => s.chars().nth(i).map(Value::Char),
+            _ => return Err(self.error(format!("cannot index {}", v.type_name()), span)),
+        }
+        .ok_or_else(|| self.error(format!("index {i} out of bounds"), span))?;
+        Ok(if copy { value.clone() } else { value })
+    }
+    fn resolve_place(&mut self, e: &Expr, env: &Rc<Environment>) -> Eval<Place> {
+        if self.expression_depth >= 24 || self.nesting_units() >= 48 {
+            return Err(self.error("place nesting limit exceeded", e.span));
+        }
+        self.expression_depth += 1;
+        let result = self.resolve_place_inner(e, env);
+        self.expression_depth -= 1;
+        result
+    }
+    fn resolve_place_inner(&mut self, e: &Expr, env: &Rc<Environment>) -> Eval<Place> {
+        match &e.kind {
+            ExprKind::Path(p) if p.len() == 1 => {
+                env.lookup(&p[0]).map(|b| b.place).ok_or_else(|| {
+                    self.error(
+                        format!("`{}` is not a local storage location", p[0]),
+                        e.span,
+                    )
+                })
+            }
+            ExprKind::Field { base, name } => {
+                let mut p = self.resolve_place(base, env)?;
+                p.ty = self.field_type(&self.read_place(&p, e.span, false)?, name, p.ty.as_ref());
+                p.projections.push(Projection::Field(name.clone()));
+                self.read_place(&p, e.span, false)?;
+                Ok(p)
+            }
+            ExprKind::Index { base, index } => {
+                let mut p = self.resolve_place(base, env)?;
+                let v = self.eval(index, env)?;
+                let i = self.integer_index(v, index.span)?;
+                p.ty = self.element_type(p.ty.as_ref(), &self.read_place(&p, e.span, false)?);
+                p.projections.push(Projection::Index(i));
+                self.read_place(&p, e.span, false)?;
+                Ok(p)
+            }
+            _ => Err(self.error(
+                "assignment or ref argument requires a storage location, not a temporary",
+                e.span,
+            )),
+        }
+    }
+    fn rooted_local(mut e: &Expr, env: &Rc<Environment>) -> bool {
+        loop {
+            match &e.kind {
+                ExprKind::Path(p) => return p.len() == 1 && env.lookup(&p[0]).is_some(),
+                ExprKind::Field { base, .. } | ExprKind::Index { base, .. } => e = base,
+                _ => return false,
+            }
+        }
+    }
+    fn receiver(&mut self, e: &Expr, env: &Rc<Environment>) -> Eval<(Value, Option<Place>)> {
+        if self.expression_depth >= 24 || self.nesting_units() >= 48 {
+            return Err(self.error("receiver nesting limit exceeded", e.span));
+        }
+        self.expression_depth += 1;
+        let result = self.receiver_inner(e, env);
+        self.expression_depth -= 1;
+        result
+    }
+    fn receiver_inner(&mut self, e: &Expr, env: &Rc<Environment>) -> Eval<(Value, Option<Place>)> {
+        match &e.kind {
+            ExprKind::Path(p) if p.len() == 1 && env.lookup(&p[0]).is_some() => {
+                let place = self.resolve_place(e, env)?;
+                let value = self.read_place(&place, e.span, false)?;
+                Ok((value, Some(place)))
+            }
+            ExprKind::Index { base, index } => {
+                let (value, place) = self.receiver(base, env)?;
+                let idx = self.eval(index, env)?;
+                if let Value::Range {
+                    start,
+                    end,
+                    inclusive,
+                } = idx
+                {
+                    return Ok((self.slice(value, start, end, inclusive, e.span)?, None));
+                }
+                let i = self.integer_index(idx, index.span)?;
+                let element_ty =
+                    self.element_type(place.as_ref().and_then(|p| p.ty.as_ref()), &value);
+                let value = self.index(&value, i, e.span, false)?;
+                let place = place.map(|mut p| {
+                    p.ty = element_ty;
+                    p.projections.push(Projection::Index(i));
+                    p
+                });
+                Ok((value, place))
+            }
+            ExprKind::Field { base, name } if Self::rooted_local(base, env) => {
+                let (value, place) = self.receiver(base, env)?;
+                let field_ty =
+                    self.field_type(&value, name, place.as_ref().and_then(|p| p.ty.as_ref()));
+                let Value::Struct { fields, .. } = value else {
+                    return Err(self.error("field access requires a struct", e.span));
+                };
+                let value = fields
+                    .get(name)
+                    .map(Value::shallow)
+                    .ok_or_else(|| self.error(format!("unknown field `{name}`"), e.span))?;
+                let place = place.map(|mut p| {
+                    p.ty = field_ty;
+                    p.projections.push(Projection::Field(name.clone()));
+                    p
+                });
+                Ok((value, place))
+            }
+            _ => Ok((self.eval(e, env)?, None)),
+        }
+    }
+    fn writable(&self, p: &Place, span: Span) -> Eval<()> {
+        if p.writable || p.projections.len() > p.binding_depth {
+            Ok(())
+        } else {
+            Err(self.error("cannot reassign const binding; use var", span))
+        }
+    }
+    fn field_type(&self, v: &Value, name: &str, declared: Option<&Type>) -> Option<Type> {
+        let Value::Struct {
+            name: struct_name,
+            fields,
+        } = v
+        else {
+            return None;
+        };
+        let mut types = self.current_types();
+        if let Some(def) = self.structs.get(struct_name) {
+            for generic in &def.generics {
+                types.remove(&generic.name);
+            }
+            if let Some(Type::Named(n, args)) = declared.map(|t| self.resolve_type(t))
+                && &n == struct_name
+            {
+                for (generic, ty) in def.generics.iter().zip(args) {
+                    types.insert(generic.name.clone(), ty);
+                }
+            }
+            let names = def.generics.iter().map(|g| g.name.clone()).collect();
+            for field in &def.fields {
+                if let Some(value) = fields.get(&field.name) {
+                    Self::infer_types(&field.ty, &self.value_type(value), &names, &mut types);
+                }
+            }
+            for generic in &def.generics {
+                types.entry(generic.name.clone()).or_insert(Type::Infer);
+            }
+            if let Some(field) = def.fields.iter().find(|f| f.name == name) {
+                return Some(Self::substitute(&field.ty, &types, 0));
+            }
+        }
+        fields.get(name).map(|v| self.value_type(v))
+    }
+    fn value_type(&self, v: &Value) -> Type {
+        self.value_type_at(v, 0)
+    }
+    fn value_type_at(&self, v: &Value, depth: usize) -> Type {
+        if depth >= 16 {
+            return Type::Infer;
+        }
+        match v {
+            Value::Unit => Type::Unit,
+            Value::Null => Type::Nullable(Box::new(Type::Infer)),
+            Value::Array(s) => Type::Array(
+                Box::new(
+                    s.borrow()
+                        .first()
+                        .map(|v| self.value_type_at(v, depth + 1))
+                        .unwrap_or(Type::Infer),
+                ),
+                s.borrow().len(),
+            ),
+            Value::Vec(v) => {
+                let (s, len) = v.backing();
+                let ty = v.inner.borrow().element_type.clone().unwrap_or_else(|| {
+                    if len > 0 {
+                        s.borrow()
+                            .first()
+                            .map(|v| self.value_type_at(v, depth + 1))
+                            .unwrap_or(Type::Infer)
+                    } else {
+                        Type::Infer
+                    }
+                });
+                Type::Named("List".into(), vec![ty])
+            }
+            Value::Slice(v) => Type::Slice(Box::new(
+                v.storage
+                    .borrow()
+                    .get(v.start)
+                    .filter(|_| v.len > 0)
+                    .map(|v| self.value_type_at(v, depth + 1))
+                    .unwrap_or(Type::Infer),
+            )),
+            Value::Struct { name, fields } => {
+                let mut types = BTreeMap::new();
+                if let Some(def) = self.structs.get(name) {
+                    let names = def.generics.iter().map(|g| g.name.clone()).collect();
+                    for field in &def.fields {
+                        if let Some(value) = fields.get(&field.name) {
+                            Self::infer_types(
+                                &field.ty,
+                                &self.value_type_at(value, depth + 1),
+                                &names,
+                                &mut types,
+                            );
+                        }
+                    }
+                    Type::Named(
+                        name.clone(),
+                        def.generics
+                            .iter()
+                            .map(|g| types.get(&g.name).cloned().unwrap_or(Type::Infer))
+                            .collect(),
+                    )
+                } else {
+                    Type::named(name)
+                }
+            }
+            _ => Type::named(v.type_name()),
+        }
+    }
+    fn normalize_type(ty: &Type) -> Type {
+        match ty {
+            Type::Named(n, args) => Type::Named(
+                match n.as_str() {
+                    "int" => "int64".into(),
+                    "float" => "float64".into(),
+                    _ => n.clone(),
+                },
+                args.iter().map(Self::normalize_type).collect(),
+            ),
+            Type::Nullable(t) => Type::Nullable(Box::new(Self::normalize_type(t))),
+            _ => ty.clone(),
+        }
+    }
+    fn current_types(&self) -> BTreeMap<String, Type> {
+        self.frames
+            .last()
+            .map(|f| f.types.clone())
+            .unwrap_or_default()
+    }
+    fn substitute(ty: &Type, types: &BTreeMap<String, Type>, depth: usize) -> Type {
+        if depth >= 32 {
+            return Type::Infer;
+        }
+        match ty {
+            Type::Named(n, args) if args.is_empty() && types.contains_key(n) => {
+                let replacement = &types[n];
+                if replacement == ty {
+                    ty.clone()
+                } else {
+                    Self::substitute(replacement, types, depth + 1)
+                }
+            }
+            Type::Named(n, args) => Type::Named(
+                n.clone(),
+                args.iter()
+                    .map(|t| Self::substitute(t, types, depth + 1))
+                    .collect(),
+            ),
+            Type::Nullable(t) => Type::Nullable(Box::new(Self::substitute(t, types, depth + 1))),
+            Type::Slice(t) => Type::Slice(Box::new(Self::substitute(t, types, depth + 1))),
+            Type::Array(t, n) => Type::Array(Box::new(Self::substitute(t, types, depth + 1)), *n),
+            _ => ty.clone(),
+        }
+    }
+    fn resolve_type(&self, ty: &Type) -> Type {
+        Self::substitute(ty, &self.current_types(), 0)
+    }
+    fn infer_types(
+        formal: &Type,
+        actual: &Type,
+        names: &BTreeSet<String>,
+        types: &mut BTreeMap<String, Type>,
+    ) {
+        match (formal, actual) {
+            (Type::Named(n, args), actual) if args.is_empty() && names.contains(n) => {
+                if !matches!(actual, Type::Infer)
+                    && !matches!(actual, Type::Nullable(t) if matches!(**t, Type::Infer))
+                {
+                    types.entry(n.clone()).or_insert_with(|| actual.clone());
+                }
+            }
+            (Type::Named(a, args), Type::Named(b, values)) if a == b => {
+                for (arg, value) in args.iter().zip(values) {
+                    Self::infer_types(arg, value, names, types);
+                }
+            }
+            (Type::Nullable(a), Type::Nullable(b))
+            | (Type::Slice(a), Type::Slice(b))
+            | (Type::Array(a, _), Type::Array(b, _)) => Self::infer_types(a, b, names, types),
+            (Type::Nullable(a), actual) => Self::infer_types(a, actual, names, types),
+            (Type::Slice(a), Type::Array(b, _)) => Self::infer_types(a, b, names, types),
+            (Type::Slice(a), Type::Named(n, args)) if n == "List" && args.len() == 1 => {
+                Self::infer_types(a, &args[0], names, types)
+            }
+            _ => {}
+        }
+    }
+    fn capture_environment(&self, env: &Rc<Environment>, span: Span) -> Eval<Rc<Environment>> {
+        let captured = Environment::new(None);
+        let mut next = Some(env.clone());
+        while let Some(current) = next {
+            for (name, binding) in current.bindings.borrow().iter() {
+                if captured.bindings.borrow().contains_key(name) {
+                    continue;
+                }
+                let binding = if binding.place.writable {
+                    binding.clone()
+                } else {
+                    Binding {
+                        place: Place {
+                            root: Rc::new(RefCell::new(self.read_place(
+                                &binding.place,
+                                span,
+                                true,
+                            )?)),
+                            projections: vec![],
+                            binding_depth: 0,
+                            writable: false,
+                            ty: binding.place.ty.clone(),
+                        },
+                        borrowed: false,
+                    }
+                };
+                captured.bindings.borrow_mut().insert(name.clone(), binding);
+            }
+            next = current.parent.clone();
+        }
+        Ok(captured)
+    }
+    fn field_value(&self, value: Value, name: &str, span: Span) -> Eval<Value> {
+        match value {
+            Value::Struct { mut fields, .. } => fields
+                .remove(name)
+                .ok_or_else(|| self.error(format!("unknown field `{name}`"), span)),
+            Value::Null => Err(self.error("field access on null", span)),
+            _ => Err(self.error("field access requires a struct", span)),
+        }
+    }
+    fn thrown_message(&mut self, value: &Value, span: Span) -> Eval<String> {
+        if let Value::Struct { fields, name } = value {
+            if name == "Error"
+                && let Some(Value::String(message)) = fields.get("message")
+            {
+                return Ok(message.clone());
+            }
+            if let Some(f) = self.functions.get(&format!("{name}::message")).cloned() {
+                let args = vec![CallArg {
+                    value: value.clone(),
+                    place: None,
+                    mutable: true,
+                }];
+                return match self.invoke(&f, args, None, span)? {
+                    Value::String(message) => Ok(message),
+                    _ => Err(self.error("Error.message() must return string", span)),
+                };
+            }
+        }
+        Err(self.error("Error implementation has no message() method", span))
+    }
+    fn element_type(&self, ty: Option<&Type>, v: &Value) -> Option<Type> {
+        match ty {
+            Some(Type::Array(t, _) | Type::Slice(t)) => Some(*t.clone()),
+            Some(Type::Named(n, args)) if n == "List" => args.first().cloned(),
+            _ => match self.value_type(v) {
+                Type::Array(t, _) => Some(*t),
+                Type::Named(n, args) if n == "List" => args.first().cloned(),
+                _ => None,
+            },
+        }
+    }
+    fn preserve_numeric(&self, v: Value, old: &Value) -> Value {
+        match old {
+            Value::Integer { bits, unsigned, .. } => {
+                if let Some((raw, _, _)) = integer(&v) {
+                    integer_value(raw, *bits, *unsigned)
+                } else {
+                    v
+                }
+            }
+            Value::Float32(_) => floating(&v)
+                .map(|(f, _)| Value::Float32(f as f32))
+                .unwrap_or(v),
+            _ => v,
+        }
+    }
+    fn write_place(&self, p: &Place, v: Value, span: Span) -> Eval<()> {
+        self.writable(p, span)?;
+        let v = if let Some(ty) = &p.ty {
+            self.coerce(v, ty, span)?
+        } else {
+            v
+        };
+        if p.projections.is_empty() {
+            if matches!(&*p.root.borrow(), Value::Vec(_) | Value::Array(_))
+                && matches!(v, Value::Slice(_))
+            {
+                return Err(self.error("cannot replace an Array/List binding with a View", span));
+            }
+            let v = self.preserve_numeric(v, &p.root.borrow());
+            *p.root.borrow_mut() = v;
+            return Ok(());
+        }
+        // Never hold a mutable cell borrow while traversing shared containers:
+        // a vector may contain aliases to itself.
+        let mut root = p.root.borrow().shallow();
+        self.write_nested(&mut root, &p.projections, v, span)?;
+        *p.root.borrow_mut() = root;
+        Ok(())
+    }
+    fn write_nested(
+        &self,
+        target: &mut Value,
+        path: &[Projection],
+        value: Value,
+        span: Span,
+    ) -> Eval<()> {
+        let Some((head, tail)) = path.split_first() else {
+            *target = self.preserve_numeric(value, target);
+            return Ok(());
+        };
+        match head {
+            Projection::Field(name) => {
+                let Value::Struct { fields, .. } = target else {
+                    return Err(self.error("field assignment requires a struct", span));
+                };
+                let field = fields
+                    .get_mut(name)
+                    .ok_or_else(|| self.error(format!("unknown field `{name}`"), span))?;
+                self.write_nested(field, tail, value, span)
+            }
+            Projection::Index(i) => {
+                let (storage, i) = match target {
+                    Value::Array(s) => (s.clone(), *i),
+                    Value::Vec(v) => {
+                        let (s, len) = v.backing();
+                        if *i >= len {
+                            return Err(self.error(format!("index {i} out of bounds"), span));
+                        }
+                        (s, *i)
+                    }
+                    Value::Slice(s) if *i < s.len => (s.storage.clone(), s.start + *i),
+                    Value::Slice(_) => {
+                        return Err(self.error(format!("index {i} out of bounds"), span));
+                    }
+                    _ => {
+                        return Err(
+                            self.error("index assignment requires an Array, List, or slice", span)
+                        );
+                    }
+                };
+                let mut child = storage
+                    .borrow()
+                    .get(i)
+                    .map(Value::shallow)
+                    .ok_or_else(|| self.error(format!("index {i} out of bounds"), span))?;
+                self.write_nested(&mut child, tail, value, span)?;
+                let mut data = storage.borrow_mut();
+                let slot = data
+                    .get_mut(i)
+                    .ok_or_else(|| self.error(format!("index {i} out of bounds"), span))?;
+                *slot = child;
+                Ok(())
+            }
+        }
+    }
+    fn integer_index(&self, v: Value, span: Span) -> Eval<usize> {
+        match integer(&v) {
+            Some((i, _, _)) => usize::try_from(i)
+                .map_err(|_| self.error("index must be a nonnegative integer", span)),
+            None => Err(self.error("index must be an integer", span)),
+        }
+    }
+    fn eval_expected(&mut self, e: &Expr, ty: Option<&Type>, env: &Rc<Environment>) -> Eval<Value> {
+        if matches!(ty.map(|t| self.resolve_type(t)), Some(Type::Slice(_))) {
+            let (value, _) = self.receiver(e, env)?;
+            Ok(value)
+        } else {
+            self.eval(e, env)
+        }
+    }
+    fn eval(&mut self, e: &Expr, env: &Rc<Environment>) -> Eval<Value> {
+        self.tick(e.span)?;
+        if self.expression_depth >= 24 || self.nesting_units() >= 48 {
+            return Err(self.error("expression nesting limit exceeded", e.span));
+        }
+        self.expression_depth += 1;
+        let result = self.eval_inner(e, env);
+        self.expression_depth -= 1;
+        result
+    }
+    fn eval_inner(&mut self, e: &Expr, env: &Rc<Environment>) -> Eval<Value> {
+        use ExprKind::*;
+        match &e.kind {
+            Int(v) => Ok(Value::Int(*v)),
+            Float(v) => Ok(Value::Float(*v)),
+            Bool(v) => Ok(Value::Bool(*v)),
+            String(v) => Ok(Value::String(v.clone())),
+            Char(v) => Ok(Value::Char(*v)),
+            Unit => Ok(Value::Unit),
+            Null => Ok(Value::Null),
+            Path(path) => self.path(path, env, e.span),
+            Array(es) | Vec(es) => {
+                let mut values = std::vec::Vec::with_capacity(es.len());
+                for x in es {
+                    values.push(self.eval(x, env)?);
+                }
+                Ok(if matches!(&e.kind, Array(_)) {
+                    Value::Array(Rc::new(RefCell::new(values)))
+                } else {
+                    let element_type = values
+                        .iter()
+                        .find(|v| !matches!(v, Value::Null))
+                        .map(|v| self.value_type(v))
+                        .map(|ty| {
+                            if values.iter().any(|v| matches!(v, Value::Null)) {
+                                Type::Nullable(Box::new(ty))
+                            } else {
+                                ty
+                            }
+                        });
+                    let vector = VectorValue::new(values);
+                    vector.inner.borrow_mut().element_type = element_type;
+                    Value::Vec(vector)
+                })
+            }
+            Struct { name, fields } => {
+                let name = self.canonical(name);
+                if name == "Error" || name == "std::Error" {
+                    if fields.len() != 1 || fields[0].0 != "message" {
+                        return Err(self.error("Error requires the message field", e.span));
+                    }
+                    let message = self.eval(&fields[0].1, env)?;
+                    let message = self.coerce(message, &Type::named("string"), e.span)?;
+                    return Ok(Value::Struct {
+                        name: "Error".into(),
+                        fields: BTreeMap::from([("message".into(), message)]),
+                    });
+                }
+                let def = self
+                    .structs
+                    .get(&name)
+                    .cloned()
+                    .ok_or_else(|| self.error(format!("unknown struct `{name}`"), e.span))?;
+                let mut result = BTreeMap::new();
+                let mut types = self.current_types();
+                for generic in &def.generics {
+                    types.remove(&generic.name);
+                }
+                let names = def.generics.iter().map(|g| g.name.clone()).collect();
+                for (key, expr) in fields {
+                    let field = def.fields.iter().find(|f| f.name == *key).ok_or_else(|| {
+                        self.error(format!("unknown field `{name}.{key}`"), expr.span)
+                    })?;
+                    if result.contains_key(key) {
+                        return Err(self.error(format!("duplicate field `{key}`"), expr.span));
+                    }
+                    let value = self.eval_expected(expr, Some(&field.ty), env)?;
+                    Self::infer_types(&field.ty, &self.value_type(&value), &names, &mut types);
+                    result.insert(key.clone(), value);
+                }
+                for generic in &def.generics {
+                    types.entry(generic.name.clone()).or_insert(Type::Infer);
+                }
+                for field in &def.fields {
+                    let value = result.remove(&field.name).ok_or_else(|| {
+                        self.error(format!("missing field `{name}.{}`", field.name), e.span)
+                    })?;
+                    result.insert(
+                        field.name.clone(),
+                        self.coerce(value, &Self::substitute(&field.ty, &types, 0), e.span)?,
+                    );
+                }
+                Ok(Value::Struct {
+                    name,
+                    fields: result,
+                })
+            }
+            Unary { op, expr } => {
+                let v = self.eval(expr, env)?;
+                match (op, v) {
+                    (UnaryOp::Neg, Value::Int(i)) => Ok(Value::Int(i.wrapping_neg())),
+                    (
+                        UnaryOp::Neg,
+                        Value::Integer {
+                            value,
+                            bits,
+                            unsigned,
+                        },
+                    ) => Ok(integer_value(value.wrapping_neg(), bits, unsigned)),
+                    (UnaryOp::Neg, Value::Float(f)) => Ok(Value::Float(-f)),
+                    (UnaryOp::Neg, Value::Float32(f)) => Ok(Value::Float32(-f)),
+                    (UnaryOp::Not, Value::Bool(b)) => Ok(Value::Bool(!b)),
+                    (UnaryOp::Not, Value::Int(i)) => Ok(Value::Int(!i)),
+                    (
+                        UnaryOp::Not,
+                        Value::Integer {
+                            value,
+                            bits,
+                            unsigned,
+                        },
+                    ) => Ok(integer_value(!value, bits, unsigned)),
+                    _ => Err(self.error("invalid operand for unary operator", e.span)),
+                }
+            }
+            Binary { op, left, right } => {
+                let l = self.eval(left, env)?;
+                if matches!(op, BinaryOp::And | BinaryOp::Or) {
+                    let Value::Bool(b) = l else {
+                        return Err(
+                            self.error("logical operators require bool operands", left.span)
+                        );
+                    };
+                    if (*op == BinaryOp::And && !b) || (*op == BinaryOp::Or && b) {
+                        return Ok(Value::Bool(b));
+                    }
+                    let r = self.eval(right, env)?;
+                    let Value::Bool(b) = r else {
+                        return Err(
+                            self.error("logical operators require bool operands", right.span)
+                        );
+                    };
+                    return Ok(Value::Bool(b));
+                }
+                let r = self.eval(right, env)?;
+                self.binary(*op, l, r, e.span)
+            }
+            Call {
+                callee,
+                type_args,
+                args,
+            } => self.call(callee, type_args, args, env, e.span),
+            Field { base, name } => {
+                let v = self.eval(base, env)?;
+                match v {
+                    Value::Struct { mut fields, .. } => fields
+                        .remove(name)
+                        .ok_or_else(|| self.error(format!("unknown field `{name}`"), e.span)),
+                    Value::Namespace(n) => self.path(&[n, name.clone()], env, e.span),
+                    _ => Err(self.error(
+                        "field access requires a struct; method values are not implemented",
+                        e.span,
+                    )),
+                }
+            }
+            Index { base, index } => {
+                // A range creates a view of the actual backing rather than a value
+                // copy. Element reads still copy array/struct values.
+                let (v, _) = self.receiver(base, env)?;
+                let index = self.eval(index, env)?;
+                match index {
+                    Value::Range {
+                        start,
+                        end,
+                        inclusive,
+                    } => self.slice(v, start, end, inclusive, e.span),
+                    vindex => {
+                        let i = self.integer_index(vindex, e.span)?;
+                        self.index(&v, i, e.span, true)
+                    }
+                }
+            }
+            Range {
+                start,
+                end,
+                inclusive,
+            } => {
+                let start = self.range_bound(start, env, e.span)?;
+                let end = self.range_bound(end, env, e.span)?;
+                Ok(Value::Range {
+                    start,
+                    end,
+                    inclusive: *inclusive,
+                })
+            }
+            Try(expr) => self.eval(expr, env),
+            SafeField { base, name } => {
+                let value = self.eval(base, env)?;
+                if matches!(value, Value::Null) {
+                    return Ok(Value::Null);
+                }
+                self.field_value(value, name, e.span)
+            }
+            Coalesce { left, right } => {
+                let value = self.eval(left, env)?;
+                if matches!(value, Value::Null) {
+                    self.eval(right, env)
+                } else {
+                    Ok(value)
+                }
+            }
+            Cast { expr, ty } => {
+                let v = self.eval_expected(expr, Some(ty), env)?;
+                self.cast(v, ty, e.span)
+            }
+            Closure {
+                params,
+                return_type,
+                throws,
+                body,
+            } => {
+                if env.captures_borrow() {
+                    return Err(self.error("closures capturing ref parameter views are not implemented (views must not escape)",e.span));
+                }
+                Ok(Value::Closure(Rc::new(ClosureValue {
+                    params: params.clone(),
+                    return_type: return_type.clone(),
+                    throws: *throws,
+                    types: self.current_types(),
+                    body: body.clone(),
+                    environment: self.capture_environment(env, e.span)?,
+                })))
+            }
+            Spawn(_) => Err(self.error(
+                "spawn not implemented: reference interpreter has no concurrent task runtime",
+                e.span,
+            )),
+        }
+    }
+    fn range_bound(
+        &mut self,
+        e: &Option<Box<Expr>>,
+        env: &Rc<Environment>,
+        span: Span,
+    ) -> Eval<Option<i64>> {
+        match e {
+            None => Ok(None),
+            Some(e) => match self.eval(e, env)?.as_int() {
+                Some(i) => Ok(Some(i)),
+                None => Err(self.error("range bounds must be integers", span)),
+            },
+        }
+    }
+    fn slice(
+        &self,
+        v: Value,
+        start: Option<i64>,
+        end: Option<i64>,
+        inclusive: bool,
+        span: Span,
+    ) -> Eval<Value> {
+        let (storage, offset, len) = match v {
+            Value::Array(s) => {
+                let len = s.borrow().len();
+                (s, 0, len)
+            }
+            Value::Vec(v) => {
+                let (s, len) = v.backing();
+                (s, 0, len)
+            }
+            Value::Slice(s) => (s.storage, s.start, s.len),
+            Value::String(s) => {
+                let chars: Vec<char> = s.chars().collect();
+                let (start, end) = self.slice_bounds(start, end, inclusive, chars.len(), span)?;
+                return Ok(Value::String(chars[start..end].iter().collect()));
+            }
+            _ => return Err(self.error("range indexing requires a collection or string", span)),
+        };
+        let (start, end) = self.slice_bounds(start, end, inclusive, len, span)?;
+        Ok(Value::Slice(SliceValue {
+            storage,
+            start: offset + start,
+            len: end - start,
+        }))
+    }
+    fn slice_bounds(
+        &self,
+        start: Option<i64>,
+        end: Option<i64>,
+        inclusive: bool,
+        len: usize,
+        span: Span,
+    ) -> Eval<(usize, usize)> {
+        let start = match start {
+            Some(i) => usize::try_from(i)
+                .map_err(|_| self.error("slice start must be nonnegative", span))?,
+            None => 0,
+        };
+        let end = match end {
+            Some(i) => {
+                let end = usize::try_from(i)
+                    .map_err(|_| self.error("slice end must be nonnegative", span))?;
+                if inclusive {
+                    end.checked_add(1)
+                        .ok_or_else(|| self.error("slice end overflow", span))?
+                } else {
+                    end
+                }
+            }
+            None if inclusive => {
+                return Err(self.error("inclusive slice requires an end bound", span));
+            }
+            None => len,
+        };
+        if start > end || end > len {
+            return Err(self.error(
+                format!("slice range {start}..{end} out of bounds for length {len}"),
+                span,
+            ));
+        }
+        Ok((start, end))
+    }
+    fn path(&self, path: &[String], env: &Rc<Environment>, span: Span) -> Eval<Value> {
+        if path.len() == 1
+            && let Some(b) = env.lookup(&path[0])
+        {
+            return self.read_place(&b.place, span, true);
+        }
+        let name = self.canonical(path);
+        if self.functions.contains_key(&name) || Self::is_builtin(&name) {
+            return Ok(Value::Function(name));
+        }
+        if let Some((en, variant, arity)) = self.variant_info(&name) {
+            return if arity == 0 {
+                Ok(Value::Variant {
+                    enum_name: en,
+                    name: variant,
+                    values: vec![],
+                })
+            } else {
+                Ok(Value::Function(name))
+            };
+        }
+        if Self::is_namespace(&name)
+            || self.structs.contains_key(&name)
+            || self.enums.contains_key(&name)
+        {
+            return Ok(Value::Namespace(name));
+        }
+        Err(self.error(format!("unknown name `{name}`"), span))
+    }
+    fn is_namespace(n: &str) -> bool {
+        matches!(
+            n,
+            "std"
+                | "std::io"
+                | "std::math"
+                | "std::fs"
+                | "std::resource"
+                | "io"
+                | "math"
+                | "fs"
+                | "resource"
+        )
+    }
+    fn builtin_name(n: &str) -> &str {
+        n.strip_prefix("std::").unwrap_or(n)
+    }
+    fn is_builtin(n: &str) -> bool {
+        matches!(
+            Self::builtin_name(n),
+            "assert"
+                | "assert_eq"
+                | "io::print"
+                | "io::println"
+                | "math::sqrt"
+                | "math::abs"
+                | "fs::readText"
+                | "resource::readText"
+                | "len"
+                | "clone"
+                | "panic"
+                | "Error"
+                | "int"
+                | "int8"
+                | "int16"
+                | "int32"
+                | "int64"
+                | "uint8"
+                | "uint16"
+                | "uint32"
+                | "uint64"
+                | "float"
+                | "float32"
+                | "float64"
+                | "char"
+        )
+    }
+    fn variant_info(&self, path: &str) -> Option<(String, String, usize)> {
+        let (en, n) = path.rsplit_once("::").unwrap_or(("", path));
+        self.enums
+            .get(en)
+            .and_then(|e| e.variants.iter().find(|v| v.name == n))
+            .map(|v| (en.into(), n.into(), v.payload.len()))
+    }
+    fn arguments(&mut self, args: &[Argument], env: &Rc<Environment>) -> Eval<Vec<CallArg>> {
+        self.arguments_expected(args, env, &[])
+    }
+    fn arguments_expected(
+        &mut self,
+        args: &[Argument],
+        env: &Rc<Environment>,
+        params: &[Parameter],
+    ) -> Eval<Vec<CallArg>> {
+        let mut result = Vec::with_capacity(args.len());
+        for (index, a) in args.iter().enumerate() {
+            if a.mutable {
+                let p = self.resolve_place(&a.value, env)?;
+                if !p.projections.is_empty() || !p.writable {
+                    return Err(
+                        self.error("ref requires a writable scalar root binding", a.value.span)
+                    );
+                }
+                let value = self.read_place(&p, a.value.span, true)?;
+                if !scalar(&value) {
+                    return Err(self.error("ref supports scalar root bindings only", a.value.span));
+                }
+                result.push(CallArg {
+                    value,
+                    place: Some(p),
+                    mutable: true,
+                })
+            } else {
+                result.push(CallArg {
+                    value: self.eval_expected(&a.value, params.get(index).map(|p| &p.ty), env)?,
+                    place: None,
+                    mutable: false,
+                })
+            }
+        }
+        Ok(result)
+    }
+    fn call(
+        &mut self,
+        callee: &Expr,
+        type_args: &[Type],
+        args: &[Argument],
+        env: &Rc<Environment>,
+        span: Span,
+    ) -> Eval<Value> {
+        if type_args.iter().any(|t| matches!(t, Type::Dyn(_))) {
+            return Err(self.error("dynamic interface calls not implemented", span));
+        }
+        if let ExprKind::Field { base, name } = &callee.kind {
+            let (receiver, place) = self.receiver(base, env)?;
+            if let Value::Namespace(n) = receiver {
+                let path = format!("{n}::{name}");
+                let value = self.path(&[path], env, callee.span)?;
+                let params = match &value {
+                    Value::Function(name) => self
+                        .functions
+                        .get(name)
+                        .map(|f| f.params.clone())
+                        .unwrap_or_default(),
+                    _ => vec![],
+                };
+                let args = self.arguments_expected(args, env, &params)?;
+                return self.call_value_typed(value, args, type_args, span);
+            }
+            let method_key = format!("{}::{name}", receiver.type_name());
+            if let Some(f) = self.functions.get(&method_key).cloned() {
+                let Some(first) = f.params.first() else {
+                    return Err(self.error(
+                        "static method must be called with Type::method syntax",
+                        span,
+                    ));
+                };
+                if first.name != "this" {
+                    return Err(self.error("method has no implicit this parameter", span));
+                }
+                let mut arguments = vec![CallArg {
+                    value: receiver.clone(),
+                    place,
+                    mutable: first.mutable,
+                }];
+                arguments.extend(self.arguments_expected(args, env, &f.params[1..])?);
+                return self.invoke_typed(&f, arguments, None, type_args, BTreeMap::new(), span);
+            }
+            if !matches!(&receiver, Value::Struct { name: n, .. } if n == "Error" && name == "message")
+                && let Value::Struct { fields, .. } = &receiver
+                && let Some(value) = fields.get(name)
+            {
+                let value = value.clone();
+                let params = match &value {
+                    Value::Function(name) => self
+                        .functions
+                        .get(name)
+                        .map(|f| f.params.clone())
+                        .unwrap_or_default(),
+                    _ => vec![],
+                };
+                let args = self.arguments_expected(args, env, &params)?;
+                return self.call_value_typed(value, args, type_args, span);
+            }
+            let args = self.arguments(args, env)?;
+            return self.collection_method(receiver, place, name, args, span);
+        }
+        let value = self.eval(callee, env)?;
+        let params = match &value {
+            Value::Function(name) => self
+                .functions
+                .get(name)
+                .map(|f| f.params.clone())
+                .unwrap_or_default(),
+            Value::Closure(c) => c.params.clone(),
+            _ => vec![],
+        };
+        let args = self.arguments_expected(args, env, &params)?;
+        self.call_value_typed(value, args, type_args, span)
+    }
+    fn call_value(&mut self, value: Value, args: Vec<CallArg>, span: Span) -> Eval<Value> {
+        self.call_value_typed(value, args, &[], span)
+    }
+    fn call_value_typed(
+        &mut self,
+        value: Value,
+        args: Vec<CallArg>,
+        type_args: &[Type],
+        span: Span,
+    ) -> Eval<Value> {
+        match value {
+            Value::Function(name) => {
+                if let Some(f) = self.functions.get(&name).cloned() {
+                    return self.invoke_typed(&f, args, None, type_args, BTreeMap::new(), span);
+                }
+                if let Some((enum_name, name, arity)) = self.variant_info(&name) {
+                    self.arity(&args, arity, span)?;
+                    self.no_mut(&args, span)?;
+                    let mut values = Vec::new();
+                    for a in args {
+                        values.push(a.value);
+                    }
+                    return Ok(Value::Variant {
+                        enum_name,
+                        name,
+                        values,
+                    });
+                }
+                self.builtin(&name, args, span)
+            }
+            value @ Value::Variant { .. } if matches!(&value,Value::Variant {values,..} if values.is_empty()) =>
+            {
+                self.arity(&args, 0, span)?;
+                self.no_mut(&args, span)?;
+                Ok(value)
+            }
+            Value::Closure(c) => {
+                let f = Function {
+                    name: "<closure>".into(),
+                    public: false,
+                    generics: vec![],
+                    params: c.params.clone(),
+                    return_type: c.return_type.clone(),
+                    throws: c.throws,
+                    body: c.body.clone(),
+                    span,
+                };
+                self.invoke_typed(
+                    &f,
+                    args,
+                    Some(c.environment.clone()),
+                    type_args,
+                    c.types.clone(),
+                    span,
+                )
+            }
+            _ => Err(self.error("attempted to call a non-function value", span)),
+        }
+    }
+    fn invoke(
+        &mut self,
+        f: &Function,
+        args: Vec<CallArg>,
+        capture: Option<Rc<Environment>>,
+        span: Span,
+    ) -> Eval<Value> {
+        self.invoke_typed(f, args, capture, &[], BTreeMap::new(), span)
+    }
+    fn invoke_typed(
+        &mut self,
+        f: &Function,
+        args: Vec<CallArg>,
+        capture: Option<Rc<Environment>>,
+        type_args: &[Type],
+        mut types: BTreeMap<String, Type>,
+        span: Span,
+    ) -> Eval<Value> {
+        self.tick(span)?;
+        if self.frames.len() >= self.options.call_depth_limit.min(16) {
+            return Err(self.error("call depth limit exceeded", span));
+        }
+        self.arity(&args, f.params.len(), span)?;
+        if !type_args.is_empty() {
+            if type_args.len() != f.generics.len() {
+                return Err(self.error("generic argument count mismatch", span));
+            }
+            for (generic, ty) in f.generics.iter().zip(type_args) {
+                types.insert(generic.name.clone(), self.resolve_type(ty));
+            }
+        }
+        let names = f.generics.iter().map(|g| g.name.clone()).collect();
+        for (param, arg) in f.params.iter().zip(&args) {
+            let actual_type = if param.name == "this" {
+                arg.place
+                    .as_ref()
+                    .and_then(|p| p.ty.as_ref())
+                    .map(|ty| self.resolve_type(ty))
+                    .unwrap_or_else(|| self.value_type(&arg.value))
+            } else {
+                self.value_type(&arg.value)
+            };
+            if param.name == "this" {
+                types.insert("Self".into(), actual_type.clone());
+            }
+            Self::infer_types(&param.ty, &actual_type, &names, &mut types);
+        }
+        for generic in &f.generics {
+            types.entry(generic.name.clone()).or_insert(Type::Infer);
+        }
+        self.frames.push(Frame {
+            name: f.name.clone(),
+            span,
+            return_type: f.return_type.clone(),
+            types,
+        });
+        let result = self.invoke_frame(f, args, capture, span);
+        self.frames.pop();
+        result
+    }
+    fn invoke_frame(
+        &mut self,
+        f: &Function,
+        args: Vec<CallArg>,
+        capture: Option<Rc<Environment>>,
+        span: Span,
+    ) -> Eval<Value> {
+        let env = Environment::new(capture);
+        for (p, a) in f.params.iter().zip(args) {
+            let ty = self.resolve_type(&p.ty);
+            if p.name == "this" {
+                if !matches!(&a.value, Value::Struct { .. }) {
+                    return Err(self.error("this requires a struct receiver", p.span));
+                }
+                if let Some(mut place) = a.place {
+                    place.writable = false;
+                    place.binding_depth = place.projections.len();
+                    place.ty = Some(ty);
+                    env.bindings.borrow_mut().insert(
+                        p.name.clone(),
+                        Binding {
+                            place,
+                            borrowed: false,
+                        },
+                    );
+                } else {
+                    self.bind(&env, &p.name, a.value, false, Some(ty), p.span)?;
+                }
+                continue;
+            }
+            if p.mutable != a.mutable {
+                return Err(self.error(
+                    format!(
+                        "parameter `{}` {} an explicit ref argument",
+                        p.name,
+                        if p.mutable {
+                            "requires"
+                        } else {
+                            "does not accept"
+                        }
+                    ),
+                    span,
+                ));
+            }
+            if p.mutable {
+                let mut place = a
+                    .place
+                    .ok_or_else(|| self.error("ref argument requires caller storage", span))?;
+                if !place.writable || !place.projections.is_empty() || !scalar(&a.value) {
+                    return Err(self.error("ref requires a writable scalar root binding", span));
+                }
+                let actual_type = place
+                    .ty
+                    .as_ref()
+                    .map(|t| self.resolve_type(t))
+                    .filter(|t| !matches!(t, Type::Infer))
+                    .unwrap_or_else(|| self.value_type(&a.value));
+                let value = self.coerce(a.value.clone(), &ty, p.span)?;
+                if !matches!(ty, Type::Infer)
+                    && Self::normalize_type(&actual_type) != Self::normalize_type(&ty)
+                {
+                    return Err(self.error("ref parameter type must match caller storage", span));
+                }
+                if !scalar(&value) {
+                    return Err(self.error("ref supports scalar root bindings only", span));
+                }
+                place.ty = Some(ty);
+                if env
+                    .bindings
+                    .borrow_mut()
+                    .insert(
+                        p.name.clone(),
+                        Binding {
+                            place,
+                            borrowed: true,
+                        },
+                    )
+                    .is_some()
+                {
+                    return Err(self.error("duplicate parameter name", p.span));
+                }
+            } else {
+                let value = self.coerce(a.value, &ty, p.span)?;
+                self.bind(&env, &p.name, value, true, Some(ty), p.span)?;
+            }
+        }
+        match self.block(&f.body, &env) {
+            Err(Signal::Return(v)) => self.coerce(v, &f.return_type, f.span),
+            Ok(()) if matches!(f.return_type, Type::Unit | Type::Infer) => Ok(Value::Unit),
+            Ok(()) => Err(self.error(
+                format!("function `{}` ended without an explicit return", f.name),
+                f.span,
+            )),
+            Err(Signal::Break(s)) => Err(self.error("break outside a loop", s)),
+            Err(Signal::Continue(s)) => Err(self.error("continue outside a loop", s)),
+            Err(s) => Err(s),
+        }
+    }
+    fn arity(&self, args: &[CallArg], n: usize, span: Span) -> Eval<()> {
+        if args.len() == n {
+            Ok(())
+        } else {
+            Err(self.error(format!("expected {n} arguments, got {}", args.len()), span))
+        }
+    }
+    fn no_mut(&self, args: &[CallArg], span: Span) -> Eval<()> {
+        if args.iter().any(|a| a.mutable) {
+            Err(self.error(
+                "this builtin/constructor does not accept ref arguments",
+                span,
+            ))
+        } else {
+            Ok(())
+        }
+    }
+    fn condition(&mut self, e: &Expr, env: &Rc<Environment>) -> Eval<bool> {
+        match self.eval(e, env)? {
+            Value::Bool(b) => Ok(b),
+            _ => Err(self.error("condition must be bool", e.span)),
+        }
+    }
+    fn block(&mut self, body: &[Stmt], parent: &Rc<Environment>) -> Eval<()> {
+        if self.block_depth >= 24 || self.nesting_units() >= 48 {
+            return Err(self.error(
+                "block nesting limit exceeded",
+                body.first().map(|s| s.span).unwrap_or_default(),
+            ));
+        }
+        self.block_depth += 1;
+        let result = self.block_inner(body, parent);
+        self.block_depth -= 1;
+        result
+    }
+    fn block_inner(&mut self, body: &[Stmt], parent: &Rc<Environment>) -> Eval<()> {
+        let env = Environment::new(Some(parent.clone()));
+        let mut defers = Vec::new();
+        let mut result = Ok(());
+        for s in body {
+            if let StmtKind::Defer(body) = &s.kind {
+                self.tick(s.span)?;
+                defers.push((body, s.span));
+            } else if let Err(signal) = self.statement(s, &env) {
+                result = Err(signal);
+                break;
+            }
+        }
+        for (body, span) in defers.into_iter().rev() {
+            match self.block(body, &env) {
+                Ok(()) => {}
+                Err(Signal::Return(_) | Signal::Break(_) | Signal::Continue(_)) => {
+                    result = Err(self.error("defer body cannot return, break, or continue", span))
+                }
+                Err(s) => result = Err(s),
+            }
+        }
+        result
+    }
+    fn statement(&mut self, s: &Stmt, env: &Rc<Environment>) -> Eval<()> {
+        self.tick(s.span)?;
+        use StmtKind::*;
+        match &s.kind {
+            Let {name,mutable,ty,value}=>{let v=self.eval_expected(value,ty.as_ref(),env)?;let v=if let Some(ty)=ty {self.coerce(v,ty,s.span)?}else{v};self.bind(env,name,v,*mutable,ty.clone(),s.span)},
+            Assign {target,op,value}=>{let p=self.resolve_place(target,env)?;self.writable(&p,target.span)?;let old=if op.is_some() {Some(self.read_place(&p,target.span,true)?)}else{None};let v=self.eval_expected(value,p.ty.as_ref(),env)?;let v=if let (Some(op),Some(old))=(op,old) {self.binary(*op,old,v,s.span)?}else{v};
+                self.write_place(&p,v,s.span)},
+            Expr(e)=>{self.eval(e,env)?;Ok(())},Return(e)=>{let value=if let Some(e)=e {let ty=self.frames.last().map(|f| f.return_type.clone());self.eval_expected(e,ty.as_ref(),env)?}else{Value::Unit};Err(Signal::Return(value))},
+            Throw(e) => { let value = self.eval(e, env)?; let value = self.coerce(value, &Type::named("Error"), e.span)?; Err(Signal::Throw(value, e.span)) },
+            TryCatch { body, error, catch_body } => {
+                match self.block(body, env) {
+                    Err(Signal::Throw(value, _)) => {
+                        let local = Environment::new(Some(env.clone()));
+                        self.bind(&local, error, value, false, Some(Type::named("Error")), s.span)?;
+                        self.block(catch_body, &local)
+                    }
+                    result => result,
+                }
+            },
+            If {condition,then_body,else_body}=>{if self.condition(condition,env)? {self.block(then_body,env)}else{self.block(else_body,env)}},
+            While {condition,body}=>{loop {self.tick(s.span)?;if !self.condition(condition,env)? {break}match self.block(body,env) {Ok(())|Err(Signal::Continue(_))=>{},Err(Signal::Break(_))=>break,Err(s)=>return Err(s)}}Ok(())},
+            Loop(body)=>{loop {self.tick(s.span)?;match self.block(body,env) {Ok(())|Err(Signal::Continue(_))=>{},Err(Signal::Break(_))=>break,Err(s)=>return Err(s)}}Ok(())},
+            For {name,iterable,body}=>{let value=self.eval(iterable,env)?;self.for_loop(name,value,body,env,s.span)},
+            Break=>Err(Signal::Break(s.span)),Continue=>Err(Signal::Continue(s.span)),Block(body)=>self.block(body,env),
+            Scope(_)=>Err(self.error("scope not implemented: reference interpreter has no structured concurrency runtime",s.span)),
+            Defer(_)=>Err(self.error("defer must occur in a lexical block",s.span)),
+            Match {value,arms}=>{let value=self.eval(value,env)?;for arm in arms {let mut bindings=BTreeMap::new();if self.match_pattern(&arm.pattern,&value,&mut bindings,arm.span,0)? {let local=Environment::new(Some(env.clone()));for (n,v) in bindings {self.bind(&local,&n,v,false,None,arm.span)?}return self.block(&arm.body,&local)}}Err(self.error("non-exhaustive match: no arm matched",s.span))},
+        }
+    }
+    fn iteration(
+        &mut self,
+        name: &str,
+        value: Value,
+        body: &[Stmt],
+        env: &Rc<Environment>,
+        span: Span,
+    ) -> Eval<bool> {
+        self.tick(span)?;
+        let local = Environment::new(Some(env.clone()));
+        self.bind(&local, name, value, false, None, span)?;
+        match self.block(body, &local) {
+            Ok(()) | Err(Signal::Continue(_)) => Ok(true),
+            Err(Signal::Break(_)) => Ok(false),
+            Err(s) => Err(s),
+        }
+    }
+    fn for_loop(
+        &mut self,
+        name: &str,
+        value: Value,
+        body: &[Stmt],
+        env: &Rc<Environment>,
+        span: Span,
+    ) -> Eval<()> {
+        match value {
+            Value::Range {
+                start,
+                end,
+                inclusive,
+            } => {
+                let Some(end) = end else {
+                    return Err(self.error(
+                        "unbounded for ranges are not implemented; use loop/while",
+                        span,
+                    ));
+                };
+                let mut n = start.unwrap_or(0);
+                while if inclusive { n <= end } else { n < end } {
+                    if !self.iteration(name, Value::Int(n), body, env, span)? {
+                        break;
+                    }
+                    let Some(next) = n.checked_add(1) else { break };
+                    n = next;
+                }
+                Ok(())
+            }
+            Value::String(s) => {
+                for c in s.chars() {
+                    if !self.iteration(name, Value::Char(c), body, env, span)? {
+                        break;
+                    }
+                }
+                Ok(())
+            }
+            v => {
+                let values = v.elements().ok_or_else(|| {
+                    self.error("for requires a range, collection, or string", span)
+                })?;
+                for v in values {
+                    if !self.iteration(name, v, body, env, span)? {
+                        break;
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+    fn match_pattern(
+        &self,
+        p: &Pattern,
+        v: &Value,
+        bindings: &mut BTreeMap<String, Value>,
+        span: Span,
+        depth: usize,
+    ) -> Eval<bool> {
+        if depth >= 48 || self.nesting_units() + depth >= 48 {
+            return Err(self.error("pattern nesting limit exceeded", span));
+        }
+        match p {
+            Pattern::Wildcard => Ok(true),
+            Pattern::Binding(n) => {
+                if n == "_" {
+                    return Ok(true);
+                }
+                if bindings.insert(n.clone(), v.clone()).is_some() {
+                    return Err(self.error(format!("duplicate pattern binding `{n}`"), span));
+                }
+                Ok(true)
+            }
+            Pattern::Int(n) => Ok(v.as_int() == Some(*n)),
+            Pattern::Bool(n) => Ok(matches!(v,Value::Bool(i) if i==n)),
+            Pattern::String(n) => Ok(matches!(v,Value::String(i) if i==n)),
+            Pattern::Variant(path, patterns) => {
+                let Value::Variant {
+                    enum_name,
+                    name,
+                    values,
+                } = v
+                else {
+                    return Ok(false);
+                };
+                let canonical = self.canonical(path);
+                let (en, n) = canonical
+                    .rsplit_once("::")
+                    .unwrap_or(("", canonical.as_str()));
+                if n != name || (!en.is_empty() && en != enum_name) {
+                    return Ok(false);
+                }
+                if patterns.len() != values.len() {
+                    return Err(self.error("variant pattern payload arity mismatch", span));
+                }
+                for (p, v) in patterns.iter().zip(values) {
+                    if !self.match_pattern(p, v, bindings, span, depth + 1)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+        }
+    }
+
+    fn binary(&self, op: BinaryOp, left: Value, right: Value, span: Span) -> Eval<Value> {
+        use BinaryOp::*;
+        if matches!(op, Eq | Ne) {
+            let equal = values_equal(&left, &right, 0);
+            return Ok(Value::Bool(if op == Eq { equal } else { !equal }));
+        }
+        if let (Some((a, ab, au)), Some((b, bb, bu))) = (integer(&left), integer(&right)) {
+            let (bits, unsigned) = if matches!(left, Value::Integer { .. }) {
+                (ab, au)
+            } else {
+                (bb, bu)
+            };
+            if matches!(left, Value::Integer { .. })
+                && matches!(right, Value::Integer { .. })
+                && (ab, au) != (bb, bu)
+            {
+                return Err(self.error("integer operand widths must match", span));
+            }
+            let a = integer_value(a, bits, unsigned).as_int().unwrap_or(a);
+            let b = integer_value(b, bits, unsigned).as_int().unwrap_or(b);
+            let order = if unsigned {
+                (a as u64).cmp(&(b as u64))
+            } else {
+                a.cmp(&b)
+            };
+            let raw = match op {
+                Add => a.wrapping_add(b),
+                Sub => a.wrapping_sub(b),
+                Mul => a.wrapping_mul(b),
+                Div | Rem if b == 0 => return Err(self.error("division by zero", span)),
+                Div if unsigned => ((a as u64) / (b as u64)) as i64,
+                Rem if unsigned => ((a as u64) % (b as u64)) as i64,
+                Div => a.wrapping_div(b),
+                Rem => a.wrapping_rem(b),
+                Lt => return Ok(Value::Bool(order.is_lt())),
+                Le => return Ok(Value::Bool(!order.is_gt())),
+                Gt => return Ok(Value::Bool(order.is_gt())),
+                Ge => return Ok(Value::Bool(!order.is_lt())),
+                BitAnd => a & b,
+                BitOr => a | b,
+                BitXor => a ^ b,
+                Shl => a.wrapping_shl((b as u32) % bits as u32),
+                Shr if unsigned => ((a as u64).wrapping_shr((b as u32) % bits as u32)) as i64,
+                Shr => a.wrapping_shr((b as u32) % bits as u32),
+                _ => return Err(self.error("invalid integer operator", span)),
+            };
+            return Ok(integer_value(raw, bits, unsigned));
+        }
+        if let (Some((a, af)), Some((b, bf))) = (floating(&left), floating(&right)) {
+            if af || bf {
+                let (a, b) = (a as f32, b as f32);
+                return Ok(match op {
+                    Add => Value::Float32(a + b),
+                    Sub => Value::Float32(a - b),
+                    Mul => Value::Float32(a * b),
+                    Div | Rem if b == 0.0 => return Err(self.error("division by zero", span)),
+                    Div => Value::Float32(a / b),
+                    Rem => Value::Float32(a % b),
+                    Lt => Value::Bool(a < b),
+                    Le => Value::Bool(a <= b),
+                    Gt => Value::Bool(a > b),
+                    Ge => Value::Bool(a >= b),
+                    _ => return Err(self.error("invalid float operator", span)),
+                });
+            }
+            return Ok(match op {
+                Add => Value::Float(a + b),
+                Sub => Value::Float(a - b),
+                Mul => Value::Float(a * b),
+                Div | Rem if b == 0.0 => return Err(self.error("division by zero", span)),
+                Div => Value::Float(a / b),
+                Rem => Value::Float(a % b),
+                Lt => Value::Bool(a < b),
+                Le => Value::Bool(a <= b),
+                Gt => Value::Bool(a > b),
+                Ge => Value::Bool(a >= b),
+                _ => return Err(self.error("invalid float operator", span)),
+            });
+        }
+        match (left,right) {
+            (Value::String(a),Value::String(b))=>Ok(match op {Add=>Value::String(a+&b),Lt=>Value::Bool(a<b),Le=>Value::Bool(a<=b),Gt=>Value::Bool(a>b),Ge=>Value::Bool(a>=b),_=>return Err(self.error("invalid string operator",span))}),
+            (Value::Char(a),Value::Char(b))=>Ok(match op {Lt=>Value::Bool(a<b),Le=>Value::Bool(a<=b),Gt=>Value::Bool(a>b),Ge=>Value::Bool(a>=b),_=>return Err(self.error("invalid char operator",span))}),
+            _=>Err(self.error("operator operands must have matching supported types (no implicit numeric conversion)",span)),
+        }
+    }
+    fn cast(&self, value: Value, ty: &Type, span: Span) -> Eval<Value> {
+        let Type::Named(name, args) = ty else {
+            return self.coerce(value, ty, span);
+        };
+        if !args.is_empty() {
+            return self.coerce(value, ty, span);
+        }
+        let signed = match name.as_str() {
+            "int" | "int64" => Some(64),
+            "int32" => Some(32),
+            "int16" => Some(16),
+            "int8" => Some(8),
+            _ => None,
+        };
+        let unsigned = match name.as_str() {
+            "uint64" => Some(64),
+            "uint32" => Some(32),
+            "uint16" => Some(16),
+            "uint8" => Some(8),
+            _ => None,
+        };
+        if let Some(bits) = signed.or(unsigned) {
+            // Integers retain width and signedness in a 64-bit bit pattern.
+            // Narrow casts truncate; float-to-int follows Rust's defined
+            // saturating conversion before the width truncation.
+            let raw = match value {
+                Value::Int(i) | Value::Integer { value: i, .. } => i as u64,
+                Value::Float32(f) => {
+                    if unsigned.is_some() {
+                        f as u64
+                    } else {
+                        (f as i64) as u64
+                    }
+                }
+                Value::Float(f) => {
+                    if unsigned.is_some() {
+                        f as u64
+                    } else {
+                        (f as i64) as u64
+                    }
+                }
+                Value::Char(c) => c as u64,
+                _ => return Err(self.error("integer cast requires a number or char", span)),
+            };
+            let truncated = if bits == 64 {
+                raw as i64
+            } else if signed.is_some() {
+                let shift = 64 - bits;
+                ((raw << shift) as i64) >> shift
+            } else {
+                (raw & ((1u64 << bits) - 1)) as i64
+            };
+            return Ok(integer_value(truncated, bits, unsigned.is_some()));
+        }
+        match name.as_str() {
+            "float32" => {
+                let value = match value {
+                    Value::Int(i) => i as f32,
+                    Value::Integer {
+                        value,
+                        unsigned: true,
+                        ..
+                    } => value as u64 as f32,
+                    Value::Integer { value, .. } => value as f32,
+                    Value::Float(f) => f as f32,
+                    Value::Float32(f) => f,
+                    _ => return Err(self.error("float cast requires a number", span)),
+                };
+                Ok(Value::Float32(value))
+            }
+            "float" | "float64" => {
+                let value = match value {
+                    Value::Int(i) => i as f64,
+                    Value::Integer {
+                        value,
+                        unsigned: true,
+                        ..
+                    } => value as u64 as f64,
+                    Value::Integer { value, .. } => value as f64,
+                    Value::Float(f) => f,
+                    Value::Float32(f) => f as f64,
+                    _ => return Err(self.error("float cast requires a number", span)),
+                };
+                Ok(Value::Float(value))
+            }
+            "char" => match value {
+                Value::Char(c) => Ok(Value::Char(c)),
+                Value::Int(i) | Value::Integer { value: i, .. } => u32::try_from(i)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .map(Value::Char)
+                    .ok_or_else(|| self.error("invalid Unicode scalar value", span)),
+                _ => Err(self.error("char cast requires an integer", span)),
+            },
+            "string" => match value {
+                Value::String(s) => Ok(Value::String(s)),
+                Value::Char(c) => Ok(Value::String(c.to_string())),
+                _ => Err(self.error(
+                    "cast to string not implemented; use output formatting",
+                    span,
+                )),
+            },
+            _ => self.coerce(value, ty, span),
+        }
+    }
+    fn coerce_elements(
+        &self,
+        storage: &Storage,
+        start: usize,
+        len: usize,
+        ty: &Type,
+        span: Span,
+    ) -> Eval<()> {
+        let values = storage
+            .borrow()
+            .get(start..start + len)
+            .ok_or_else(|| self.error("invalid collection backing range", span))?
+            .iter()
+            .map(Value::shallow)
+            .collect::<Vec<_>>();
+        let mut result = Vec::new();
+        for v in values {
+            result.push(self.coerce(v, ty, span)?)
+        }
+        for (i, v) in result.into_iter().enumerate() {
+            storage.borrow_mut()[start + i] = v;
+        }
+        Ok(())
+    }
+    fn coerce(&self, value: Value, ty: &Type, span: Span) -> Eval<Value> {
+        let depth = self.type_depth.get();
+        if depth >= 32 || self.nesting_units() + depth >= 48 {
+            return Err(self.error("type coercion nesting limit exceeded", span));
+        }
+        self.type_depth.set(depth + 1);
+        let resolved = self.resolve_type(ty);
+        let result = self.coerce_inner(value, &resolved, span);
+        self.type_depth.set(depth);
+        result
+    }
+    fn coerce_inner(&self, value: Value, ty: &Type, span: Span) -> Eval<Value> {
+        match ty {
+            Type::Infer => Ok(value),
+            Type::Nullable(element) => {
+                if matches!(value, Value::Null) {
+                    Ok(value)
+                } else {
+                    self.coerce(value, element, span)
+                }
+            }
+            Type::Unit if matches!(value, Value::Unit) => Ok(value),
+            Type::Unit => Err(self.error("expected unit value", span)),
+            Type::Dyn(_) => Err(self.error("dynamic interface values not implemented", span)),
+            Type::Array(element, n) => {
+                let values = value.elements().ok_or_else(|| {
+                    self.error("expected fixed-array-compatible collection", span)
+                })?;
+                if values.len() != *n {
+                    return Err(self.error("array length mismatch", span));
+                }
+                let values = values
+                    .into_iter()
+                    .map(|v| self.coerce(v, element, span))
+                    .collect::<Eval<Vec<_>>>()?;
+                Ok(Value::Array(Rc::new(RefCell::new(values))))
+            }
+            Type::Slice(element) => {
+                let (storage, start, len) = match value {
+                    Value::Slice(s) => (s.storage, s.start, s.len),
+                    Value::Array(s) => {
+                        let len = s.borrow().len();
+                        (s, 0, len)
+                    }
+                    Value::Vec(v) => {
+                        let (s, len) = v.backing();
+                        (s, 0, len)
+                    }
+                    _ => return Err(self.error("expected View-compatible collection", span)),
+                };
+                self.coerce_elements(&storage, start, len, element, span)?;
+                Ok(Value::Slice(SliceValue {
+                    storage,
+                    start,
+                    len,
+                }))
+            }
+            Type::Named(name, args) => match name.as_str() {
+                "int" | "int64" | "int32" | "int16" | "int8" | "uint64" | "uint32" | "uint16"
+                | "uint8"
+                    if integer(&value).is_some() =>
+                {
+                    self.cast(value, &Type::named(name), span)
+                }
+                "float" | "float64" | "float32" if floating(&value).is_some() => {
+                    self.cast(value, &Type::named(name), span)
+                }
+                "bool" if matches!(value, Value::Bool(_)) => Ok(value),
+                "string" if matches!(value, Value::String(_)) => Ok(value),
+                "char" if matches!(value, Value::Char(_)) => Ok(value),
+                "List" if matches!(value, Value::Vec(_)) && args.len() == 1 => {
+                    if let Value::Vec(v) = &value {
+                        let (storage, len) = v.backing();
+                        self.coerce_elements(&storage, 0, len, &args[0], span)?;
+                        v.inner.borrow_mut().element_type = Some(args[0].clone());
+                    }
+                    Ok(value)
+                }
+                "Error" | "std::Error" => {
+                    if matches!(&value, Value::Struct { name, fields } if (name == "Error" && matches!(fields.get("message"), Some(Value::String(_)))) || self.error_types.contains(name))
+                    {
+                        Ok(value)
+                    } else {
+                        Err(self.error(
+                            "throw requires an Error value or a struct implementing Error",
+                            span,
+                        ))
+                    }
+                }
+                "__closure" | "__throws_closure"
+                    if matches!(value, Value::Closure(_) | Value::Function(_)) =>
+                {
+                    Ok(value)
+                }
+                _ if self.structs.contains_key(name) => {
+                    let Value::Struct {
+                        name: actual,
+                        fields,
+                    } = value
+                    else {
+                        return Err(self.error(format!("expected {name}"), span));
+                    };
+                    if &actual != name {
+                        return Err(self.error(format!("expected {name}, got {actual}"), span));
+                    }
+                    let def = &self.structs[name];
+                    if args.len() != def.generics.len() {
+                        return Err(self.error("struct generic argument count mismatch", span));
+                    }
+                    let mut types = self.current_types();
+                    for (generic, ty) in def.generics.iter().zip(args) {
+                        types.insert(generic.name.clone(), ty.clone());
+                    }
+                    let mut result = BTreeMap::new();
+                    for field in &def.fields {
+                        let value = fields.get(&field.name).ok_or_else(|| {
+                            self.error(format!("missing field `{name}.{}`", field.name), span)
+                        })?;
+                        result.insert(
+                            field.name.clone(),
+                            self.coerce(
+                                value.clone(),
+                                &Self::substitute(&field.ty, &types, 0),
+                                span,
+                            )?,
+                        );
+                    }
+                    Ok(Value::Struct {
+                        name: actual,
+                        fields: result,
+                    })
+                }
+                _ if self.enums.contains_key(name) && value.type_name() == name => Ok(value),
+                "int" | "int64" | "int32" | "int16" | "int8" | "uint64" | "uint32" | "uint16"
+                | "uint8" | "float" | "float64" | "float32" | "bool" | "string" | "char"
+                | "List" => {
+                    Err(self.error(format!("expected {name}, got {}", value.type_name()), span))
+                }
+                _ => Err(self.error(format!("unknown runtime type `{name}`"), span)),
+            },
+        }
+    }
+    fn builtin(&mut self, name: &str, args: Vec<CallArg>, span: Span) -> Eval<Value> {
+        self.no_mut(&args, span)?;
+        let name = Self::builtin_name(name);
+        match name {
+            "int" | "int8" | "int16" | "int32" | "int64" | "uint8" | "uint16" | "uint32"
+            | "uint64" | "float" | "float32" | "float64" | "char" => {
+                self.arity(&args, 1, span)?;
+                return self.cast(args[0].value.clone(), &Type::named(name), span);
+            }
+            "Error" => {
+                self.arity(&args, 1, span)?;
+                let message = self.coerce(
+                    args.into_iter().next().unwrap().value,
+                    &Type::named("string"),
+                    span,
+                )?;
+                Ok(Value::Struct {
+                    name: "Error".into(),
+                    fields: BTreeMap::from([("message".into(), message)]),
+                })
+            }
+            "io::println" | "io::print" => {
+                let text = args
+                    .iter()
+                    .map(|a| a.value.to_string())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                self.stdout.push_str(&text);
+                if name == "io::println" {
+                    self.stdout.push('\n')
+                }
+                Ok(Value::Unit)
+            }
+            "panic" => {
+                self.arity(&args, 1, span)?;
+                Err(self.error(format!("panic: {}", args[0].value), span))
+            }
+            "assert" => {
+                self.arity(&args, 1, span)?;
+                match &args[0].value {
+                    Value::Bool(true) => Ok(Value::Unit),
+                    Value::Bool(false) => Err(self.error("assertion failed", span)),
+                    _ => Err(self.error("assert requires bool", span)),
+                }
+            }
+            "assert_eq" => {
+                self.arity(&args, 2, span)?;
+                if values_equal(&args[0].value, &args[1].value, 0) {
+                    Ok(Value::Unit)
+                } else {
+                    Err(self.error(
+                        format!(
+                            "assert_eq failed: left = {}, right = {}",
+                            args[0].value, args[1].value
+                        ),
+                        span,
+                    ))
+                }
+            }
+            "math::sqrt" => {
+                self.arity(&args, 1, span)?;
+                match args[0].value {
+                    Value::Float(f) => Ok(Value::Float(f.sqrt())),
+                    Value::Float32(f) => Ok(Value::Float((f as f64).sqrt())),
+                    Value::Int(i) => Ok(Value::Float((i as f64).sqrt())),
+                    Value::Integer {
+                        value, unsigned, ..
+                    } => Ok(Value::Float(
+                        (if unsigned {
+                            value as u64 as f64
+                        } else {
+                            value as f64
+                        })
+                        .sqrt(),
+                    )),
+                    _ => Err(self.error("math.sqrt requires a number", span)),
+                }
+            }
+            "math::abs" => {
+                self.arity(&args, 1, span)?;
+                match args[0].value {
+                    Value::Int(i) => Ok(Value::Int(i.wrapping_abs())),
+                    Value::Integer {
+                        value,
+                        bits,
+                        unsigned,
+                    } => Ok(integer_value(
+                        if unsigned {
+                            value
+                        } else {
+                            value.wrapping_abs()
+                        },
+                        bits,
+                        unsigned,
+                    )),
+                    Value::Float(f) => Ok(Value::Float(f.abs())),
+                    Value::Float32(f) => Ok(Value::Float32(f.abs())),
+                    _ => Err(self.error("math.abs requires a number", span)),
+                }
+            }
+            "len" => {
+                self.arity(&args, 1, span)?;
+                self.length(&args[0].value, span)
+            }
+            "clone" => {
+                self.arity(&args, 1, span)?;
+                self.deep_clone(&args[0].value, &mut BTreeSet::new(), span, 0)
+            }
+            "fs::readText" | "resource::readText" => {
+                self.arity(&args, 1, span)?;
+                let Value::String(key) = &args[0].value else {
+                    return Err(self.error("readText requires a string key/path", span));
+                };
+                let result = if name == "fs::readText" {
+                    std::fs::read_to_string(key)
+                        .map_err(|e| (format!("{:?}", e.kind()), e.to_string()))
+                } else {
+                    match self.resources.get(key) {
+                        Some(bytes) => String::from_utf8(bytes.clone())
+                            .map_err(|e| ("InvalidUtf8".into(), e.to_string())),
+                        None => Err(("NotFound".into(), format!("resource `{key}` not found"))),
+                    }
+                };
+                match result {
+                    Ok(text) => Ok(Value::String(text)),
+                    Err((_, message)) => Err(Signal::Throw(
+                        Value::Struct {
+                            name: "Error".into(),
+                            fields: BTreeMap::from([("message".into(), Value::String(message))]),
+                        },
+                        span,
+                    )),
+                }
+            }
+            _ => Err(self.error(format!("builtin `{name}` not implemented"), span)),
+        }
+    }
+    fn length(&self, v: &Value, span: Span) -> Eval<Value> {
+        let len = match v {
+            Value::Array(s) => s.borrow().len(),
+            Value::Vec(v) => v.inner.borrow().len,
+            Value::Slice(s) => s.len,
+            Value::String(s) => s.chars().count(),
+            _ => return Err(self.error("len requires an Array, List, slice, or string", span)),
+        };
+        i64::try_from(len)
+            .map(Value::Int)
+            .map_err(|_| self.error("collection length exceeds int range", span))
+    }
+    fn collection_method(
+        &mut self,
+        v: Value,
+        place: Option<Place>,
+        name: &str,
+        args: Vec<CallArg>,
+        span: Span,
+    ) -> Eval<Value> {
+        self.no_mut(&args, span)?;
+        match name {
+            "message" if matches!(&v, Value::Struct { name, .. } if name == "Error") => {
+                self.arity(&args, 0, span)?;
+                self.field_value(v, "message", span)
+            }
+            "map" | "filter" => {
+                self.arity(&args, 1, span)?;
+                let callback = args.into_iter().next().unwrap().value;
+                if !matches!(callback, Value::Function(_) | Value::Closure(_)) {
+                    return Err(self.error("map/filter require a function callback", span));
+                }
+                let values = v
+                    .elements()
+                    .ok_or_else(|| self.error("map/filter require a List, Array, or View", span))?;
+                let mut result = Vec::new();
+                for value in values {
+                    self.tick(span)?;
+                    let mapped = self.call_value(
+                        callback.clone(),
+                        vec![CallArg {
+                            value: value.clone(),
+                            place: None,
+                            mutable: false,
+                        }],
+                        span,
+                    )?;
+                    if name == "map" {
+                        result.push(mapped);
+                    } else if let Value::Bool(keep) = mapped {
+                        if keep {
+                            result.push(value);
+                        }
+                    } else {
+                        return Err(self.error("filter callback must return bool", span));
+                    }
+                }
+                let vector = VectorValue::new(result);
+                vector.inner.borrow_mut().element_type = if name == "filter" {
+                    self.element_type(place.as_ref().and_then(|p| p.ty.as_ref()), &v)
+                } else {
+                    let (storage, len) = vector.backing();
+                    if len == 0 {
+                        None
+                    } else {
+                        storage.borrow().first().map(|v| self.value_type(v))
+                    }
+                };
+                Ok(Value::Vec(vector))
+            }
+            "len" => {
+                self.arity(&args, 0, span)?;
+                self.length(&v, span)
+            }
+            "isEmpty" => {
+                self.arity(&args, 0, span)?;
+                let len = self.length(&v, span)?;
+                Ok(Value::Bool(len == Value::Int(0)))
+            }
+            "clone" => {
+                self.arity(&args, 0, span)?;
+                self.deep_clone(&v, &mut BTreeSet::new(), span, 0)
+            }
+            "push" => {
+                self.arity(&args, 1, span)?;
+
+                let Value::Vec(s) = v else {
+                    return Err(
+                        self.error("push requires List; slices and arrays cannot grow", span)
+                    );
+                };
+                let value = args
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| self.error("missing push argument", span))?
+                    .value;
+                let element_ty = s.inner.borrow().element_type.clone().or_else(|| {
+                    match place.as_ref().and_then(|p| p.ty.as_ref()) {
+                        Some(Type::Named(n, args)) if n == "List" => args.first().cloned(),
+                        _ => None,
+                    }
+                });
+                let value = if let Some(ty) = element_ty {
+                    self.coerce(value, &ty, span)?
+                } else {
+                    value
+                };
+                let (storage, len) = s.backing();
+                let capacity = storage.borrow().capacity();
+                if len == capacity {
+                    let mut data = Vec::new();
+                    data.try_reserve(len.saturating_mul(2).max(1))
+                        .map_err(|_| self.error("List growth allocation failed", span))?;
+                    data.extend(storage.borrow().iter().take(len).map(Value::shallow));
+                    data.push(value);
+                    let mut state = s.inner.borrow_mut();
+                    state.storage = Rc::new(RefCell::new(data));
+                    state.len = len + 1;
+                } else {
+                    let mut data = storage.borrow_mut();
+                    if len < data.len() {
+                        data[len] = value
+                    } else {
+                        data.push(value)
+                    }
+                    s.inner.borrow_mut().len = len + 1;
+                }
+                Ok(Value::Unit)
+            }
+            "pop" => {
+                self.arity(&args, 0, span)?;
+
+                let Value::Vec(s) = v else {
+                    return Err(self.error("pop requires List", span));
+                };
+                let (storage, len) = s.backing();
+                if len == 0 {
+                    Ok(Value::Null)
+                } else {
+                    let value = storage
+                        .borrow()
+                        .get(len - 1)
+                        .cloned()
+                        .ok_or_else(|| self.error("invalid List backing", span))?;
+                    s.inner.borrow_mut().len = len - 1;
+                    Ok(value)
+                }
+            }
+            "get" => {
+                self.arity(&args, 1, span)?;
+                let i = self.integer_index(args[0].value.clone(), span)?;
+                let len = self.length(&v, span)?.as_int().unwrap_or(0);
+                if i as u128 >= len as u128 {
+                    Ok(Value::Null)
+                } else {
+                    self.index(&v, i, span, true)
+                }
+            }
+            _ => Err(self.error(
+                format!("method `{}`.`{name}` not implemented", v.type_name()),
+                span,
+            )),
+        }
+    }
+    fn deep_clone(
+        &mut self,
+        v: &Value,
+        seen: &mut BTreeSet<usize>,
+        span: Span,
+        depth: usize,
+    ) -> Eval<Value> {
+        self.tick(span)?;
+        if depth >= 48 || self.nesting_units() + depth >= 48 {
+            return Err(self.error("clone nesting limit exceeded", span));
+        }
+        match v {
+            Value::Array(s) => {
+                let key = Rc::as_ptr(s) as usize;
+                if !seen.insert(key) {
+                    return Err(
+                        self.error("deep clone of cyclic collections not implemented", span)
+                    );
+                }
+                let values = s.borrow().iter().map(Value::shallow).collect::<Vec<_>>();
+                let mut result = Vec::with_capacity(values.len());
+                for value in values {
+                    result.push(self.deep_clone(&value, seen, span, depth + 1)?)
+                }
+                seen.remove(&key);
+                Ok(Value::Array(Rc::new(RefCell::new(result))))
+            }
+            Value::Vec(v) => {
+                let (s, len) = v.backing();
+                let key = Rc::as_ptr(&s) as usize;
+                if !seen.insert(key) {
+                    return Err(
+                        self.error("deep clone of cyclic collections not implemented", span)
+                    );
+                }
+                let values = s
+                    .borrow()
+                    .iter()
+                    .take(len)
+                    .map(Value::shallow)
+                    .collect::<Vec<_>>();
+                let mut result = Vec::new();
+                for value in values {
+                    result.push(self.deep_clone(&value, seen, span, depth + 1)?)
+                }
+                seen.remove(&key);
+                let result = VectorValue::new(result);
+                result.inner.borrow_mut().element_type = v.inner.borrow().element_type.clone();
+                Ok(Value::Vec(result))
+            }
+            Value::Slice(s) => {
+                let key = Rc::as_ptr(&s.storage) as usize;
+                if !seen.insert(key) {
+                    return Err(self.error("deep clone of cyclic slices not implemented", span));
+                }
+                let values = s
+                    .storage
+                    .borrow()
+                    .get(s.start..s.start + s.len)
+                    .ok_or_else(|| self.error("slice backing range invalid", span))?
+                    .iter()
+                    .map(Value::shallow)
+                    .collect::<Vec<_>>();
+                let mut result = Vec::new();
+                for value in values {
+                    result.push(self.deep_clone(&value, seen, span, depth + 1)?)
+                }
+                seen.remove(&key);
+                let len = result.len();
+                Ok(Value::Slice(SliceValue {
+                    storage: Rc::new(RefCell::new(result)),
+                    start: 0,
+                    len,
+                }))
+            }
+            Value::Struct { name, fields } => {
+                let mut result = BTreeMap::new();
+                for (n, v) in fields {
+                    result.insert(n.clone(), self.deep_clone(v, seen, span, depth + 1)?);
+                }
+                Ok(Value::Struct {
+                    name: name.clone(),
+                    fields: result,
+                })
+            }
+            Value::Variant {
+                enum_name,
+                name,
+                values,
+            } => {
+                let mut result = Vec::new();
+                for v in values {
+                    result.push(self.deep_clone(v, seen, span, depth + 1)?)
+                }
+                Ok(Value::Variant {
+                    enum_name: enum_name.clone(),
+                    name: name.clone(),
+                    values: result,
+                })
+            }
+            _ => Ok(v.clone()),
+        }
+    }
+}

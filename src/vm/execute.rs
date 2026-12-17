@@ -1,0 +1,994 @@
+//! Verified typed bytecode execution with scalar slots and explicit call frames.
+//! Arrays copy on language transfers; slices retain shared backing. This is a
+//! bounded reference VM, not a tracing GC or a production JIT.
+use super::{ir::*, verify};
+use crate::ast::{BinaryOp, Diagnostic, Span, UnaryOp};
+use std::{cell::RefCell, fmt, mem::size_of, rc::Rc};
+
+const MAX_HEAP_BYTES: usize = 64 * 1024 * 1024;
+const MAX_LIVE_SLOTS: usize = 1_048_576;
+const MAX_FRAMES: usize = 65_536;
+type Storage = Rc<RefCell<Vec<Value>>>;
+
+/// Cloning a public value clones handles. Bytecode Copy/arguments/returns/index
+/// use a separate, bounded value-copy operation for arrays (slices alias).
+#[derive(Clone, Debug)]
+pub enum Value {
+    Unit,
+    Bool(bool),
+    /// Low `bits` contain the bit pattern; signed values are sign-extended only
+    /// when interpreted, compared, cast or formatted.
+    Int {
+        value: u64,
+        bits: u8,
+        signed: bool,
+    },
+    Float32(f32),
+    Float64(f64),
+    String(Rc<str>),
+    Array(ArrayValue),
+    Slice(SliceValue),
+}
+#[derive(Clone, Debug)]
+pub struct ArrayValue {
+    storage: Storage,
+}
+#[derive(Clone, Debug)]
+pub struct SliceValue {
+    storage: Storage,
+    start: usize,
+    len: usize,
+}
+impl Value {
+    pub fn as_int(&self) -> Option<i64> {
+        match self {
+            Self::Int {
+                value,
+                bits,
+                signed,
+            } => Some(if *signed {
+                signed_value(*value, *bits)
+            } else {
+                *value as i64
+            }),
+            _ => None,
+        }
+    }
+    pub fn as_u64(&self) -> Option<u64> {
+        match self {
+            Self::Int { value, .. } => Some(*value),
+            _ => None,
+        }
+    }
+    pub fn as_float(&self) -> Option<f64> {
+        match self {
+            Self::Float32(v) => Some(*v as f64),
+            Self::Float64(v) => Some(*v),
+            _ => None,
+        }
+    }
+    /// Inspection snapshot of element handles; no backing mutation is exposed.
+    pub fn elements(&self) -> Option<Vec<Value>> {
+        let (storage, start, len) = collection(self)?;
+        let data = storage.try_borrow().ok()?;
+        Some(data.get(start..start.checked_add(len)?)?.to_vec())
+    }
+}
+impl PartialEq for Value {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Unit, Self::Unit) => true,
+            (Self::Bool(a), Self::Bool(b)) => a == b,
+            (
+                Self::Int {
+                    value: a,
+                    bits: ab,
+                    signed: as_,
+                },
+                Self::Int {
+                    value: b,
+                    bits: bb,
+                    signed: bs,
+                },
+            ) => a == b && ab == bb && as_ == bs,
+            (Self::Float32(a), Self::Float32(b)) => a == b,
+            (Self::Float64(a), Self::Float64(b)) => a == b,
+            (Self::String(a), Self::String(b)) => a == b,
+            (Self::Array(_), Self::Array(_)) | (Self::Slice(_), Self::Slice(_)) => {
+                let (Some((a, ai, an)), Some((b, bi, bn))) = (collection(self), collection(other))
+                else {
+                    return false;
+                };
+                if an != bn {
+                    return false;
+                }
+                let (Ok(a), Ok(b)) = (a.try_borrow(), b.try_borrow()) else {
+                    return false;
+                };
+                match (
+                    a.get(ai..ai.saturating_add(an)),
+                    b.get(bi..bi.saturating_add(bn)),
+                ) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+}
+impl fmt::Display for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unit => f.write_str("()"),
+            Self::Bool(v) => write!(f, "{v}"),
+            Self::Int {
+                value,
+                bits,
+                signed,
+            } => {
+                if *signed {
+                    write!(f, "{}", signed_value(*value, *bits))
+                } else {
+                    write!(f, "{value}")
+                }
+            }
+            Self::Float32(v) => write!(f, "{v}"),
+            Self::Float64(v) => write!(f, "{v}"),
+            Self::String(v) => f.write_str(v),
+            Self::Array(_) | Self::Slice(_) => {
+                let (storage, start, len) = collection(self).ok_or(fmt::Error)?;
+                let data = storage.try_borrow().map_err(|_| fmt::Error)?;
+                let end = start.checked_add(len).ok_or(fmt::Error)?;
+                f.write_str("[")?;
+                for (i, v) in data.get(start..end).ok_or(fmt::Error)?.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{v}")?;
+                }
+                f.write_str("]")
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Execution {
+    pub stdout: String,
+    pub value: Value,
+    pub steps: u64,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Options {
+    pub instruction_limit: u64,
+    pub call_depth_limit: usize,
+}
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            instruction_limit: 10_000_000,
+            call_depth_limit: 4096,
+        }
+    }
+}
+/// Optional trusted native implementation of a verified call. `None` must
+/// decline before executing callee effects; `Err` is terminal, never replayed.
+/// A native implementation charges its work by decreasing `remaining_steps`
+/// (callee instructions only: the VM already counted the Call instruction).
+/// Native allocations and side effects remain the dispatcher's responsibility.
+pub trait NativeDispatcher {
+    fn call(
+        &mut self,
+        module: &Module,
+        function: FunctionId,
+        args: &[Value],
+        remaining_steps: &mut u64,
+    ) -> Result<Option<Value>, Diagnostic>;
+}
+
+fn error(message: impl Into<String>, span: Span) -> Diagnostic {
+    Diagnostic::new(format!("VM: {}", message.into()), span)
+}
+fn mask(bits: u8) -> u64 {
+    if bits >= 64 {
+        u64::MAX
+    } else if bits == 0 {
+        0
+    } else {
+        (1u64 << bits) - 1
+    }
+}
+fn signed_value(raw: u64, bits: u8) -> i64 {
+    if bits >= 64 {
+        raw as i64
+    } else if bits == 0 {
+        0
+    } else {
+        ((raw << (64 - bits)) as i64) >> (64 - bits)
+    }
+}
+fn int(raw: u64, bits: u8, signed: bool) -> Value {
+    Value::Int {
+        value: raw & mask(bits),
+        bits,
+        signed,
+    }
+}
+fn collection(value: &Value) -> Option<(&Storage, usize, usize)> {
+    match value {
+        Value::Array(a) => Some((&a.storage, 0, a.storage.try_borrow().ok()?.len())),
+        Value::Slice(s) => Some((&s.storage, s.start, s.len)),
+        _ => None,
+    }
+}
+fn index(value: &Value, span: Span) -> Result<usize, Diagnostic> {
+    let Value::Int {
+        value,
+        bits,
+        signed,
+    } = value
+    else {
+        return Err(error("index is not integer", span));
+    };
+    if *signed && signed_value(*value, *bits) < 0 {
+        return Err(error("negative index or slice bound", span));
+    }
+    usize::try_from(*value).map_err(|_| error("index exceeds platform range", span))
+}
+struct Budget {
+    allocated: usize,
+}
+impl Budget {
+    fn charge(&mut self, bytes: usize, span: Span) -> Result<(), Diagnostic> {
+        self.allocated = self
+            .allocated
+            .checked_add(bytes)
+            .ok_or_else(|| error("allocation size overflow", span))?;
+        if self.allocated > MAX_HEAP_BYTES {
+            return Err(error(
+                "cumulative heap allocation exceeds 64 MiB limit",
+                span,
+            ));
+        }
+        Ok(())
+    }
+    fn values(&mut self, len: usize, span: Span) -> Result<Vec<Value>, Diagnostic> {
+        if len > verify::MAX_ELEMENTS {
+            return Err(error("collection exceeds element limit", span));
+        }
+        let bytes = len
+            .checked_mul(size_of::<Value>())
+            .and_then(|n| n.checked_add(64))
+            .ok_or_else(|| error("collection allocation overflow", span))?;
+        self.charge(bytes, span)?;
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(len)
+            .map_err(|_| error("collection allocation failed", span))?;
+        Ok(values)
+    }
+    fn string(&mut self, value: &str, span: Span) -> Result<Value, Diagnostic> {
+        if value.len() > verify::MAX_STRING_BYTES {
+            return Err(error("string exceeds 16 MiB limit", span));
+        }
+        self.charge(value.len().saturating_add(32), span)?;
+        Ok(Value::String(Rc::from(value)))
+    }
+    fn copy(&mut self, value: &Value, span: Span) -> Result<Value, Diagnostic> {
+        if let Value::Array(a) = value {
+            let data = a
+                .storage
+                .try_borrow()
+                .map_err(|_| error("array backing is borrowed", span))?;
+            let mut values = self.values(data.len(), span)?;
+            for v in data.iter() {
+                values.push(self.copy(v, span)?);
+            }
+            Ok(Value::Array(ArrayValue {
+                storage: Rc::new(RefCell::new(values)),
+            }))
+        } else {
+            Ok(value.clone())
+        }
+    }
+}
+struct Frame {
+    function: usize,
+    pc: usize,
+    registers: Vec<Option<Value>>,
+    return_dst: Option<Register>,
+}
+impl Frame {
+    fn new(
+        function: usize,
+        f: &Function,
+        args: Vec<Value>,
+        return_dst: Option<Register>,
+        span: Span,
+    ) -> Result<Self, Diagnostic> {
+        let mut registers = Vec::new();
+        registers
+            .try_reserve_exact(f.registers.len())
+            .map_err(|_| error("register allocation failed", span))?;
+        registers.resize_with(f.registers.len(), || None);
+        for (slot, value) in registers.iter_mut().zip(args) {
+            *slot = Some(value);
+        }
+        Ok(Self {
+            function,
+            pc: 0,
+            registers,
+            return_dst,
+        })
+    }
+    fn get(&self, r: Register, span: Span) -> Result<&Value, Diagnostic> {
+        self.registers
+            .get(r as usize)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| error("invalid or uninitialized register", span))
+    }
+    fn set(&mut self, r: Register, value: Value, span: Span) -> Result<(), Diagnostic> {
+        let slot = self
+            .registers
+            .get_mut(r as usize)
+            .ok_or_else(|| error("register out of bounds", span))?;
+        *slot = Some(value);
+        Ok(())
+    }
+}
+struct Output<'a> {
+    text: &'a mut String,
+}
+impl fmt::Write for Output<'_> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let len = self.text.len().checked_add(s.len()).ok_or(fmt::Error)?;
+        if len > verify::MAX_STRING_BYTES {
+            return Err(fmt::Error);
+        }
+        self.text.try_reserve(s.len()).map_err(|_| fmt::Error)?;
+        self.text.push_str(s);
+        Ok(())
+    }
+}
+
+pub fn execute(module: &Module) -> Result<Execution, Diagnostic> {
+    execute_with_options(module, &Options::default())
+}
+/// Verifies the whole module first; no fallback can replay earlier effects.
+pub fn execute_with_options(module: &Module, options: &Options) -> Result<Execution, Diagnostic> {
+    execute_inner(module, options, None)
+}
+/// Offers verified Call operations (not entry) to a native implementation.
+/// Invalid native results/budgets and native errors abort without VM replay.
+pub fn execute_with_native(
+    module: &Module,
+    options: &Options,
+    dispatcher: &mut dyn NativeDispatcher,
+) -> Result<Execution, Diagnostic> {
+    execute_inner(module, options, Some(dispatcher))
+}
+fn execute_inner(
+    module: &Module,
+    options: &Options,
+    mut dispatcher: Option<&mut dyn NativeDispatcher>,
+) -> Result<Execution, Diagnostic> {
+    verify::verify(module)?;
+    let entry = module.entry as usize;
+    let span = module.functions[entry].span;
+    if options.call_depth_limit == 0 {
+        return Err(error("call depth limit reached before entry", span));
+    }
+    let mut frames = vec![Frame::new(
+        entry,
+        &module.functions[entry],
+        vec![],
+        None,
+        span,
+    )?];
+    let mut live_slots = module.functions[entry].registers.len();
+    let mut budget = Budget { allocated: 0 };
+    let (mut stdout, mut steps) = (String::new(), 0u64);
+    loop {
+        let frame = frames
+            .last_mut()
+            .ok_or_else(|| error("missing call frame", span))?;
+        let function = &module.functions[frame.function];
+        let instruction = function
+            .code
+            .get(frame.pc)
+            .ok_or_else(|| error("execution fell off code", function.span))?;
+        let span = instruction.span;
+        if steps >= options.instruction_limit {
+            return Err(error("instruction limit reached", span));
+        }
+        steps += 1;
+        frame.pc += 1;
+        match &instruction.op {
+            Op::Constant { dst, value } => {
+                let ty = &function.registers[*dst as usize];
+                let v = match (value, ty) {
+                    (Constant::Unit, _) => Value::Unit,
+                    (Constant::Bool(v), _) => Value::Bool(*v),
+                    (Constant::Int(v), ValueType::Int { bits, signed }) => int(*v, *bits, *signed),
+                    (Constant::Float(v), ValueType::Float { bits: 32 }) => {
+                        Value::Float32(*v as f32)
+                    }
+                    (Constant::Float(v), ValueType::Float { bits: 64 }) => Value::Float64(*v),
+                    (Constant::String(v), _) => budget.string(v, span)?,
+                    _ => return Err(error("invalid constant", span)),
+                };
+                frame.set(*dst, v, span)?;
+            }
+            Op::Copy { dst, src } => {
+                let v = budget.copy(frame.get(*src, span)?, span)?;
+                frame.set(*dst, v, span)?;
+            }
+            Op::Unary { dst, op, src } => {
+                let v = unary(*op, frame.get(*src, span)?, span)?;
+                frame.set(*dst, v, span)?;
+            }
+            Op::Binary {
+                dst,
+                op,
+                left,
+                right,
+            } => {
+                let v = binary(
+                    *op,
+                    frame.get(*left, span)?,
+                    frame.get(*right, span)?,
+                    &mut budget,
+                    span,
+                )?;
+                frame.set(*dst, v, span)?;
+            }
+            Op::Cast { dst, src } => {
+                let v = cast(
+                    frame.get(*src, span)?,
+                    &function.registers[*dst as usize],
+                    &mut budget,
+                    span,
+                )?;
+                frame.set(*dst, v, span)?;
+            }
+            Op::Jump { target } => frame.pc = *target as usize,
+            Op::Branch {
+                condition,
+                if_true,
+                if_false,
+            } => {
+                let Value::Bool(condition) = frame.get(*condition, span)? else {
+                    return Err(error("branch condition is not bool", span));
+                };
+                frame.pc = if *condition {
+                    *if_true as usize
+                } else {
+                    *if_false as usize
+                };
+            }
+            Op::Call {
+                dst,
+                function: id,
+                args,
+            } => {
+                let id = *id as usize;
+                let callee = &module.functions[id];
+                let next_slots = live_slots
+                    .checked_add(callee.registers.len())
+                    .ok_or_else(|| error("live register count overflow", span))?;
+                // Preserve the ordinary VM path's pre-copy limit checks. A
+                // native success does not need another VM frame or its slots.
+                if dispatcher.is_none() {
+                    if frames.len() >= options.call_depth_limit.min(MAX_FRAMES) {
+                        return Err(error("call depth limit reached", span));
+                    }
+                    if next_slots > MAX_LIVE_SLOTS {
+                        return Err(error("live register limit reached", span));
+                    }
+                }
+                let mut values = Vec::new();
+                values
+                    .try_reserve_exact(args.len())
+                    .map_err(|_| error("call argument allocation failed", span))?;
+                let caller = frames.last().ok_or_else(|| error("missing caller", span))?;
+                for r in args {
+                    values.push(budget.copy(caller.get(*r, span)?, span)?);
+                }
+                if let Some(native) = dispatcher.as_deref_mut() {
+                    let before = options.instruction_limit - steps;
+                    let mut remaining = before;
+                    let result = native.call(module, id as FunctionId, &values, &mut remaining);
+                    if remaining > before {
+                        return Err(error(
+                            "native dispatcher increased instruction budget",
+                            span,
+                        ));
+                    }
+                    // remaining <= before <= limit - steps, so this cannot
+                    // overflow even when instruction_limit is u64::MAX.
+                    steps += before - remaining;
+                    if let Some(value) = result? {
+                        if !value_matches_type(&value, &callee.return_type) {
+                            return Err(error(
+                                "native result does not match callee return type",
+                                span,
+                            ));
+                        }
+                        let value = budget.copy(&value, span)?;
+                        frames
+                            .last_mut()
+                            .ok_or_else(|| error("missing caller", span))?
+                            .set(*dst, value, span)?;
+                        continue;
+                    }
+                    if frames.len() >= options.call_depth_limit.min(MAX_FRAMES) {
+                        return Err(error("call depth limit reached", span));
+                    }
+                    if next_slots > MAX_LIVE_SLOTS {
+                        return Err(error("live register limit reached", span));
+                    }
+                }
+                let next = Frame::new(id, callee, values, Some(*dst), span)?;
+                frames
+                    .try_reserve(1)
+                    .map_err(|_| error("call frame allocation failed", span))?;
+                frames.push(next);
+                live_slots = next_slots;
+            }
+            Op::Return { src } => {
+                let value = budget.copy(frame.get(*src, span)?, span)?;
+                let dst = frame.return_dst;
+                live_slots -= frame.registers.len();
+                frames.pop();
+                if let Some(caller) = frames.last_mut() {
+                    caller.set(
+                        dst.ok_or_else(|| error("missing return destination", span))?,
+                        value,
+                        span,
+                    )?;
+                } else {
+                    return Ok(Execution {
+                        stdout,
+                        value,
+                        steps,
+                    });
+                }
+            }
+            Op::Array { dst, values } => {
+                let mut data = budget.values(values.len(), span)?;
+                for r in values {
+                    data.push(budget.copy(frame.get(*r, span)?, span)?);
+                }
+                frame.set(
+                    *dst,
+                    Value::Array(ArrayValue {
+                        storage: Rc::new(RefCell::new(data)),
+                    }),
+                    span,
+                )?;
+            }
+            Op::Index {
+                dst,
+                base,
+                index: r,
+            } => {
+                let index = index(frame.get(*r, span)?, span)?;
+                let (storage, start, len) = collection(frame.get(*base, span)?)
+                    .ok_or_else(|| error("index base is not collection", span))?;
+                if index >= len {
+                    return Err(error("index out of bounds", span));
+                }
+                let data = storage
+                    .try_borrow()
+                    .map_err(|_| error("collection backing is borrowed", span))?;
+                let offset = start
+                    .checked_add(index)
+                    .ok_or_else(|| error("index offset overflow", span))?;
+                let v = budget.copy(
+                    data.get(offset)
+                        .ok_or_else(|| error("invalid collection backing", span))?,
+                    span,
+                )?;
+                drop(data);
+                frame.set(*dst, v, span)?;
+            }
+            Op::StoreIndex {
+                base,
+                index: r,
+                value,
+            } => {
+                let index = index(frame.get(*r, span)?, span)?;
+                let (storage, start, len) = collection(frame.get(*base, span)?)
+                    .ok_or_else(|| error("store base is not collection", span))?;
+                if index >= len {
+                    return Err(error("index out of bounds", span));
+                }
+                let v = budget.copy(frame.get(*value, span)?, span)?;
+                let offset = start
+                    .checked_add(index)
+                    .ok_or_else(|| error("index offset overflow", span))?;
+                let mut data = storage
+                    .try_borrow_mut()
+                    .map_err(|_| error("collection backing is borrowed", span))?;
+                let slot = data
+                    .get_mut(offset)
+                    .ok_or_else(|| error("invalid collection backing", span))?;
+                *slot = v;
+            }
+            Op::Slice {
+                dst,
+                base,
+                start,
+                end,
+                inclusive,
+            } => {
+                let (storage, offset, len) = collection(frame.get(*base, span)?)
+                    .ok_or_else(|| error("slice base is not collection", span))?;
+                let start = match start {
+                    Some(r) => index(frame.get(*r, span)?, span)?,
+                    None => 0,
+                };
+                let mut end = match end {
+                    Some(r) => index(frame.get(*r, span)?, span)?,
+                    None => len,
+                };
+                if *inclusive {
+                    end = end
+                        .checked_add(1)
+                        .ok_or_else(|| error("inclusive slice end overflow", span))?;
+                }
+                if start > end || end > len {
+                    return Err(error("slice bounds out of range", span));
+                }
+                let slice_len = end - start;
+                let slice_start = offset
+                    .checked_add(start)
+                    .ok_or_else(|| error("slice offset overflow", span))?;
+                let v = Value::Slice(SliceValue {
+                    storage: Rc::clone(storage),
+                    start: slice_start,
+                    len: slice_len,
+                });
+                frame.set(*dst, v, span)?;
+            }
+            Op::Len { dst, base } => {
+                let v = frame.get(*base, span)?;
+                let len = match v {
+                    Value::String(s) => s.chars().count(),
+                    _ => {
+                        collection(v)
+                            .ok_or_else(|| error("len base is not collection/string", span))?
+                            .2
+                    }
+                };
+                let len =
+                    i64::try_from(len).map_err(|_| error("length exceeds int range", span))?;
+                frame.set(*dst, int(len as u64, 64, true), span)?;
+            }
+            Op::Builtin { dst, builtin, args } => {
+                let v = match builtin {
+                    Builtin::Print | Builtin::Println => {
+                        let value = frame.get(args[0], span)?;
+                        fmt::write(&mut Output { text: &mut stdout }, format_args!("{value}"))
+                            .map_err(|_| {
+                                error("stdout exceeds 16 MiB limit or allocation failed", span)
+                            })?;
+                        if *builtin == Builtin::Println {
+                            fmt::Write::write_str(&mut Output { text: &mut stdout }, "\n")
+                                .map_err(|_| {
+                                    error("stdout exceeds 16 MiB limit or allocation failed", span)
+                                })?;
+                        }
+                        Value::Unit
+                    }
+                    Builtin::Assert => {
+                        if !matches!(frame.get(args[0], span)?, Value::Bool(true)) {
+                            return Err(error("assertion failed", span));
+                        }
+                        Value::Unit
+                    }
+                    Builtin::AssertEq => {
+                        if frame.get(args[0], span)? != frame.get(args[1], span)? {
+                            return Err(error("assert_eq failed", span));
+                        }
+                        Value::Unit
+                    }
+                    Builtin::Sqrt => {
+                        Value::Float64(numeric_f64(frame.get(args[0], span)?, span)?.sqrt())
+                    }
+                    Builtin::Abs => abs(frame.get(args[0], span)?, span)?,
+                };
+                frame.set(*dst, v, span)?;
+            }
+        }
+    }
+}
+
+// Module types were verified (including their depth bound). Aggregate native
+// values can only expose private VM storage through existing value handles.
+fn value_matches_type(value: &Value, ty: &ValueType) -> bool {
+    match (value, ty) {
+        (Value::Unit, ValueType::Unit) | (Value::Bool(_), ValueType::Bool) => true,
+        (
+            Value::Int {
+                value,
+                bits,
+                signed,
+            },
+            ValueType::Int { bits: b, signed: s },
+        ) => bits == b && signed == s && *value & !mask(*bits) == 0,
+        (Value::Float32(_), ValueType::Float { bits: 32 })
+        | (Value::Float64(_), ValueType::Float { bits: 64 }) => true,
+        (Value::String(s), ValueType::String) => s.len() <= verify::MAX_STRING_BYTES,
+        (Value::Array(_), ValueType::Array { element, len }) => {
+            let Some((storage, start, actual)) = collection(value) else {
+                return false;
+            };
+            if actual != *len {
+                return false;
+            }
+            let Ok(data) = storage.try_borrow() else {
+                return false;
+            };
+            let Some(values) = data.get(start..start.saturating_add(actual)) else {
+                return false;
+            };
+            values.iter().all(|v| value_matches_type(v, element))
+        }
+        (Value::Slice(_), ValueType::Slice { element }) => {
+            let Some((storage, start, len)) = collection(value) else {
+                return false;
+            };
+            if len > verify::MAX_ELEMENTS {
+                return false;
+            }
+            let Ok(data) = storage.try_borrow() else {
+                return false;
+            };
+            let Some(values) = data.get(start..start.saturating_add(len)) else {
+                return false;
+            };
+            values.iter().all(|v| value_matches_type(v, element))
+        }
+        _ => false,
+    }
+}
+
+fn numeric_f64(v: &Value, span: Span) -> Result<f64, Diagnostic> {
+    match v {
+        Value::Int {
+            value,
+            bits,
+            signed,
+        } => Ok(if *signed {
+            signed_value(*value, *bits) as f64
+        } else {
+            *value as f64
+        }),
+        Value::Float32(v) => Ok(*v as f64),
+        Value::Float64(v) => Ok(*v),
+        _ => Err(error("expected numeric value", span)),
+    }
+}
+fn unary(op: UnaryOp, value: &Value, span: Span) -> Result<Value, Diagnostic> {
+    Ok(match (op, value) {
+        (
+            UnaryOp::Neg,
+            Value::Int {
+                value,
+                bits,
+                signed,
+            },
+        ) => int(value.wrapping_neg(), *bits, *signed),
+        (
+            UnaryOp::Not,
+            Value::Int {
+                value,
+                bits,
+                signed,
+            },
+        ) => int(!value, *bits, *signed),
+        (UnaryOp::Neg, Value::Float32(v)) => Value::Float32(-v),
+        (UnaryOp::Neg, Value::Float64(v)) => Value::Float64(-v),
+        (UnaryOp::Not, Value::Bool(v)) => Value::Bool(!v),
+        _ => return Err(error("invalid unary operands", span)),
+    })
+}
+fn abs(value: &Value, span: Span) -> Result<Value, Diagnostic> {
+    Ok(match value {
+        Value::Int {
+            value,
+            bits,
+            signed,
+        } => int(
+            if *signed {
+                signed_value(*value, *bits).wrapping_abs() as u64
+            } else {
+                *value
+            },
+            *bits,
+            *signed,
+        ),
+        Value::Float32(v) => Value::Float32(v.abs()),
+        Value::Float64(v) => Value::Float64(v.abs()),
+        _ => return Err(error("abs requires numeric value", span)),
+    })
+}
+fn cast(
+    value: &Value,
+    ty: &ValueType,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<Value, Diagnostic> {
+    match ty {
+        ValueType::Int { bits, signed } => {
+            let raw = match value {
+                Value::Int {
+                    value,
+                    bits: from_bits,
+                    signed: from_signed,
+                } => {
+                    if *from_signed {
+                        signed_value(*value, *from_bits) as u64
+                    } else {
+                        *value
+                    }
+                }
+                Value::Float32(v) => {
+                    if *signed {
+                        (*v as i64) as u64
+                    } else {
+                        *v as u64
+                    }
+                }
+                Value::Float64(v) => {
+                    if *signed {
+                        (*v as i64) as u64
+                    } else {
+                        *v as u64
+                    }
+                }
+                _ => return Err(error("invalid integer cast", span)),
+            };
+            Ok(int(raw, *bits, *signed))
+        }
+        ValueType::Float { bits: 32 } => {
+            let v = match value {
+                Value::Int {
+                    value,
+                    bits,
+                    signed,
+                } => {
+                    if *signed {
+                        signed_value(*value, *bits) as f32
+                    } else {
+                        *value as f32
+                    }
+                }
+                Value::Float32(v) => *v,
+                Value::Float64(v) => *v as f32,
+                _ => return Err(error("invalid f32 cast", span)),
+            };
+            Ok(Value::Float32(v))
+        }
+        ValueType::Float { bits: 64 } => Ok(Value::Float64(numeric_f64(value, span)?)),
+        ValueType::Slice { .. } if matches!(value, Value::Array(_)) => {
+            let (storage, start, len) =
+                collection(value).ok_or_else(|| error("invalid array-to-slice cast", span))?;
+            Ok(Value::Slice(SliceValue {
+                storage: Rc::clone(storage),
+                start,
+                len,
+            }))
+        }
+        _ => budget.copy(value, span),
+    }
+}
+fn binary(
+    op: BinaryOp,
+    left: &Value,
+    right: &Value,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<Value, Diagnostic> {
+    use BinaryOp::*;
+    if matches!(op, Eq | Ne) {
+        let equal = left == right;
+        return Ok(Value::Bool(if op == Eq { equal } else { !equal }));
+    }
+    match (left, right) {
+        (
+            Value::Int {
+                value: a,
+                bits,
+                signed,
+            },
+            Value::Int { value: b, .. },
+        ) => {
+            let (sa, sb) = (signed_value(*a, *bits), signed_value(*b, *bits));
+            let order = if *signed { sa.cmp(&sb) } else { a.cmp(b) };
+            let raw = match op {
+                Add => a.wrapping_add(*b),
+                Sub => a.wrapping_sub(*b),
+                Mul => a.wrapping_mul(*b),
+                Div | Rem if *b == 0 => return Err(error("division by zero", span)),
+                Div if *signed => sa.wrapping_div(sb) as u64,
+                Rem if *signed => sa.wrapping_rem(sb) as u64,
+                Div => a / b,
+                Rem => a % b,
+                BitAnd => a & b,
+                BitOr => a | b,
+                BitXor => a ^ b,
+                Shl => a.wrapping_shl((*b as u32) % *bits as u32),
+                Shr if *signed => sa.wrapping_shr((*b as u32) % *bits as u32) as u64,
+                Shr => a.wrapping_shr((*b as u32) % *bits as u32),
+                Lt => return Ok(Value::Bool(order.is_lt())),
+                Le => return Ok(Value::Bool(!order.is_gt())),
+                Gt => return Ok(Value::Bool(order.is_gt())),
+                Ge => return Ok(Value::Bool(!order.is_lt())),
+                _ => return Err(error("invalid integer operator", span)),
+            };
+            Ok(int(raw, *bits, *signed))
+        }
+        (Value::Float32(a), Value::Float32(b)) => {
+            // These are f32 operators, not f64 computation followed by storage rounding.
+            Ok(match op {
+                Add => Value::Float32(a + b),
+                Sub => Value::Float32(a - b),
+                Mul => Value::Float32(a * b),
+                Div | Rem if *b == 0.0 => return Err(error("division by zero", span)),
+                Div => Value::Float32(a / b),
+                Rem => Value::Float32(a % b),
+                Lt => Value::Bool(a < b),
+                Le => Value::Bool(a <= b),
+                Gt => Value::Bool(a > b),
+                Ge => Value::Bool(a >= b),
+                _ => return Err(error("invalid f32 operator", span)),
+            })
+        }
+        (Value::Float64(a), Value::Float64(b)) => Ok(match op {
+            Add => Value::Float64(a + b),
+            Sub => Value::Float64(a - b),
+            Mul => Value::Float64(a * b),
+            Div | Rem if *b == 0.0 => return Err(error("division by zero", span)),
+            Div => Value::Float64(a / b),
+            Rem => Value::Float64(a % b),
+            Lt => Value::Bool(a < b),
+            Le => Value::Bool(a <= b),
+            Gt => Value::Bool(a > b),
+            Ge => Value::Bool(a >= b),
+            _ => return Err(error("invalid f64 operator", span)),
+        }),
+        (Value::Bool(a), Value::Bool(b)) => Ok(match op {
+            And => Value::Bool(*a && *b),
+            Or => Value::Bool(*a || *b),
+            _ => return Err(error("invalid bool operator", span)),
+        }),
+        (Value::String(a), Value::String(b)) => Ok(match op {
+            Add => {
+                let len = a
+                    .len()
+                    .checked_add(b.len())
+                    .ok_or_else(|| error("string size overflow", span))?;
+                if len > verify::MAX_STRING_BYTES {
+                    return Err(error("string exceeds 16 MiB limit", span));
+                }
+                // Account for both the construction buffer and final immutable storage.
+                budget.charge(len.saturating_mul(2).saturating_add(32), span)?;
+                let mut text = String::new();
+                text.try_reserve_exact(len)
+                    .map_err(|_| error("string allocation failed", span))?;
+                text.push_str(a);
+                text.push_str(b);
+                Value::String(Rc::from(text))
+            }
+            Lt => Value::Bool(a < b),
+            Le => Value::Bool(a <= b),
+            Gt => Value::Bool(a > b),
+            Ge => Value::Bool(a >= b),
+            _ => return Err(error("invalid string operator", span)),
+        }),
+        _ => Err(error("invalid binary operands", span)),
+    }
+}

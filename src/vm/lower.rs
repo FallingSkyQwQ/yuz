@@ -1,0 +1,1250 @@
+//! Lower the reachable first-order subset to typed register bytecode.
+//! Unsupported is safe for fallback; Invalid identifies malformed compiler state.
+use super::ir::{self, Builtin, Constant, Instruction, LowerError, Op, Register, ValueType};
+use crate::ast::{self, BinaryOp, Expr, ExprKind, Span, Stmt, StmtKind, Type, UnaryOp};
+use std::collections::{BTreeMap, BTreeSet};
+type Result<T> = std::result::Result<T, LowerError>;
+
+pub fn lower(program: &ast::Program, entry: &str) -> Result<ir::Module> {
+    let mut cx = Context {
+        declarations: BTreeMap::new(),
+        unsupported_names: BTreeSet::new(),
+        aliases: BTreeMap::new(),
+        ids: BTreeMap::new(),
+        pending: Vec::new(),
+        signatures: Vec::new(),
+    };
+    for item in &program.items {
+        match item {
+            ast::Item::Function(f) => {
+                if cx.declarations.insert(f.name.clone(), f).is_some() {
+                    return Err(LowerError::invalid(
+                        format!("duplicate function `{}`", f.name),
+                        f.span,
+                    ));
+                }
+            }
+            ast::Item::Use(u) => {
+                let last = u
+                    .path
+                    .last()
+                    .ok_or_else(|| LowerError::invalid("empty import", u.span))?;
+                let alias = u.alias.as_ref().unwrap_or(last);
+                if cx.aliases.insert(alias.clone(), u.path.clone()).is_some() {
+                    return Err(LowerError::invalid(
+                        format!("duplicate import `{alias}`"),
+                        u.span,
+                    ));
+                }
+            }
+            ast::Item::Struct(s) => {
+                cx.unsupported_names.insert(s.name.clone());
+            }
+            ast::Item::Enum(e) => {
+                cx.unsupported_names.insert(e.name.clone());
+            }
+            ast::Item::Interface(i) => {
+                cx.unsupported_names.insert(i.name.clone());
+            }
+            ast::Item::Impl(_) => {} // Unreachable declarations do not disqualify a module.
+        }
+    }
+    let entry_id = cx.function(entry, Span::default())?;
+    if !cx.signatures[entry_id as usize].params.is_empty() {
+        return Err(LowerError::invalid(
+            "bytecode entry must have no parameters",
+            cx.pending[entry_id as usize].span,
+        ));
+    }
+    let mut functions = Vec::new();
+    while functions.len() < cx.pending.len() {
+        let id = functions.len();
+        let source = cx.pending[id];
+        let signature = cx.signatures[id].clone();
+        functions.push(Builder::new(&mut cx, source, signature)?.build(source)?);
+    }
+    Ok(ir::Module {
+        version: ir::FORMAT_VERSION,
+        entry: entry_id,
+        functions,
+    })
+}
+#[derive(Clone)]
+struct Signature {
+    params: Vec<ValueType>,
+    ret: ValueType,
+}
+struct Context<'a> {
+    declarations: BTreeMap<String, &'a ast::Function>,
+    unsupported_names: BTreeSet<String>,
+    aliases: BTreeMap<String, Vec<String>>,
+    ids: BTreeMap<String, ir::FunctionId>,
+    pending: Vec<&'a ast::Function>,
+    signatures: Vec<Signature>,
+}
+impl<'a> Context<'a> {
+    fn function(&mut self, name: &str, span: Span) -> Result<ir::FunctionId> {
+        if let Some(id) = self.ids.get(name) {
+            return Ok(*id);
+        }
+        let f = *self
+            .declarations
+            .get(name)
+            .ok_or_else(|| LowerError::invalid(format!("unknown function `{name}`"), span))?;
+        if f.throws {
+            return Err(LowerError::unsupported(
+                "fallible functions require the reference engine",
+                span,
+            ));
+        }
+        if !f.generics.is_empty() {
+            return Err(LowerError::unsupported(
+                "generic functions are not supported by bytecode",
+                f.span,
+            ));
+        }
+        let mut params = Vec::new();
+        for p in &f.params {
+            if p.mutable {
+                return Err(LowerError::unsupported(
+                    "mut parameters are not supported by bytecode",
+                    p.span,
+                ));
+            }
+            params.push(value_type(&p.ty, p.span)?);
+        }
+        let ret = value_type(&f.return_type, f.span)?;
+        let id = u32::try_from(self.pending.len())
+            .map_err(|_| LowerError::invalid("too many functions", span))?;
+        self.ids.insert(name.to_owned(), id);
+        self.pending.push(f);
+        self.signatures.push(Signature { params, ret });
+        Ok(id)
+    }
+    fn canonical(&self, path: &[String]) -> String {
+        let mut expanded = path.to_vec();
+        if let Some(alias) = path.first().and_then(|first| self.aliases.get(first)) {
+            expanded = alias
+                .iter()
+                .cloned()
+                .chain(path.iter().skip(1).cloned())
+                .collect();
+        }
+        let name = expanded.join("::");
+        name.strip_prefix("std::").unwrap_or(&name).to_owned()
+    }
+}
+fn value_type(ty: &Type, span: Span) -> Result<ValueType> {
+    Ok(match ty {
+        Type::Unit => ValueType::Unit,
+        Type::Slice(t) => ValueType::Slice {
+            element: Box::new(value_type(t, span)?),
+        },
+        Type::Array(t, len) => ValueType::Array {
+            element: Box::new(value_type(t, span)?),
+            len: *len,
+        },
+        Type::Named(n, args) if args.is_empty() => match n.as_str() {
+            "int" | "int64" => ValueType::int(),
+            "int8" => ValueType::Int {
+                bits: 8,
+                signed: true,
+            },
+            "int16" => ValueType::Int {
+                bits: 16,
+                signed: true,
+            },
+            "int32" => ValueType::Int {
+                bits: 32,
+                signed: true,
+            },
+            "uint8" => ValueType::Int {
+                bits: 8,
+                signed: false,
+            },
+            "uint16" => ValueType::Int {
+                bits: 16,
+                signed: false,
+            },
+            "uint32" => ValueType::Int {
+                bits: 32,
+                signed: false,
+            },
+            "uint64" => ValueType::Int {
+                bits: 64,
+                signed: false,
+            },
+            "float" | "float64" => ValueType::float(),
+            "float32" => ValueType::Float { bits: 32 },
+            "bool" => ValueType::Bool,
+            "string" => ValueType::String,
+            _ => {
+                return Err(LowerError::unsupported(
+                    format!("type `{n}` is not supported by bytecode"),
+                    span,
+                ));
+            }
+        },
+        Type::Infer => {
+            return Err(LowerError::unsupported(
+                "signature/element inference is not supported without a concrete type",
+                span,
+            ));
+        }
+        _ => {
+            return Err(LowerError::unsupported(
+                "generic or dynamic types are not supported by bytecode",
+                span,
+            ));
+        }
+    })
+}
+#[derive(Clone)]
+struct Local {
+    reg: Register,
+    mutable: bool,
+}
+#[derive(Default)]
+struct Loop {
+    breaks: Vec<usize>,
+    continues: Vec<usize>,
+    reachable_break: bool,
+}
+struct Builder<'a, 'b> {
+    cx: &'b mut Context<'a>,
+    registers: Vec<ValueType>,
+    code: Vec<Instruction>,
+    scopes: Vec<BTreeMap<String, Local>>,
+    loops: Vec<Loop>,
+    ret: ValueType,
+}
+impl<'a, 'b> Builder<'a, 'b> {
+    fn new(cx: &'b mut Context<'a>, f: &ast::Function, sig: Signature) -> Result<Self> {
+        let mut scope = BTreeMap::new();
+        for (i, p) in f.params.iter().enumerate() {
+            if scope
+                .insert(
+                    p.name.clone(),
+                    Local {
+                        reg: i as Register,
+                        mutable: false,
+                    },
+                )
+                .is_some()
+            {
+                return Err(LowerError::invalid("duplicate parameter", p.span));
+            }
+        }
+        Ok(Self {
+            cx,
+            registers: sig.params,
+            code: Vec::new(),
+            scopes: vec![scope],
+            loops: Vec::new(),
+            ret: sig.ret,
+        })
+    }
+    fn build(mut self, f: &ast::Function) -> Result<ir::Function> {
+        let falls = self.block(&f.body, true)?;
+        if self.ret == ValueType::Unit {
+            // Also gives every exit jump a real instruction target.
+            let src = self.constant(ValueType::Unit, Constant::Unit, f.span)?;
+            self.emit(Op::Return { src }, f.span);
+        } else if falls {
+            return Err(LowerError::invalid(
+                format!(
+                    "nonunit function `{}` may fall through without return",
+                    f.name
+                ),
+                f.span,
+            ));
+        } else {
+            // A closed unreachable sentinel keeps dead exit/short-circuit targets
+            // structurally valid without inventing a nonunit return value.
+            let target = self.pc();
+            self.emit(Op::Jump { target }, f.span);
+        }
+        Ok(ir::Function {
+            name: f.name.clone(),
+            params: self.registers[..f.params.len()]
+                .iter()
+                .cloned()
+                .map(|ty| ir::Parameter { ty, mutable: false })
+                .collect(),
+            return_type: self.ret,
+            registers: self.registers,
+            code: self.code,
+            span: f.span,
+        })
+    }
+    fn alloc(&mut self, ty: ValueType, span: Span) -> Result<Register> {
+        let reg = u32::try_from(self.registers.len())
+            .map_err(|_| LowerError::invalid("too many registers", span))?;
+        self.registers.push(ty);
+        Ok(reg)
+    }
+    fn ty(&self, reg: Register) -> &ValueType {
+        &self.registers[reg as usize]
+    }
+    fn emit(&mut self, op: Op, span: Span) -> usize {
+        let pc = self.code.len();
+        self.code.push(Instruction { op, span });
+        pc
+    }
+    fn pc(&self) -> u32 {
+        self.code.len() as u32
+    }
+    fn jump(&mut self, span: Span) -> usize {
+        self.emit(Op::Jump { target: 0 }, span)
+    }
+    fn patch_jump(&mut self, at: usize, target: u32) {
+        self.code[at].op = Op::Jump { target };
+    }
+    fn branch(&mut self, condition: Register, span: Span) -> usize {
+        self.emit(
+            Op::Branch {
+                condition,
+                if_true: 0,
+                if_false: 0,
+            },
+            span,
+        )
+    }
+    fn patch_branch(&mut self, at: usize, if_true: u32, if_false: u32) {
+        let Op::Branch { condition, .. } = self.code[at].op else {
+            unreachable!("owned branch patch")
+        };
+        self.code[at].op = Op::Branch {
+            condition,
+            if_true,
+            if_false,
+        };
+    }
+    fn constant(&mut self, ty: ValueType, value: Constant, span: Span) -> Result<Register> {
+        let dst = self.alloc(ty, span)?;
+        self.emit(Op::Constant { dst, value }, span);
+        Ok(dst)
+    }
+    fn copy(&mut self, src: Register, span: Span) -> Result<Register> {
+        let dst = self.alloc(self.ty(src).clone(), span)?;
+        self.emit(Op::Copy { dst, src }, span);
+        Ok(dst)
+    }
+    fn lookup(&self, name: &str) -> Option<Local> {
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(name))
+            .cloned()
+    }
+    fn bind(&mut self, name: &str, reg: Register, mutable: bool, span: Span) -> Result<()> {
+        let scope = self.scopes.last_mut().expect("function scope");
+        if scope.contains_key(name) {
+            return Err(LowerError::invalid(
+                format!("duplicate local `{name}`"),
+                span,
+            ));
+        }
+        scope.insert(name.to_owned(), Local { reg, mutable });
+        Ok(())
+    }
+    fn coerce(
+        &mut self,
+        src: Register,
+        expected: Option<&ValueType>,
+        span: Span,
+    ) -> Result<Register> {
+        let Some(expected) = expected else {
+            return Ok(src);
+        };
+        if self.ty(src) == expected {
+            return Ok(src);
+        }
+        if let (ValueType::Array { element: a, .. }, ValueType::Slice { element: b }) =
+            (self.ty(src), expected)
+            && a == b
+        {
+            let dst = self.alloc(expected.clone(), span)?;
+            self.emit(Op::Cast { dst, src }, span);
+            return Ok(dst);
+        }
+        Err(LowerError::invalid(
+            format!(
+                "type mismatch: expected {expected:?}, found {:?}",
+                self.ty(src)
+            ),
+            span,
+        ))
+    }
+    fn integer(&self, reg: Register, span: Span) -> Result<()> {
+        if matches!(self.ty(reg), ValueType::Int { .. }) {
+            Ok(())
+        } else {
+            Err(LowerError::invalid("integer operand required", span))
+        }
+    }
+    fn binary(
+        &mut self,
+        op: BinaryOp,
+        left: Register,
+        right: Register,
+        span: Span,
+    ) -> Result<Register> {
+        use BinaryOp::*;
+        if self.ty(left) != self.ty(right) {
+            return Err(LowerError::invalid(
+                "binary operands have different types",
+                span,
+            ));
+        }
+        let ty = self.ty(left);
+        let result = match op {
+            Eq | Ne => ValueType::Bool,
+            Lt | Le | Gt | Ge if ty.is_numeric() || *ty == ValueType::String => ValueType::Bool,
+            And | Or if *ty == ValueType::Bool => ValueType::Bool,
+            Add if *ty == ValueType::String => ty.clone(),
+            Add | Sub | Mul | Div | Rem if ty.is_numeric() => ty.clone(),
+            BitAnd | BitOr | BitXor | Shl | Shr if matches!(ty, ValueType::Int { .. }) => {
+                ty.clone()
+            }
+            _ => return Err(LowerError::invalid("invalid binary operand type", span)),
+        };
+        let dst = self.alloc(result, span)?;
+        self.emit(
+            Op::Binary {
+                dst,
+                op,
+                left,
+                right,
+            },
+            span,
+        );
+        Ok(dst)
+    }
+    fn expr(&mut self, e: &Expr, expected: Option<&ValueType>) -> Result<Register> {
+        let span = e.span;
+        let reg = match &e.kind {
+            ExprKind::Int(n) => {
+                let ty = expected
+                    .filter(|ty| matches!(ty, ValueType::Int { .. }))
+                    .cloned()
+                    .unwrap_or_else(ValueType::int);
+                self.int_literal(*n, ty, span)?
+            }
+            ExprKind::Float(n) => {
+                let ty = expected
+                    .filter(|ty| matches!(ty, ValueType::Float { .. }))
+                    .cloned()
+                    .unwrap_or_else(ValueType::float);
+                self.constant(ty, Constant::Float(*n), span)?
+            }
+            ExprKind::Bool(b) => self.constant(ValueType::Bool, Constant::Bool(*b), span)?,
+            ExprKind::String(s) => {
+                self.constant(ValueType::String, Constant::String(s.clone()), span)?
+            }
+            ExprKind::Unit => self.constant(ValueType::Unit, Constant::Unit, span)?,
+            ExprKind::Path(path) => {
+                if let [name] = path.as_slice()
+                    && let Some(local) = self.lookup(name)
+                {
+                    // Snapshot value reads before later operands/arguments run.
+                    self.copy(local.reg, span)?
+                } else if path
+                    .iter()
+                    .any(|p| matches!(p.as_str(), "None" | "Some" | "Ok" | "Err"))
+                {
+                    return Err(LowerError::unsupported(
+                        "enum values are not supported by bytecode",
+                        span,
+                    ));
+                } else if path
+                    .first()
+                    .is_some_and(|n| self.cx.unsupported_names.contains(n))
+                {
+                    return Err(LowerError::unsupported(
+                        "enum/namespace values are not supported by bytecode",
+                        span,
+                    ));
+                } else if self.cx.declarations.contains_key(&self.cx.canonical(path)) {
+                    return Err(LowerError::unsupported(
+                        "first-class functions are not supported by bytecode",
+                        span,
+                    ));
+                } else {
+                    return Err(LowerError::invalid(
+                        format!("unknown scalar value `{}`", path.join("::")),
+                        span,
+                    ));
+                }
+            }
+            ExprKind::Array(values) => {
+                let mut elem = expected.and_then(ValueType::element).cloned();
+                let mut regs = Vec::new();
+                for value in values {
+                    let r = self.expr(value, elem.as_ref())?;
+                    if elem.is_none() {
+                        elem = Some(self.ty(r).clone());
+                    }
+                    regs.push(r);
+                }
+                let elem = elem.ok_or_else(|| {
+                    LowerError::unsupported(
+                        "empty array needs an element type annotation for bytecode",
+                        span,
+                    )
+                })?;
+                let dst = self.alloc(
+                    ValueType::Array {
+                        element: Box::new(elem),
+                        len: values.len(),
+                    },
+                    span,
+                )?;
+                self.emit(Op::Array { dst, values: regs }, span);
+                dst
+            }
+            ExprKind::Unary { op, expr } => {
+                if *op == UnaryOp::Neg
+                    && let ExprKind::Int(n) = expr.kind
+                    && let Some(ty @ ValueType::Int { .. }) = expected
+                {
+                    let n = n
+                        .checked_neg()
+                        .ok_or_else(|| LowerError::invalid("negative literal overflow", span))?;
+                    return self.int_literal(n, ty.clone(), span);
+                }
+                let src = self.expr(expr, expected)?;
+                match op {
+                    UnaryOp::Neg if self.ty(src).is_numeric() => {}
+                    UnaryOp::Not if *self.ty(src) == ValueType::Bool => {}
+                    _ => return Err(LowerError::invalid("invalid unary operand type", span)),
+                }
+                let dst = self.alloc(self.ty(src).clone(), span)?;
+                self.emit(Op::Unary { dst, op: *op, src }, span);
+                dst
+            }
+            ExprKind::Binary {
+                op: op @ (BinaryOp::And | BinaryOp::Or),
+                left,
+                right,
+            } => {
+                let l = self.expr(left, Some(&ValueType::Bool))?;
+                let dst = self.copy(l, span)?;
+                let branch = self.branch(l, span);
+                let rhs = self.pc();
+                let r = self.expr(right, Some(&ValueType::Bool))?;
+                self.emit(Op::Copy { dst, src: r }, span);
+                let end = self.pc();
+                if *op == BinaryOp::And {
+                    self.patch_branch(branch, rhs, end);
+                } else {
+                    self.patch_branch(branch, end, rhs);
+                }
+                dst
+            }
+            ExprKind::Binary { op, left, right } => {
+                let hint = if matches!(
+                    op,
+                    BinaryOp::Eq
+                        | BinaryOp::Ne
+                        | BinaryOp::Lt
+                        | BinaryOp::Le
+                        | BinaryOp::Gt
+                        | BinaryOp::Ge
+                ) {
+                    None
+                } else {
+                    expected
+                };
+                let l = self.expr(left, hint)?;
+                let ty = self.ty(l).clone();
+                let r = self.expr(right, Some(&ty))?;
+                self.binary(*op, l, r, span)?
+            }
+            ExprKind::Cast { expr, ty } => {
+                let src = self.expr(expr, None)?;
+                let ty = value_type(ty, span)?;
+                if !self.ty(src).is_numeric() || !ty.is_numeric() {
+                    return Err(LowerError::invalid(
+                        "explicit casts require numeric operands",
+                        span,
+                    ));
+                }
+                let dst = self.alloc(ty, span)?;
+                self.emit(Op::Cast { dst, src }, span);
+                dst
+            }
+            ExprKind::Index { base, index } => self.index(base, index, span)?,
+            ExprKind::Call {
+                callee,
+                type_args,
+                args,
+            } => {
+                if !type_args.is_empty() {
+                    return Err(LowerError::unsupported(
+                        "explicit generic calls are not supported by bytecode",
+                        span,
+                    ));
+                }
+                if args.iter().any(|arg| arg.mutable) {
+                    return Err(LowerError::unsupported(
+                        "mut call arguments are not supported by bytecode",
+                        span,
+                    ));
+                }
+                self.call(callee, args, span)?
+            }
+            ExprKind::Char(_)
+            | ExprKind::Vec(_)
+            | ExprKind::Struct { .. }
+            | ExprKind::Closure { .. }
+            | ExprKind::Spawn(_)
+            | ExprKind::Null
+            | ExprKind::SafeField { .. }
+            | ExprKind::Coalesce { .. }
+            | ExprKind::Try(_)
+            | ExprKind::Field { .. }
+            | ExprKind::Range { .. } => {
+                return Err(LowerError::unsupported(
+                    "expression feature is not supported by bytecode",
+                    span,
+                ));
+            }
+        };
+        self.coerce(reg, expected, span)
+    }
+    fn int_literal(&mut self, n: i64, ty: ValueType, span: Span) -> Result<Register> {
+        let ValueType::Int { bits, signed } = ty else {
+            unreachable!("integer literal type")
+        };
+        let fits = if signed {
+            bits == 64 || (n >= -(1_i64 << (bits - 1)) && n < (1_i64 << (bits - 1)))
+        } else {
+            n >= 0 && (bits == 64 || (n as u64) < (1_u64 << bits))
+        };
+        if !fits {
+            return Err(LowerError::invalid(
+                "integer literal does not fit expected type",
+                span,
+            ));
+        }
+        self.constant(ty, Constant::Int(n as u64), span)
+    }
+    // Array receivers must not be Copy'd: slicing and updates refer to backing.
+    fn receiver(&mut self, e: &Expr) -> Result<Register> {
+        if let ExprKind::Path(path) = &e.kind
+            && let [name] = path.as_slice()
+            && let Some(local) = self.lookup(name)
+        {
+            return Ok(local.reg);
+        }
+        let r = self.expr(e, None)?;
+        if matches!(e.kind, ExprKind::Index { .. }) && matches!(self.ty(r), ValueType::Array { .. })
+        {
+            return Err(LowerError::unsupported(
+                "nested array backing projections require a reference opcode",
+                e.span,
+            ));
+        }
+        Ok(r)
+    }
+    fn index(&mut self, base: &Expr, index: &Expr, span: Span) -> Result<Register> {
+        let base = self.receiver(base)?;
+        let elem = self
+            .ty(base)
+            .element()
+            .cloned()
+            .ok_or_else(|| LowerError::invalid("index base must be an array or slice", span))?;
+        if let ExprKind::Range {
+            start,
+            end,
+            inclusive,
+        } = &index.kind
+        {
+            if *inclusive && end.is_none() {
+                return Err(LowerError::invalid(
+                    "inclusive slice needs an end",
+                    index.span,
+                ));
+            }
+            let start = start.as_ref().map(|e| self.bound(e)).transpose()?;
+            let end = end.as_ref().map(|e| self.bound(e)).transpose()?;
+            let dst = self.alloc(
+                ValueType::Slice {
+                    element: Box::new(elem),
+                },
+                span,
+            )?;
+            self.emit(
+                Op::Slice {
+                    dst,
+                    base,
+                    start,
+                    end,
+                    inclusive: *inclusive,
+                },
+                span,
+            );
+            Ok(dst)
+        } else {
+            let index = self.expr(index, None)?;
+            self.integer(index, span)?;
+            let dst = self.alloc(elem, span)?;
+            self.emit(Op::Index { dst, base, index }, span);
+            Ok(dst)
+        }
+    }
+    fn bound(&mut self, e: &Expr) -> Result<Register> {
+        let src = self.expr(e, None)?;
+        self.integer(src, e.span)?;
+        if *self.ty(src) == ValueType::int() {
+            return Ok(src);
+        }
+        let dst = self.alloc(ValueType::int(), e.span)?;
+        // Reference range endpoints use signed i64, including u64 bit patterns.
+        self.emit(Op::Cast { dst, src }, e.span);
+        Ok(dst)
+    }
+    fn call_path(&self, e: &Expr) -> Option<Vec<String>> {
+        match &e.kind {
+            ExprKind::Path(path) if !path.is_empty() && self.lookup(&path[0]).is_none() => {
+                Some(path.clone())
+            }
+            ExprKind::Field { base, name } => {
+                let mut path = self.call_path(base)?;
+                path.push(name.clone());
+                Some(path)
+            }
+            _ => None,
+        }
+    }
+    fn call(&mut self, callee: &Expr, args: &[ast::Argument], span: Span) -> Result<Register> {
+        if let Some(path) = self.call_path(callee) {
+            let name = self.cx.canonical(&path);
+            if path.len() == 1
+                && matches!(
+                    path[0].as_str(),
+                    "int"
+                        | "int8"
+                        | "int16"
+                        | "int32"
+                        | "int64"
+                        | "uint8"
+                        | "uint16"
+                        | "uint32"
+                        | "uint64"
+                        | "float"
+                        | "float32"
+                        | "float64"
+                )
+            {
+                if args.len() != 1 {
+                    return Err(LowerError::invalid(
+                        "numeric conversion expects one argument",
+                        span,
+                    ));
+                }
+                let src = self.expr(&args[0].value, None)?;
+                let ty = value_type(&Type::named(&path[0]), span)?;
+                if !self.ty(src).is_numeric() {
+                    return Err(LowerError::invalid(
+                        "numeric conversion expects a number",
+                        span,
+                    ));
+                }
+                let dst = self.alloc(ty, span)?;
+                self.emit(Op::Cast { dst, src }, span);
+                return Ok(dst);
+            }
+            // The reference path resolver gives declared functions priority
+            // over prelude builtins; never silently replace a user function.
+            if self.cx.declarations.contains_key(&name) {
+                let function = self.cx.function(&name, span)?;
+                let sig = self.cx.signatures[function as usize].clone();
+                if sig.params.len() != args.len() {
+                    return Err(LowerError::invalid("wrong number of call arguments", span));
+                }
+                let mut regs = Vec::new();
+                for (arg, ty) in args.iter().zip(&sig.params) {
+                    regs.push(self.expr(&arg.value, Some(ty))?);
+                }
+                let dst = self.alloc(sig.ret, span)?;
+                self.emit(
+                    Op::Call {
+                        dst,
+                        function,
+                        args: regs,
+                    },
+                    span,
+                );
+                return Ok(dst);
+            }
+            let builtin = match name.as_str() {
+                "io::print" => Some(Builtin::Print),
+                "io::println" => Some(Builtin::Println),
+                "assert" => Some(Builtin::Assert),
+                "assert_eq" => Some(Builtin::AssertEq),
+                "math::sqrt" => Some(Builtin::Sqrt),
+                "math::abs" => Some(Builtin::Abs),
+                _ => None,
+            };
+            if let Some(builtin) = builtin {
+                return self.builtin(builtin, args, span);
+            }
+            if name == "len" {
+                if args.len() != 1 {
+                    return Err(LowerError::invalid("len requires one argument", span));
+                }
+                let base = self.expr(&args[0].value, None)?;
+                return self.len(base, span);
+            }
+            let first = name.split("::").next().unwrap_or("");
+            if self.cx.unsupported_names.contains(first)
+                || matches!(
+                    first,
+                    "fs" | "resource" | "task" | "List" | "Option" | "Result"
+                )
+                || matches!(
+                    name.as_str(),
+                    "clone" | "panic" | "Some" | "None" | "Ok" | "Err"
+                )
+            {
+                return Err(LowerError::unsupported(
+                    format!("call `{name}` is not supported by bytecode"),
+                    span,
+                ));
+            }
+            return Err(LowerError::invalid(
+                format!("unknown function `{name}`"),
+                span,
+            ));
+        }
+        if let ExprKind::Field { base, name } = &callee.kind
+            && name == "len"
+        {
+            if !args.is_empty() {
+                return Err(LowerError::invalid("len takes no method arguments", span));
+            }
+            let base = self.receiver(base)?;
+            return self.len(base, span);
+        }
+        Err(LowerError::unsupported(
+            "method/indirect calls are not supported by bytecode",
+            span,
+        ))
+    }
+    fn len(&mut self, base: Register, span: Span) -> Result<Register> {
+        if self.ty(base).element().is_none() && *self.ty(base) != ValueType::String {
+            return Err(LowerError::invalid(
+                "len requires an array, slice or string",
+                span,
+            ));
+        }
+        let dst = self.alloc(ValueType::int(), span)?;
+        self.emit(Op::Len { dst, base }, span);
+        Ok(dst)
+    }
+    fn builtin(
+        &mut self,
+        builtin: Builtin,
+        args: &[ast::Argument],
+        span: Span,
+    ) -> Result<Register> {
+        let count = if builtin == Builtin::AssertEq { 2 } else { 1 };
+        if args.len() != count {
+            return Err(LowerError::invalid(
+                "wrong number of builtin arguments",
+                span,
+            ));
+        }
+        let first = self.expr(
+            &args[0].value,
+            if builtin == Builtin::Assert {
+                Some(&ValueType::Bool)
+            } else {
+                None
+            },
+        )?;
+        let ty = self.ty(first).clone();
+        let mut regs = vec![first];
+        if count == 2 {
+            regs.push(self.expr(&args[1].value, Some(&ty))?);
+        }
+        let result = match builtin {
+            Builtin::Sqrt | Builtin::Abs => {
+                if !ty.is_numeric() {
+                    return Err(LowerError::invalid(
+                        "math builtin needs a numeric argument",
+                        span,
+                    ));
+                }
+                if builtin == Builtin::Sqrt {
+                    ValueType::float()
+                } else {
+                    ty
+                }
+            }
+            _ => ValueType::Unit,
+        };
+        let dst = self.alloc(result, span)?;
+        self.emit(
+            Op::Builtin {
+                dst,
+                builtin,
+                args: regs,
+            },
+            span,
+        );
+        Ok(dst)
+    }
+    fn block(&mut self, body: &[Stmt], active: bool) -> Result<bool> {
+        self.scopes.push(BTreeMap::new());
+        let mut falls = true;
+        for stmt in body {
+            let next = self.stmt(stmt, active && falls)?;
+            falls &= next;
+        }
+        self.scopes.pop();
+        Ok(falls)
+    }
+    fn stmt(&mut self, s: &Stmt, active: bool) -> Result<bool> {
+        let span = s.span;
+        match &s.kind {
+            StmtKind::Let {
+                name,
+                mutable,
+                ty,
+                value,
+            } => {
+                let expected = ty
+                    .as_ref()
+                    .filter(|t| **t != Type::Infer)
+                    .map(|t| value_type(t, span))
+                    .transpose()?;
+                let src = self.expr(value, expected.as_ref())?;
+                let reg = self.copy(src, span)?;
+                self.bind(name, reg, *mutable, span)?;
+            }
+            StmtKind::Assign { target, op, value } => {
+                self.assign(target, *op, value, span)?;
+            }
+            StmtKind::Expr(e) => {
+                self.expr(e, None)?;
+            }
+            StmtKind::Return(e) => {
+                let ty = self.ret.clone();
+                let src = if let Some(e) = e {
+                    self.expr(e, Some(&ty))?
+                } else {
+                    let src = self.constant(ValueType::Unit, Constant::Unit, span)?;
+                    self.coerce(src, Some(&ty), span)?
+                };
+                self.emit(Op::Return { src }, span);
+                return Ok(false);
+            }
+            StmtKind::If {
+                condition,
+                then_body,
+                else_body,
+            } => {
+                let c = self.expr(condition, Some(&ValueType::Bool))?;
+                let branch = self.branch(c, span);
+                let yes = self.pc();
+                let then_falls = self.block(then_body, active)?;
+                let skip = then_falls.then(|| self.jump(span));
+                let no = self.pc();
+                let else_falls = self.block(else_body, active)?;
+                let end = self.pc();
+                self.patch_branch(branch, yes, no);
+                if let Some(skip) = skip {
+                    self.patch_jump(skip, end);
+                }
+                return Ok(then_falls || else_falls);
+            }
+            StmtKind::While { condition, body } => {
+                let start = self.pc();
+                let c = self.expr(condition, Some(&ValueType::Bool))?;
+                let branch = self.branch(c, span);
+                let yes = self.pc();
+                self.loops.push(Loop::default());
+                self.block(body, active)?;
+                self.emit(Op::Jump { target: start }, span);
+                let end = self.pc();
+                self.patch_branch(branch, yes, end);
+                self.finish_loop(start, end);
+            }
+            StmtKind::Loop(body) => {
+                let start = self.pc();
+                self.loops.push(Loop::default());
+                self.block(body, active)?;
+                self.emit(Op::Jump { target: start }, span);
+                let end = self.pc();
+                let has_break = self.finish_loop(start, end);
+                return Ok(has_break);
+            }
+            StmtKind::For {
+                name,
+                iterable,
+                body,
+            } => {
+                self.for_loop(name, iterable, body, active, span)?;
+            }
+            StmtKind::Break | StmtKind::Continue => {
+                if self.loops.is_empty() {
+                    return Err(LowerError::invalid("break/continue outside a loop", span));
+                }
+                let jump = self.jump(span);
+                let frame = self.loops.last_mut().unwrap();
+                if matches!(s.kind, StmtKind::Break) {
+                    frame.breaks.push(jump);
+                    frame.reachable_break |= active;
+                } else {
+                    frame.continues.push(jump);
+                }
+                return Ok(false);
+            }
+            StmtKind::Block(body) => return self.block(body, active),
+            StmtKind::Throw(_)
+            | StmtKind::TryCatch { .. }
+            | StmtKind::Scope(_)
+            | StmtKind::Defer(_)
+            | StmtKind::Match { .. } => {
+                return Err(LowerError::unsupported(
+                    "scope, defer and match are not supported by bytecode",
+                    span,
+                ));
+            }
+        }
+        Ok(true)
+    }
+    fn finish_loop(&mut self, next: u32, end: u32) -> bool {
+        let frame = self.loops.pop().expect("owned loop");
+        for jump in frame.breaks {
+            self.patch_jump(jump, end);
+        }
+        for jump in frame.continues {
+            self.patch_jump(jump, next);
+        }
+        frame.reachable_break
+    }
+    fn assign(
+        &mut self,
+        target: &Expr,
+        op: Option<BinaryOp>,
+        value: &Expr,
+        span: Span,
+    ) -> Result<()> {
+        match &target.kind {
+            ExprKind::Path(path) if path.len() == 1 => {
+                let local = self
+                    .lookup(&path[0])
+                    .ok_or_else(|| LowerError::invalid("unknown assignment target", target.span))?;
+                if !local.mutable {
+                    return Err(LowerError::invalid(
+                        "assignment needs a var binding",
+                        target.span,
+                    ));
+                }
+                let old = op.map(|_| self.copy(local.reg, target.span)).transpose()?;
+                let ty = self.ty(local.reg).clone();
+                let mut src = self.expr(value, Some(&ty))?;
+                if let (Some(op), Some(old)) = (op, old) {
+                    src = self.binary(op, old, src, span)?;
+                }
+                self.emit(
+                    Op::Copy {
+                        dst: local.reg,
+                        src,
+                    },
+                    span,
+                );
+            }
+            ExprKind::Index { base, index } => {
+                let ExprKind::Path(path) = &base.kind else {
+                    return Err(LowerError::unsupported(
+                        "nested indexed assignment is not supported by bytecode",
+                        target.span,
+                    ));
+                };
+                let [name] = path.as_slice() else {
+                    return Err(LowerError::invalid(
+                        "invalid index storage path",
+                        target.span,
+                    ));
+                };
+                let local = self
+                    .lookup(name)
+                    .ok_or_else(|| LowerError::invalid("unknown index storage", target.span))?;
+                if !local.mutable {
+                    return Err(LowerError::invalid(
+                        "indexed assignment needs a var binding",
+                        target.span,
+                    ));
+                }
+                let ty = self.ty(local.reg).element().cloned().ok_or_else(|| {
+                    LowerError::invalid("index storage must be array/slice", target.span)
+                })?;
+                if matches!(index.kind, ExprKind::Range { .. }) {
+                    return Err(LowerError::unsupported(
+                        "slice-view assignment is not supported by bytecode",
+                        target.span,
+                    ));
+                }
+                let index = self.expr(index, None)?;
+                self.integer(index, span)?;
+                // Check place bounds before RHS effects, even for plain assignment.
+                let old = self.alloc(ty.clone(), target.span)?;
+                self.emit(
+                    Op::Index {
+                        dst: old,
+                        base: local.reg,
+                        index,
+                    },
+                    target.span,
+                );
+                let mut src = self.expr(value, Some(&ty))?;
+                if let Some(op) = op {
+                    src = self.binary(op, old, src, span)?;
+                }
+                self.emit(
+                    Op::StoreIndex {
+                        base: local.reg,
+                        index,
+                        value: src,
+                    },
+                    span,
+                );
+            }
+            _ => {
+                return Err(LowerError::unsupported(
+                    "assignment projection is not supported by bytecode",
+                    target.span,
+                ));
+            }
+        }
+        Ok(())
+    }
+    fn for_loop(
+        &mut self,
+        name: &str,
+        iterable: &Expr,
+        body: &[Stmt],
+        active: bool,
+        span: Span,
+    ) -> Result<()> {
+        self.scopes.push(BTreeMap::new());
+        if let ExprKind::Range {
+            start,
+            end,
+            inclusive,
+        } = &iterable.kind
+        {
+            let Some(end) = end else {
+                return Err(LowerError::unsupported(
+                    "unbounded for ranges are not supported by bytecode",
+                    iterable.span,
+                ));
+            };
+            let first = if let Some(start) = start {
+                self.bound(start)?
+            } else {
+                self.constant(ValueType::int(), Constant::Int(0), span)?
+            };
+            let end_reg = self.bound(end)?;
+            let counter = self.copy(first, span)?;
+            self.bind(name, counter, false, span)?;
+            let one = self.constant(ValueType::int(), Constant::Int(1), span)?;
+            let start_pc = self.pc();
+            let cmp = self.binary(
+                if *inclusive {
+                    BinaryOp::Le
+                } else {
+                    BinaryOp::Lt
+                },
+                counter,
+                end_reg,
+                span,
+            )?;
+            let branch = self.branch(cmp, span);
+            let yes = self.pc();
+            self.loops.push(Loop::default());
+            self.block(body, active)?;
+            let next = self.pc();
+            // Inclusive i64::MAX must stop without a wrapping increment.
+            let done_branch = if *inclusive {
+                let done = self.binary(BinaryOp::Eq, counter, end_reg, span)?;
+                Some(self.branch(done, span))
+            } else {
+                None
+            };
+            let increment = self.pc();
+            let added = self.binary(BinaryOp::Add, counter, one, span)?;
+            self.emit(
+                Op::Copy {
+                    dst: counter,
+                    src: added,
+                },
+                span,
+            );
+            self.emit(Op::Jump { target: start_pc }, span);
+            let exit = self.pc();
+            self.patch_branch(branch, yes, exit);
+            if let Some(done) = done_branch {
+                self.patch_branch(done, exit, increment);
+            }
+            self.finish_loop(next, exit);
+        } else {
+            let base = self.expr(iterable, None)?;
+            let elem = match self.ty(base) {
+                ValueType::Array { element, .. } => *element.clone(),
+                ValueType::Slice { .. } => {
+                    return Err(LowerError::unsupported(
+                        "dynamic-slice foreach needs a snapshot allocation opcode",
+                        iterable.span,
+                    ));
+                }
+                _ => {
+                    return Err(LowerError::invalid(
+                        "for needs a finite range or array/slice",
+                        iterable.span,
+                    ));
+                }
+            };
+            // expr(path) Copy'd the array, including its value elements.
+            let len = self.len(base, span)?;
+            let counter = self.constant(ValueType::int(), Constant::Int(0), span)?;
+            let one = self.constant(ValueType::int(), Constant::Int(1), span)?;
+            let item = self.alloc(elem, span)?;
+            self.bind(name, item, false, span)?;
+            let start = self.pc();
+            let cmp = self.binary(BinaryOp::Lt, counter, len, span)?;
+            let branch = self.branch(cmp, span);
+            let yes = self.pc();
+            self.emit(
+                Op::Index {
+                    dst: item,
+                    base,
+                    index: counter,
+                },
+                span,
+            );
+            self.loops.push(Loop::default());
+            self.block(body, active)?;
+            let next = self.pc();
+            let added = self.binary(BinaryOp::Add, counter, one, span)?;
+            self.emit(
+                Op::Copy {
+                    dst: counter,
+                    src: added,
+                },
+                span,
+            );
+            self.emit(Op::Jump { target: start }, span);
+            let exit = self.pc();
+            self.patch_branch(branch, yes, exit);
+            self.finish_loop(next, exit);
+        }
+        self.scopes.pop();
+        Ok(())
+    }
+}

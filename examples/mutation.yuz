@@ -1,0 +1,32 @@
+use std.io;
+
+interface Printable {
+    func text() string;
+}
+
+struct Point impl Printable {
+    x float;
+    y float;
+
+    func move(dx float, dy float) {
+        this.x += dx;
+        this.y += dy;
+    }
+
+    func text() string {
+        return "Point";
+    }
+}
+
+func increment(ref value int32) {
+    value += 1;
+}
+
+func main() {
+    const point = Point { x: 1.0, y: 2.0 };
+    point.move(3.0, 4.0);
+    io.println(point.x);
+    var count int32 = 0;
+    increment(ref count);
+    io.println(count);
+}

@@ -1,0 +1,21 @@
+use std.io;
+
+struct User {
+    name string;
+}
+
+func findUser(id int) User? {
+    if id == 42 {
+        return User { name: "Alice" };
+    }
+    return null;
+}
+
+func main() {
+    var user = findUser(42);
+    if user != null {
+        io.println(user.name);
+    }
+    var missing = findUser(0);
+    io.println(missing?.name ?? "anonymous");
+}
