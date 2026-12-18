@@ -178,6 +178,7 @@ impl fmt::Display for HeapString {
 pub enum Value {
     Unit,
     Bool(bool),
+    Char(char),
     /// Low `bits` contain the bit pattern; signed values are sign-extended only
     /// when interpreted, compared, cast or formatted.
     Int {
@@ -241,6 +242,7 @@ impl PartialEq for Value {
         match (self, other) {
             (Self::Unit, Self::Unit) => true,
             (Self::Bool(a), Self::Bool(b)) => a == b,
+            (Self::Char(a), Self::Char(b)) => a == b,
             (
                 Self::Int {
                     value: a,
@@ -284,6 +286,7 @@ impl fmt::Display for Value {
         match self {
             Self::Unit => f.write_str("()"),
             Self::Bool(v) => write!(f, "{v}"),
+            Self::Char(v) => write!(f, "{v}"),
             Self::Int {
                 value,
                 bits,
@@ -618,6 +621,7 @@ fn execute_inner(
                 let v = match (value, ty) {
                     (Constant::Unit, _) => Value::Unit,
                     (Constant::Bool(v), _) => Value::Bool(*v),
+                    (Constant::Char(v), ValueType::Char) => Value::Char(*v),
                     (Constant::Int(v), ValueType::Int { bits, signed }) => int(*v, *bits, *signed),
                     (Constant::Float(v), ValueType::Float { bits: 32 }) => {
                         Value::Float32(*v as f32)
@@ -785,6 +789,14 @@ fn execute_inner(
                 index: r,
             } => {
                 let index = index(frame.get(*r, span)?, span)?;
+                if let Value::String(text) = frame.get(*base, span)? {
+                    let value = text
+                        .chars()
+                        .nth(index)
+                        .ok_or_else(|| error("index out of bounds", span))?;
+                    frame.set(*dst, Value::Char(value), span)?;
+                    continue;
+                }
                 let (storage, start, len) = collection(frame.get(*base, span)?)
                     .ok_or_else(|| error("index base is not collection", span))?;
                 if index >= len {
@@ -920,7 +932,9 @@ fn execute_inner(
 // values can only expose private VM storage through existing value handles.
 fn value_matches_type(value: &Value, ty: &ValueType) -> bool {
     match (value, ty) {
-        (Value::Unit, ValueType::Unit) | (Value::Bool(_), ValueType::Bool) => true,
+        (Value::Unit, ValueType::Unit)
+        | (Value::Bool(_), ValueType::Bool)
+        | (Value::Char(_), ValueType::Char) => true,
         (
             Value::Int {
                 value,
@@ -1060,9 +1074,28 @@ fn cast(
                         *v as u64
                     }
                 }
+                Value::Char(value) => *value as u64,
                 _ => return Err(error("invalid integer cast", span)),
             };
             Ok(int(raw, *bits, *signed))
+        }
+        ValueType::Char => {
+            let scalar = match value {
+                Value::Char(value) => return Ok(Value::Char(*value)),
+                Value::Int {
+                    value,
+                    bits,
+                    signed,
+                } => {
+                    if *signed && signed_value(*value, *bits) < 0 {
+                        return Err(error("invalid Unicode scalar", span));
+                    }
+                    u32::try_from(*value).ok().and_then(char::from_u32)
+                }
+                _ => None,
+            }
+            .ok_or_else(|| error("invalid Unicode scalar", span))?;
+            Ok(Value::Char(scalar))
         }
         ValueType::Float { bits: 32 } => {
             let v = match value {
@@ -1170,6 +1203,13 @@ fn binary(
             Gt => Value::Bool(a > b),
             Ge => Value::Bool(a >= b),
             _ => return Err(error("invalid f64 operator", span)),
+        }),
+        (Value::Char(a), Value::Char(b)) => Ok(match op {
+            Lt => Value::Bool(a < b),
+            Le => Value::Bool(a <= b),
+            Gt => Value::Bool(a > b),
+            Ge => Value::Bool(a >= b),
+            _ => return Err(error("invalid char operator", span)),
         }),
         (Value::Bool(a), Value::Bool(b)) => Ok(match op {
             And => Value::Bool(*a && *b),

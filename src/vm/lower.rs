@@ -136,6 +136,15 @@ impl<'a> Context<'a> {
         name.strip_prefix("std::").unwrap_or(&name).to_owned()
     }
 }
+fn valid_scalar_cast(source: &ValueType, target: &ValueType) -> bool {
+    (source.is_numeric() && target.is_numeric())
+        || matches!(
+            (source, target),
+            (ValueType::Char, ValueType::Int { .. })
+                | (ValueType::Int { .. }, ValueType::Char)
+                | (ValueType::Char, ValueType::Char)
+        )
+}
 fn value_type(ty: &Type, span: Span) -> Result<ValueType> {
     Ok(match ty {
         Type::Unit => ValueType::Unit,
@@ -179,6 +188,7 @@ fn value_type(ty: &Type, span: Span) -> Result<ValueType> {
             "float" | "float64" => ValueType::float(),
             "float32" => ValueType::Float { bits: 32 },
             "bool" => ValueType::Bool,
+            "char" => ValueType::Char,
             "string" => ValueType::String,
             _ => {
                 return Err(LowerError::unsupported(
@@ -418,7 +428,11 @@ impl<'a, 'b> Builder<'a, 'b> {
         let ty = self.ty(left);
         let result = match op {
             Eq | Ne => ValueType::Bool,
-            Lt | Le | Gt | Ge if ty.is_numeric() || *ty == ValueType::String => ValueType::Bool,
+            Lt | Le | Gt | Ge
+                if ty.is_numeric() || matches!(ty, ValueType::String | ValueType::Char) =>
+            {
+                ValueType::Bool
+            }
             And | Or if *ty == ValueType::Bool => ValueType::Bool,
             Add if *ty == ValueType::String => ty.clone(),
             Add | Sub | Mul | Div | Rem if ty.is_numeric() => ty.clone(),
@@ -457,6 +471,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                 self.constant(ty, Constant::Float(*n), span)?
             }
             ExprKind::Bool(b) => self.constant(ValueType::Bool, Constant::Bool(*b), span)?,
+            ExprKind::Char(c) => self.constant(ValueType::Char, Constant::Char(*c), span)?,
             ExprKind::String(s) => {
                 self.constant(ValueType::String, Constant::String(s.clone()), span)?
             }
@@ -495,7 +510,10 @@ impl<'a, 'b> Builder<'a, 'b> {
                     ));
                 }
             }
-            ExprKind::Array(values) => {
+            ExprKind::Array(values) | ExprKind::Vec(values)
+                if matches!(e.kind, ExprKind::Array(_))
+                    || matches!(expected, Some(ValueType::Array { .. })) =>
+            {
                 let mut elem = expected.and_then(ValueType::element).cloned();
                 let mut regs = Vec::new();
                 for value in values {
@@ -580,13 +598,13 @@ impl<'a, 'b> Builder<'a, 'b> {
                 self.binary(*op, l, r, span)?
             }
             ExprKind::Cast { expr, ty } => {
-                let src = self.expr(expr, None)?;
                 let ty = value_type(ty, span)?;
-                if !self.ty(src).is_numeric() || !ty.is_numeric() {
-                    return Err(LowerError::invalid(
-                        "explicit casts require numeric operands",
-                        span,
-                    ));
+                if matches!(ty, ValueType::Array { .. }) {
+                    return self.expr(expr, Some(&ty));
+                }
+                let src = self.expr(expr, None)?;
+                if !valid_scalar_cast(self.ty(src), &ty) {
+                    return Err(LowerError::invalid("unsupported scalar conversion", span));
                 }
                 let dst = self.alloc(ty, span)?;
                 self.emit(Op::Cast { dst, src }, span);
@@ -612,7 +630,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                 }
                 self.call(callee, args, span)?
             }
-            ExprKind::Char(_)
+            ExprKind::Array(_)
             | ExprKind::Vec(_)
             | ExprKind::Struct { .. }
             | ExprKind::Closure { .. }
@@ -668,17 +686,25 @@ impl<'a, 'b> Builder<'a, 'b> {
     }
     fn index(&mut self, base: &Expr, index: &Expr, span: Span) -> Result<Register> {
         let base = self.receiver(base)?;
-        let elem = self
-            .ty(base)
-            .element()
-            .cloned()
-            .ok_or_else(|| LowerError::invalid("index base must be an array or slice", span))?;
+        let elem = if *self.ty(base) == ValueType::String {
+            ValueType::Char
+        } else {
+            self.ty(base).element().cloned().ok_or_else(|| {
+                LowerError::invalid("index base must be an array, slice or string", span)
+            })?
+        };
         if let ExprKind::Range {
             start,
             end,
             inclusive,
         } = &index.kind
         {
+            if *self.ty(base) == ValueType::String {
+                return Err(LowerError::unsupported(
+                    "string slicing is not supported",
+                    span,
+                ));
+            }
             if *inclusive && end.is_none() {
                 return Err(LowerError::invalid(
                     "inclusive slice needs an end",
@@ -754,6 +780,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                         | "float"
                         | "float32"
                         | "float64"
+                        | "char"
                 )
             {
                 if args.len() != 1 {
@@ -764,11 +791,8 @@ impl<'a, 'b> Builder<'a, 'b> {
                 }
                 let src = self.expr(&args[0].value, None)?;
                 let ty = value_type(&Type::named(&path[0]), span)?;
-                if !self.ty(src).is_numeric() {
-                    return Err(LowerError::invalid(
-                        "numeric conversion expects a number",
-                        span,
-                    ));
+                if !valid_scalar_cast(self.ty(src), &ty) {
+                    return Err(LowerError::invalid("unsupported scalar conversion", span));
                 }
                 let dst = self.alloc(ty, span)?;
                 self.emit(Op::Cast { dst, src }, span);

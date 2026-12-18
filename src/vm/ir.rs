@@ -9,6 +9,7 @@ pub const FORMAT_VERSION: u32 = 2;
 pub enum ValueType {
     Unit,
     Bool,
+    Char,
     Int { bits: u8, signed: bool },
     Float { bits: u8 },
     String,
@@ -39,6 +40,7 @@ impl ValueType {
 pub enum Constant {
     Unit,
     Bool(bool),
+    Char(char),
     Int(u64),
     Float(f64),
     String(String),

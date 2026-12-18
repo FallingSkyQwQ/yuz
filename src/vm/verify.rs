@@ -225,6 +225,7 @@ fn validate_instruction(module: &Module, f: &Function, i: &Instruction) -> Resul
                 (ty(*dst)?, value),
                 (T::Unit, Constant::Unit)
                     | (T::Bool, Constant::Bool(_))
+                    | (T::Char, Constant::Char(_))
                     | (T::Int { .. }, Constant::Int(_))
                     | (T::Float { .. }, Constant::Float(_))
                     | (T::String, Constant::String(_))
@@ -254,7 +255,7 @@ fn validate_instruction(module: &Module, f: &Function, i: &Instruction) -> Resul
             let comparison = matches!(op, B::Eq | B::Ne | B::Lt | B::Le | B::Gt | B::Ge);
             let valid = match op {
                 B::Eq | B::Ne => true,
-                B::Lt | B::Le | B::Gt | B::Ge => t.is_numeric() || *t == T::String,
+                B::Lt | B::Le | B::Gt | B::Ge => t.is_numeric() || matches!(t, T::String | T::Char),
                 B::Add => t.is_numeric() || *t == T::String,
                 B::Sub | B::Mul | B::Div | B::Rem => t.is_numeric(),
                 B::And | B::Or => *t == T::Bool,
@@ -268,6 +269,7 @@ fn validate_instruction(module: &Module, f: &Function, i: &Instruction) -> Resul
             require(
                 d == s
                     || (d.is_numeric() && s.is_numeric())
+                    || matches!((s, d), (T::Char, T::Int { .. }) | (T::Int { .. }, T::Char))
                     || matches!((s, d),
                 (T::Array { element: a, .. }, T::Slice { element: b }) if a == b),
                 "unsupported cast/type mismatch",
@@ -314,9 +316,13 @@ fn validate_instruction(module: &Module, f: &Function, i: &Instruction) -> Resul
             Ok(())
         }
         Op::Index { dst, base, index } => {
-            let element = ty(*base)?
-                .element()
-                .ok_or_else(|| err("index base must be array or slice", span))?;
+            let element = if *ty(*base)? == T::String {
+                &T::Char
+            } else {
+                ty(*base)?
+                    .element()
+                    .ok_or_else(|| err("index base must be array, slice or string", span))?
+            };
             require(
                 matches!(ty(*index)?, T::Int { .. }),
                 "index must be integer",
