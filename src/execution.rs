@@ -10,7 +10,8 @@ pub struct Statistics {
     pub lowered_functions: usize,
     pub compiled_functions: usize,
     pub native_calls: u64,
-    pub vm_calls: u64,
+    pub vm_calls: Option<u64>,
     pub compilation_failures: usize,
+    pub last_compile_error: Option<String>,
     pub steps: u64,
 }

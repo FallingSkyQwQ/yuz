@@ -202,14 +202,17 @@ fn run(
                                 .map_err(|e| package.render(&e))?;
                                 stats.engine = "tiered".into();
                                 stats.native_calls = report.native_calls;
-                                stats.vm_calls = report.vm_calls;
+                                stats.vm_calls = Some(report.vm_calls);
                                 stats.compiled_functions = report.compiled_functions;
                                 stats.compilation_failures = report.compilation_failures;
                                 if let Some(error) = report.last_compile_error {
-                                    eprintln!(
-                                        "JIT compilation disabled: {}",
-                                        package.render(&error)
-                                    );
+                                    stats.last_compile_error = Some(package.render(&error));
+                                    if !statistics {
+                                        eprintln!(
+                                            "JIT compilation disabled: {}",
+                                            package.render(&error)
+                                        );
+                                    }
                                 }
                                 report.execution
                             } else {

@@ -206,3 +206,20 @@ fn execution_statistics_identify_vm_and_reference_fallback_without_polluting_std
     let stats: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
     assert_eq!(stats["reference_fallback"], false);
 }
+
+#[test]
+fn unicode_scalar_programs_do_not_fall_back_to_reference() {
+    let d = dir();
+    std::fs::write(
+        d.join("main.yuz"),
+        "func main(){var text=\"A猫😀\";std.io.println(text[1]);}",
+    )
+    .unwrap();
+    let output = tool(&d, &["run", "main.yuz", "--stats"]);
+    ok(&output);
+    assert_eq!(output.stdout, "猫\n".as_bytes());
+    let stats: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(stats["engine"], "vm");
+    assert_eq!(stats["reference_fallback"], false);
+    assert!(stats["vm_calls"].is_null());
+}
