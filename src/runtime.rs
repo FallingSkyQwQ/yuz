@@ -454,19 +454,6 @@ fn floating(v: &Value) -> Option<(f64, bool)> {
         _ => None,
     }
 }
-fn scalar(v: &Value) -> bool {
-    matches!(
-        v,
-        Value::Int(_)
-            | Value::Integer { .. }
-            | Value::Float(_)
-            | Value::Float32(_)
-            | Value::Bool(_)
-            | Value::String(_)
-            | Value::Char(_)
-            | Value::Null
-    )
-}
 fn integer_value(raw: i64, bits: u8, unsigned: bool) -> Value {
     let value = if bits == 64 {
         raw
@@ -2070,15 +2057,8 @@ impl<'a> Runtime<'a> {
         for (index, a) in args.iter().enumerate() {
             if a.mutable {
                 let p = self.resolve_place(&a.value, env)?;
-                if !p.projections.is_empty() || !p.writable {
-                    return Err(
-                        self.error("ref requires a writable scalar root binding", a.value.span)
-                    );
-                }
+                self.writable(&p, a.value.span)?;
                 let value = self.read_place(&p, a.value.span, true)?;
-                if !scalar(&value) {
-                    return Err(self.error("ref supports scalar root bindings only", a.value.span));
-                }
                 result.push(CallArg {
                     value,
                     place: Some(p),
@@ -2339,24 +2319,19 @@ impl<'a> Runtime<'a> {
                 let mut place = a
                     .place
                     .ok_or_else(|| self.error("ref argument requires caller storage", span))?;
-                if !place.writable || !place.projections.is_empty() || !scalar(&a.value) {
-                    return Err(self.error("ref requires a writable scalar root binding", span));
-                }
+                self.writable(&place, span)?;
                 let actual_type = place
                     .ty
                     .as_ref()
                     .map(|t| self.resolve_type(t))
                     .filter(|t| !matches!(t, Type::Infer))
                     .unwrap_or_else(|| self.value_type(&a.value));
-                let value = self.coerce(a.value.clone(), &ty, p.span)?;
-                if !matches!(ty, Type::Infer)
-                    && Self::normalize_type(&actual_type) != Self::normalize_type(&ty)
-                {
+                if !matches!(ty, Type::Infer) && !Self::same_storage_type(&actual_type, &ty) {
                     return Err(self.error("ref parameter type must match caller storage", span));
                 }
-                if !scalar(&value) {
-                    return Err(self.error("ref supports scalar root bindings only", span));
-                }
+                // Validate the value only after the invariant storage type
+                // check, so a rejected alias never coerces shared backing.
+                self.coerce(a.value, &ty, p.span)?;
                 place.ty = Some(ty);
                 if env
                     .bindings

@@ -220,7 +220,7 @@ fn const_contents_ordinary_parameter_local_rebinding_and_this() {
 }
 
 #[test]
-fn ref_is_explicit_and_limited_to_writable_scalar_roots() {
+fn ref_is_explicit_and_requires_invariant_writable_storage() {
     run(
         "func inc(ref x int8){x+=1;}func both(ref a int,ref b int){a+=1;b+=a;}func main(){var x int8=127;inc(ref x);assert_eq(x,-128);var n=1;both(ref n,ref n);assert_eq(n,4);}",
     );
@@ -230,20 +230,13 @@ fn ref_is_explicit_and_limited_to_writable_scalar_roots() {
     );
     rejects(
         "func inc(ref x int){x+=1;}func main(){const x=1;inc(ref x);}",
-        "writable scalar root",
+        "cannot reassign const",
     );
-    rejects(
-        "func inc(ref x int){x+=1;}func main(){const xs=[1];inc(ref xs[0]);}",
-        "writable scalar root",
+    run("func inc(ref x int){x+=1;}func main(){const xs=[1];inc(ref xs[0]);assert_eq(xs[0],2);}");
+    run(
+        "struct P{x int;}func inc(ref x int){x+=1;}func main(){var p=P{x:1};inc(ref p.x);assert_eq(p.x,2);}",
     );
-    rejects(
-        "struct P{x int;}func inc(ref x int){x+=1;}func main(){var p=P{x:1};inc(ref p.x);}",
-        "writable scalar root",
-    );
-    rejects(
-        "func f(ref xs List[int]){}func main(){var xs=[1];f(ref xs);}",
-        "scalar root",
-    );
+    run("func f(ref xs List[int]){xs=[2];}func main(){var xs=[1];f(ref xs);assert_eq(xs[0],2);}");
     rejects(
         "func f(ref x int16){}func main(){var x int8=1;f(ref x);}",
         "type must match",
