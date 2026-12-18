@@ -3,3 +3,6 @@
 *.yuzb
 /docs/
 /.local/
+
+/.cloudflare/
+/site/
