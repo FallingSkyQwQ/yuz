@@ -61,8 +61,8 @@ jobs:
           fi
       - name: Test
         run: cargo test --locked -- --test-threads=1
-      - name: Check JIT feature
-        run: cargo check --locked --features llvm-jit
+      - name: Test JIT feature contracts
+        run: cargo test --locked --features llvm-jit -- --test-threads=1
       - name: Build release runtime
         run: cargo build --locked --release
       - name: Package experimental single-file program
