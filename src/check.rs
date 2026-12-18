@@ -13,7 +13,8 @@ struct Checker<'a> {
     enums: BTreeMap<String, &'a EnumDef>,
     methods: BTreeMap<(String, String), &'a Function>,
     interfaces: BTreeMap<String, &'a InterfaceDef>,
-    implementations: BTreeSet<(String, String)>,
+    implementations: Vec<&'a ImplDef>,
+    method_owners: BTreeMap<(String, String), &'a ImplDef>,
     aliases: BTreeMap<String, String>,
     scopes: Vec<BTreeMap<String, Binding>>,
     ret: Type,
@@ -76,13 +77,21 @@ fn compatible(a: &Type, b: &Type) -> bool {
         (Type::Nullable(e), Type::Nullable(a)) => compatible(e, a),
         (Type::Nullable(e), a) => compatible(e, a),
         (Type::Named(an, aa), Type::Named(bn, ba)) => {
-            an == bn && aa.len() == ba.len() && aa.iter().zip(ba).all(|(a, b)| compatible(a, b))
+            an == bn
+                && aa.len() == ba.len()
+                && aa.iter().zip(ba).all(|(a, b)| {
+                    if matches!(an.as_str(), "__closure" | "__closureThrows") {
+                        compatible(a, b)
+                    } else {
+                        norm(a) == norm(b)
+                    }
+                })
         }
-        (Type::Slice(a), Type::Slice(b)) => compatible(a, b),
-        (Type::Array(a, n), Type::Array(b, m)) => n == m && compatible(a, b),
-        (Type::Slice(a), Type::Array(b, _)) => compatible(a, b),
+        (Type::Slice(a), Type::Slice(b)) => same_storage(a, b),
+        (Type::Array(a, n), Type::Array(b, m)) => n == m && same_storage(a, b),
+        (Type::Slice(a), Type::Array(b, _)) => same_storage(a, b),
         (Type::Slice(a), Type::Named(n, args)) if n == "List" && args.len() == 1 => {
-            compatible(a, &args[0])
+            same_storage(a, &args[0])
         }
         _ => a == b,
     }
@@ -145,6 +154,61 @@ fn numeric_literal_expr(e: &Expr) -> bool {
         _ => false,
     }
 }
+fn inference_known(ty: &Type) -> bool {
+    match ty {
+        Type::Infer => false,
+        Type::Named(n, args) => n != "__null" && args.iter().all(inference_known),
+        Type::Slice(t) | Type::Array(t, _) | Type::Nullable(t) => inference_known(t),
+        _ => true,
+    }
+}
+fn same_storage(a: &Type, b: &Type) -> bool {
+    inference_known(a) && inference_known(b) && norm(a) == norm(b)
+}
+fn match_instance(
+    pattern: &Type,
+    actual: &Type,
+    names: &BTreeSet<String>,
+    bindings: &mut BTreeMap<String, Type>,
+) -> bool {
+    let (pattern, actual) = (norm(pattern), norm(actual));
+    match (&pattern, &actual) {
+        (Type::Named(n, args), actual) if args.is_empty() && names.contains(n) => {
+            if !inference_known(actual) {
+                return false;
+            }
+            if let Some(bound) = bindings.get(n) {
+                same_storage(bound, actual)
+            } else {
+                bindings.insert(n.clone(), actual.clone());
+                true
+            }
+        }
+        (Type::Named(n, a), Type::Named(m, b)) => {
+            n == m
+                && a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .all(|(a, b)| match_instance(a, b, names, bindings))
+        }
+        (Type::Nullable(a), Type::Nullable(b)) | (Type::Slice(a), Type::Slice(b)) => {
+            match_instance(a, b, names, bindings)
+        }
+        (Type::Array(a, n), Type::Array(b, m)) => n == m && match_instance(a, b, names, bindings),
+        _ => same_storage(&pattern, &actual),
+    }
+}
+fn specialize(function: &Function, bindings: &BTreeMap<String, Type>) -> Function {
+    let mut function = function.clone();
+    for param in &mut function.params {
+        param.ty = subst(&param.ty, bindings);
+    }
+    function.return_type = subst(&function.return_type, bindings);
+    for generic in &mut function.generics {
+        generic.bounds = generic.bounds.iter().map(|t| subst(t, bindings)).collect();
+    }
+    function
+}
 fn element(t: &Type) -> Option<Type> {
     match t {
         Type::Slice(t) | Type::Array(t, _) => Some(*t.clone()),
@@ -169,7 +233,8 @@ pub fn check(program: &Program) -> Result<()> {
         enums: BTreeMap::new(),
         methods: BTreeMap::new(),
         interfaces: BTreeMap::new(),
-        implementations: BTreeSet::new(),
+        implementations: vec![],
+        method_owners: BTreeMap::new(),
         aliases: BTreeMap::new(),
         scopes: vec![],
         ret: Type::Unit,
@@ -222,6 +287,7 @@ pub fn check(program: &Program) -> Result<()> {
             _ => {}
         }
     }
+    // Collect all methods and concrete implementation templates before validating bodies.
     for item in &program.items {
         if let Item::Impl(i) = item {
             let target = name(&i.target).to_string();
@@ -231,113 +297,89 @@ pub fn check(program: &Program) -> Result<()> {
                     i.span,
                 ));
             }
-            if let Some(interface) = &i.interface {
-                let interface_name = name(interface).to_string();
-                let declaration = c.interfaces.get(&interface_name);
-                if declaration.is_none() && interface_name != "Error" {
-                    return Err(err(format!("unknown interface `{interface_name}`"), i.span));
-                }
-                if !c
-                    .implementations
-                    .insert((interface_name.clone(), target.clone()))
-                {
-                    return Err(err("duplicate interface implementation", i.span));
-                }
-                if interface_name == "Error" {
-                    let method = c
-                        .methods
-                        .get(&(target.clone(), "message".into()))
-                        .ok_or_else(|| err("Error requires message() string", i.span))?;
-                    if method.params.len() != 1
-                        || !compatible(&Type::named("string"), &method.return_type)
-                        || method.throws
-                    {
-                        return Err(err("Error requires message() string", method.span));
-                    }
-                }
-                for required in declaration.map(|i| i.methods.as_slice()).unwrap_or(&[]) {
-                    let method = i
-                        .methods
-                        .iter()
-                        .find(|m| m.name == required.name)
-                        .or_else(|| {
-                            c.methods
-                                .get(&(target.clone(), required.name.clone()))
-                                .copied()
-                        })
-                        .ok_or_else(|| {
-                            err(
-                                format!("missing interface method `{}`", required.name),
-                                i.span,
-                            )
-                        })?;
-                    if method.params.len() != required.params.len()
-                        || (method.throws && !required.throws)
-                        || !compatible(&method.return_type, &required.return_type)
-                        || method.params.iter().zip(&required.params).any(|(a, b)| {
-                            a.mutable != b.mutable
-                                || (a.name != "this" && !compatible(&a.ty, &b.ty))
-                        })
-                    {
-                        return Err(err(
-                            format!("signature mismatch for interface method `{}`", method.name),
-                            method.span,
-                        ));
-                    }
-                }
-            }
-            for m in &i.methods {
-                if c.methods
-                    .insert((target.clone(), m.name.clone()), m)
-                    .is_some()
-                {
+            for method in &i.methods {
+                let key = (target.clone(), method.name.clone());
+                if c.methods.insert(key.clone(), method).is_some() {
                     return Err(err(
-                        format!("duplicate method `{target}::{}`", m.name),
-                        m.span,
+                        format!("duplicate method `{target}::{}`", method.name),
+                        method.span,
                     ));
                 }
+                c.method_owners.insert(key, i);
+            }
+            if let Some(interface) = &i.interface {
+                if c.implementations.iter().any(|existing| {
+                    norm(&existing.target) == norm(&i.target)
+                        && existing
+                            .interface
+                            .as_ref()
+                            .is_some_and(|t| norm(t) == norm(interface))
+                }) {
+                    return Err(err("duplicate interface implementation", i.span));
+                }
+                c.implementations.push(i);
             }
         }
     }
     for item in &program.items {
         match item {
             Item::Struct(s) => {
-                c.generics = s.generics.iter().map(|g| g.name.clone()).collect();
+                c.install_generics(&s.generics, &[], s.span)?;
                 let mut fields = BTreeSet::new();
-                for f in &s.fields {
-                    if !fields.insert(&f.name) {
-                        return Err(err("duplicate struct field", f.span));
+                for field in &s.fields {
+                    if !fields.insert(&field.name) {
+                        return Err(err("duplicate struct field", field.span));
                     }
-                    c.valid_type(&f.ty, f.span)?;
+                    c.valid_type(&field.ty, field.span)?;
                 }
             }
             Item::Enum(e) => {
-                c.generics = e.generics.iter().map(|g| g.name.clone()).collect();
+                c.install_generics(&e.generics, &[], e.span)?;
                 let mut variants = BTreeSet::new();
-                for v in &e.variants {
-                    if !variants.insert(&v.name) {
-                        return Err(err("duplicate enum variant", v.span));
+                for variant in &e.variants {
+                    if !variants.insert(&variant.name) {
+                        return Err(err("duplicate enum variant", variant.span));
                     }
-                    for t in &v.payload {
-                        c.valid_type(t, v.span)?;
+                    for ty in &variant.payload {
+                        c.valid_type(ty, variant.span)?;
                     }
                 }
             }
-            Item::Function(f) => c.function(f, None)?,
+            Item::Function(f) => c.function(f, None, &[])?,
             Item::Impl(i) => {
-                for f in &i.methods {
-                    c.function(f, Some(&i.target))?;
+                c.install_generics(&i.generics, &[], i.span)?;
+                c.valid_type(&i.target, i.span)?;
+                if let Some(interface) = &i.interface {
+                    c.valid_bound(interface, i.span)?;
+                    c.check_implementation(i)?;
+                }
+                for method in &i.methods {
+                    c.function(method, Some(&i.target), &i.generics)?;
                 }
             }
             Item::Interface(i) => {
-                c.generics = i.generics.iter().map(|g| g.name.clone()).collect();
-                for f in &i.methods {
-                    for p in &f.params {
-                        if p.name != "this" {
-                            c.valid_type(&p.ty, p.span)?;
+                c.install_generics(&i.generics, &[], i.span)?;
+                let mut methods = BTreeSet::new();
+                for method in &i.methods {
+                    if !methods.insert(&method.name) {
+                        return Err(err("duplicate interface method", method.span));
+                    }
+                    c.install_generics(&i.generics, &method.generics, method.span)?;
+                    for param in &method.params {
+                        if param.name != "this" {
+                            c.valid_type(&param.ty, param.span)?;
+                            if !known_type(&param.ty) {
+                                return Err(err(
+                                    "interface parameter needs an explicit type",
+                                    param.span,
+                                ));
+                            }
                         }
                     }
-                    c.valid_type(&f.return_type, f.span)?;
+                    c.valid_type(&method.return_type, method.span)?;
+                    if !known_type(&method.return_type) {
+                        return Err(err("interface return needs an explicit type", method.span));
+                    }
                 }
             }
             Item::Use(_) => {}
@@ -346,6 +388,412 @@ pub fn check(program: &Program) -> Result<()> {
     Ok(())
 }
 impl Checker<'_> {
+    fn enum_constant_type(
+        &self,
+        declaration: &EnumDef,
+        expected: Option<&Type>,
+        span: Span,
+    ) -> Result<Type> {
+        let args = if let Some(Type::Named(n, args)) = expected.map(non_nullable)
+            && n == &declaration.name
+        {
+            args.clone()
+        } else {
+            vec![]
+        };
+        let bindings = declaration
+            .generics
+            .iter()
+            .zip(&args)
+            .map(|(g, t)| (g.name.clone(), t.clone()))
+            .collect();
+        self.finish_generics(&declaration.generics, &bindings, span)?;
+        let ty = Type::Named(declaration.name.clone(), args);
+        self.valid_type(&ty, span)?;
+        Ok(ty)
+    }
+    fn needs_context(&self, expression: &Expr) -> bool {
+        match &expression.kind {
+            ExprKind::Null => true,
+            ExprKind::Array(values) | ExprKind::Vec(values) => {
+                values.iter().all(|v| self.needs_context(v))
+            }
+            ExprKind::Struct { name, fields } => {
+                self.structs.get(&name.join("::")).is_some_and(|d| {
+                    !d.generics.is_empty() && fields.iter().all(|(_, v)| self.needs_context(v))
+                })
+            }
+            _ => false,
+        }
+    }
+    fn hint(
+        &self,
+        pattern: &Type,
+        generics: &[GenericParam],
+        bindings: &BTreeMap<String, Type>,
+    ) -> Type {
+        let mut bindings = bindings.clone();
+        for generic in generics {
+            bindings.entry(generic.name.clone()).or_insert(Type::Infer);
+        }
+        subst(pattern, &bindings)
+    }
+    fn valid_type_arguments(
+        &self,
+        type_args: &[Type],
+        args: &[Argument],
+        span: Span,
+    ) -> Result<()> {
+        for argument in type_args {
+            self.valid_type(argument, span)?;
+            if !inference_known(argument) {
+                return Err(err(
+                    if args.iter().any(|a| needs_element_context(&a.value)) {
+                        "empty collection literal requires a known element type context; explicit type argument must be fully specified"
+                    } else {
+                        "explicit type argument must be fully specified"
+                    },
+                    span,
+                ));
+            }
+        }
+        Ok(())
+    }
+    fn is_interface(&self, ty: &Type) -> bool {
+        matches!(ty, Type::Named(n, _) if self.interfaces.contains_key(n) || n == "Error")
+    }
+    fn valid_bound(&self, bound: &Type, span: Span) -> Result<()> {
+        if !self.is_interface(bound) {
+            return Err(err(
+                format!("bound must name an interface, found {bound:?}"),
+                span,
+            ));
+        }
+        if !known_type(bound) {
+            return Err(err("interface bound must have known type arguments", span));
+        }
+        self.valid_type(bound, span)
+    }
+    fn install_generics(
+        &mut self,
+        owner: &[GenericParam],
+        local: &[GenericParam],
+        span: Span,
+    ) -> Result<()> {
+        self.generics.clear();
+        self.generic_bounds.clear();
+        for generic in owner.iter().chain(local) {
+            if !self.generics.insert(generic.name.clone()) {
+                return Err(err(
+                    format!("duplicate generic parameter `{}`", generic.name),
+                    span,
+                ));
+            }
+            self.generic_bounds
+                .insert(generic.name.clone(), generic.bounds.clone());
+        }
+        for generic in owner.iter().chain(local) {
+            for bound in &generic.bounds {
+                self.valid_bound(bound, span)?;
+            }
+        }
+        Ok(())
+    }
+    fn finish_generics(
+        &self,
+        generics: &[GenericParam],
+        bindings: &BTreeMap<String, Type>,
+        span: Span,
+    ) -> Result<()> {
+        for generic in generics {
+            let ty = bindings
+                .get(&generic.name)
+                .filter(|t| inference_known(t))
+                .ok_or_else(|| {
+                    err(
+                        format!(
+                            "cannot infer generic parameter `{}` completely",
+                            generic.name
+                        ),
+                        span,
+                    )
+                })?;
+            for bound in &generic.bounds {
+                let bound = subst(bound, bindings);
+                if !self.satisfies(ty, &bound) {
+                    return Err(err(
+                        format!("type `{ty:?}` does not implement `{bound:?}`"),
+                        span,
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+    fn satisfies(&self, actual: &Type, interface: &Type) -> bool {
+        self.satisfies_at(actual, interface, 0)
+    }
+    fn satisfies_at(&self, actual: &Type, interface: &Type, depth: usize) -> bool {
+        if depth > 32 || !inference_known(actual) || !inference_known(interface) {
+            return false;
+        }
+        if norm(actual) == norm(interface) {
+            return true;
+        }
+        if let Type::Named(n, args) = actual
+            && args.is_empty()
+            && self
+                .generic_bounds
+                .get(n)
+                .is_some_and(|bounds| bounds.iter().any(|b| norm(b) == norm(interface)))
+        {
+            return true;
+        }
+        self.implementations.iter().any(|implementation| {
+            let names = implementation
+                .generics
+                .iter()
+                .map(|g| g.name.clone())
+                .collect();
+            let mut bindings = BTreeMap::new();
+            if !match_instance(&implementation.target, actual, &names, &mut bindings) {
+                return false;
+            }
+            let implemented = subst(implementation.interface.as_ref().unwrap(), &bindings);
+            norm(&implemented) == norm(interface)
+                && implementation.generics.iter().all(|g| {
+                    bindings.get(&g.name).is_some_and(|t| {
+                        g.bounds
+                            .iter()
+                            .all(|b| self.satisfies_at(t, &subst(b, &bindings), depth + 1))
+                    })
+                })
+        })
+    }
+    fn interface_instances(&self, actual: &Type) -> Vec<Type> {
+        let mut instances = vec![];
+        if self.is_interface(actual) {
+            instances.push(actual.clone());
+        }
+        if let Type::Named(n, args) = actual
+            && args.is_empty()
+        {
+            for bound in self.generic_bounds.get(n).into_iter().flatten() {
+                if !instances.iter().any(|t| norm(t) == norm(bound)) {
+                    instances.push(bound.clone());
+                }
+            }
+        }
+        for implementation in &self.implementations {
+            let names = implementation
+                .generics
+                .iter()
+                .map(|g| g.name.clone())
+                .collect();
+            let mut bindings = BTreeMap::new();
+            if match_instance(&implementation.target, actual, &names, &mut bindings) {
+                let interface = subst(implementation.interface.as_ref().unwrap(), &bindings);
+                if self.satisfies(actual, &interface)
+                    && !instances.iter().any(|t| norm(t) == norm(&interface))
+                {
+                    instances.push(interface);
+                }
+            }
+        }
+        instances
+    }
+    fn infer(
+        &self,
+        pattern: &Type,
+        actual: &Type,
+        names: &BTreeSet<String>,
+        bindings: &mut BTreeMap<String, Type>,
+        span: Span,
+    ) -> Result<()> {
+        if self.is_interface(pattern) && name(pattern) != name(actual) {
+            let mut candidates = vec![];
+            for instance in self
+                .interface_instances(actual)
+                .into_iter()
+                .filter(|t| name(t) == name(pattern))
+            {
+                let mut inferred = bindings.clone();
+                unify(pattern, &instance, names, &mut inferred, span)?;
+                if norm(&subst(pattern, &inferred)) == norm(&instance) {
+                    candidates.push(inferred);
+                }
+            }
+            if candidates.len() > 1 {
+                return Err(err("ambiguous generic interface inference", span));
+            }
+            if let Some(inferred) = candidates.pop() {
+                *bindings = inferred;
+                return Ok(());
+            }
+        }
+        unify(pattern, actual, names, bindings, span)
+    }
+    fn check_implementation(&self, implementation: &ImplDef) -> Result<()> {
+        let interface = implementation.interface.as_ref().unwrap();
+        if name(interface) == "Error" {
+            let method = self
+                .methods
+                .get(&(name(&implementation.target).into(), "message".into()))
+                .ok_or_else(|| err("Error requires message() string", implementation.span))?;
+            if method.params.len() != 1
+                || !method.generics.is_empty()
+                || !same_storage(&method.return_type, &Type::named("string"))
+                || method.throws
+            {
+                return Err(err("Error requires message() string", method.span));
+            }
+            return Ok(());
+        }
+        let declaration = self.interfaces.get(name(interface)).unwrap();
+        let Type::Named(_, args) = interface else {
+            unreachable!()
+        };
+        let mut required_bindings: BTreeMap<_, _> = declaration
+            .generics
+            .iter()
+            .zip(args)
+            .map(|(g, t)| (g.name.clone(), t.clone()))
+            .collect();
+        required_bindings.insert("Self".into(), implementation.target.clone());
+        for required in &declaration.methods {
+            let method = self
+                .methods
+                .get(&(name(&implementation.target).into(), required.name.clone()))
+                .ok_or_else(|| {
+                    err(
+                        format!("missing interface method `{}`", required.name),
+                        implementation.span,
+                    )
+                })?;
+            let mut actual_bindings =
+                BTreeMap::from([("Self".into(), implementation.target.clone())]);
+            let mut required_bindings = required_bindings.clone();
+            for (index, generic) in method.generics.iter().enumerate() {
+                actual_bindings
+                    .insert(generic.name.clone(), Type::named(format!("$method{index}")));
+            }
+            for (index, generic) in required.generics.iter().enumerate() {
+                required_bindings
+                    .insert(generic.name.clone(), Type::named(format!("$method{index}")));
+            }
+            let result = subst(&method.return_type, &actual_bindings);
+            let expected = subst(&required.return_type, &required_bindings);
+            if method.generics.len() != required.generics.len()
+                || method.params.len() != required.params.len()
+                || (method.throws && !required.throws)
+                || !known_type(&result)
+                || !known_type(&expected)
+                || !compatible(&expected, &result)
+                || method.params.iter().zip(&required.params).any(|(a, b)| {
+                    a.mutable != b.mutable
+                        || !same_storage(
+                            &subst(&a.ty, &actual_bindings),
+                            &subst(&b.ty, &required_bindings),
+                        )
+                })
+                || method
+                    .generics
+                    .iter()
+                    .zip(&required.generics)
+                    .any(|(a, b)| {
+                        let a: Vec<_> = a
+                            .bounds
+                            .iter()
+                            .map(|t| norm(&subst(t, &actual_bindings)))
+                            .collect();
+                        let b: Vec<_> = b
+                            .bounds
+                            .iter()
+                            .map(|t| norm(&subst(t, &required_bindings)))
+                            .collect();
+                        a.len() != b.len()
+                            || a.iter().any(|bound| !b.contains(bound))
+                            || b.iter().any(|bound| !a.contains(bound))
+                    })
+            {
+                return Err(err(
+                    format!("signature mismatch for interface method `{}`", method.name),
+                    method.span,
+                ));
+            }
+        }
+        Ok(())
+    }
+    fn specialize_method(&self, receiver: &Type, method: &str, span: Span) -> Result<Function> {
+        if let Some(function) = self.methods.get(&(name(receiver).into(), method.into())) {
+            let owner = self.method_owners[&(name(receiver).into(), method.into())];
+            let Type::Named(_, args) = receiver else {
+                return Err(err("method needs a concrete receiver type", span));
+            };
+            if args.len() != owner.generics.len() {
+                return Err(err("receiver generic arguments must be complete", span));
+            }
+            let mut bindings: BTreeMap<_, _> = owner
+                .generics
+                .iter()
+                .zip(args)
+                .map(|(g, t)| (g.name.clone(), t.clone()))
+                .collect();
+            bindings.insert("Self".into(), receiver.clone());
+            return Ok(specialize(function, &bindings));
+        }
+        let mut methods = vec![];
+        for interface in self.interface_instances(receiver) {
+            if let Some(declaration) = self.interfaces.get(name(&interface))
+                && let Some(function) = declaration.methods.iter().find(|f| f.name == method)
+            {
+                let Type::Named(_, args) = interface else {
+                    continue;
+                };
+                let mut bindings: BTreeMap<_, _> = declaration
+                    .generics
+                    .iter()
+                    .zip(args)
+                    .map(|(g, t)| (g.name.clone(), t))
+                    .collect();
+                bindings.insert("Self".into(), receiver.clone());
+                methods.push(specialize(function, &bindings));
+            }
+        }
+        if methods.len() > 1 {
+            return Err(err(format!("ambiguous bound method `{method}`"), span));
+        }
+        methods
+            .pop()
+            .ok_or_else(|| err(format!("unknown method `{method}`"), span))
+    }
+    fn storage_type(&self, expression: &Expr) -> Result<Type> {
+        match &expression.kind {
+            ExprKind::Path(path) if path.len() == 1 => {
+                Ok(self.lookup(&path[0], expression.span)?.ty)
+            }
+            ExprKind::Field { base, name } => self.field_type(
+                non_nullable(&self.storage_type(base)?),
+                name,
+                expression.span,
+            ),
+            ExprKind::Index { base, index } => {
+                let ty = self.storage_type(base)?;
+                let element = element(&ty).ok_or_else(|| {
+                    err(
+                        "ref projection requires collection storage",
+                        expression.span,
+                    )
+                })?;
+                if matches!(index.kind, ExprKind::Range { .. }) {
+                    Ok(Type::Slice(Box::new(element)))
+                } else {
+                    Ok(element)
+                }
+            }
+            _ => Err(err("ref requires addressable storage", expression.span)),
+        }
+    }
     fn addressable(&self, e: &Expr) -> Result<()> {
         match &e.kind {
             ExprKind::Path(p) if p.len() == 1 => {
@@ -544,6 +992,20 @@ impl Checker<'_> {
                 for a in a {
                     self.valid_type(a, s)?;
                 }
+                let generics = self
+                    .structs
+                    .get(n)
+                    .map(|d| &d.generics)
+                    .or_else(|| self.enums.get(n).map(|d| &d.generics))
+                    .or_else(|| self.interfaces.get(n).map(|d| &d.generics));
+                if let Some(generics) = generics {
+                    let bindings = generics
+                        .iter()
+                        .zip(a)
+                        .map(|(g, t)| (g.name.clone(), t.clone()))
+                        .collect();
+                    self.finish_generics(generics, &bindings, s)?;
+                }
             }
             Type::Slice(t) | Type::Array(t, _) | Type::Nullable(t) => self.valid_type(t, s)?,
             Type::Dyn(n) => {
@@ -555,14 +1017,14 @@ impl Checker<'_> {
         }
         Ok(())
     }
-    fn function(&mut self, f: &Function, receiver: Option<&Type>) -> Result<()> {
+    fn function(
+        &mut self,
+        f: &Function,
+        receiver: Option<&Type>,
+        owner: &[GenericParam],
+    ) -> Result<()> {
         self.scopes = vec![BTreeMap::new()];
-        self.generics = f.generics.iter().map(|g| g.name.clone()).collect();
-        self.generic_bounds = f
-            .generics
-            .iter()
-            .map(|g| (g.name.clone(), g.bounds.clone()))
-            .collect();
+        self.install_generics(owner, &f.generics, f.span)?;
         self.unstable = unstable_names(&f.body);
         self.ret = f.return_type.clone();
         self.throws = f.throws;
@@ -619,16 +1081,20 @@ impl Checker<'_> {
         if compatible(expected, actual) {
             return Ok(());
         }
-        if let Type::Named(i, _) | Type::Dyn(i) = expected
-            && self
-                .implementations
-                .contains(&(i.clone(), name(actual).to_string()))
-        {
+        if let Type::Nullable(inner) = expected {
+            let actual = if let Type::Nullable(inner) = actual {
+                &**inner
+            } else {
+                actual
+            };
+            return self.require(inner, actual, s);
+        }
+        if self.is_interface(expected) && self.satisfies(actual, expected) {
             return Ok(());
         }
         Err(err(format!("expected {expected:?}, found {actual:?}"), s))
     }
-    fn place(&self, e: &Expr) -> Result<()> {
+    fn place(&mut self, e: &Expr) -> Result<()> {
         match &e.kind {
             ExprKind::Path(p) if p.len() == 1 => {
                 if !self.lookup(&p[0], e.span)?.mutable {
@@ -638,9 +1104,16 @@ impl Checker<'_> {
                     ));
                 }
             }
-            ExprKind::Field { base, .. } | ExprKind::Index { base, .. } => {
-                self.addressable(base)?
+            ExprKind::Index { base, .. } => {
+                if name_is(&self.expr(base, None)?, "string") {
+                    return Err(err(
+                        "string index projections are immutable; cannot write or pass ref",
+                        e.span,
+                    ));
+                }
+                self.addressable(base)?;
             }
+            ExprKind::Field { base, .. } => self.addressable(base)?,
             _ => {
                 return Err(err(
                     "modification requires a var binding or mutable parameter",
@@ -972,7 +1445,7 @@ impl Checker<'_> {
                         .iter()
                         .any(|v| Some(&v.name) == p.last() && v.payload.is_empty())
                     {
-                        Type::Named(en.name.clone(), vec![])
+                        self.enum_constant_type(en, expected, e.span)?
                     } else {
                         return Err(err("unknown enum constant", e.span));
                     }
@@ -1021,23 +1494,75 @@ impl Checker<'_> {
                     .structs
                     .get(&n)
                     .ok_or_else(|| err(format!("unknown struct `{n}`"), e.span))?;
+                let mut bindings = BTreeMap::new();
+                if let Some(Type::Named(context, args)) = expected.map(non_nullable)
+                    && context == &n
+                {
+                    if inference_known(expected.unwrap()) {
+                        self.valid_type(expected.unwrap(), e.span)?;
+                    }
+                    bindings.extend(
+                        definition
+                            .generics
+                            .iter()
+                            .zip(args)
+                            .filter(|(_, t)| inference_known(t))
+                            .map(|(g, t)| (g.name.clone(), t.clone())),
+                    );
+                }
+                let names: BTreeSet<_> =
+                    definition.generics.iter().map(|g| g.name.clone()).collect();
                 let mut provided = BTreeSet::new();
-                for (n, v) in fields {
+                let mut pending = vec![];
+                for (n, value) in fields {
                     if !provided.insert(n) {
-                        return Err(err("duplicate constructed field", v.span));
+                        return Err(err("duplicate constructed field", value.span));
                     }
                     let field = definition
                         .fields
                         .iter()
                         .find(|f| &f.name == n)
-                        .ok_or_else(|| err(format!("unknown field `{n}`"), v.span))?;
-                    let actual = self.expr(v, Some(&field.ty))?;
-                    self.require(&field.ty, &actual, v.span)?;
+                        .ok_or_else(|| err(format!("unknown field `{n}`"), value.span))?;
+                    pending.push((field, value));
                 }
                 if provided.len() != definition.fields.len() {
                     return Err(err("struct construction must provide all fields", e.span));
                 }
-                Type::Named(n, vec![])
+                while !pending.is_empty() {
+                    let index = pending
+                        .iter()
+                        .position(|(field, value)| {
+                            known_type(&self.hint(&field.ty, &definition.generics, &bindings))
+                                || !self.needs_context(value)
+                        })
+                        .unwrap_or(0);
+                    let (field, value) = pending.remove(index);
+                    let hint = self.hint(&field.ty, &definition.generics, &bindings);
+                    let actual = self.expr(
+                        value,
+                        if hint == Type::Infer {
+                            None
+                        } else {
+                            Some(&hint)
+                        },
+                    )?;
+                    let unbound = names
+                        .iter()
+                        .filter(|n| !bindings.contains_key(*n))
+                        .cloned()
+                        .collect();
+                    self.infer(&field.ty, &actual, &unbound, &mut bindings, value.span)?;
+                    self.require(&subst(&field.ty, &bindings), &actual, value.span)?;
+                }
+                self.finish_generics(&definition.generics, &bindings, e.span)?;
+                Type::Named(
+                    n,
+                    definition
+                        .generics
+                        .iter()
+                        .map(|g| bindings[&g.name].clone())
+                        .collect(),
+                )
             }
             ExprKind::Unary { op, expr } => {
                 if *op == UnaryOp::Neg
@@ -1104,7 +1629,7 @@ impl Checker<'_> {
                             .iter()
                             .any(|v| Some(&v.name) == path.last() && v.payload.is_empty())
                         {
-                            return Ok(Type::Named(en.name.clone(), vec![]));
+                            return self.enum_constant_type(en, expected, e.span);
                         }
                     }
                 }
@@ -1114,6 +1639,19 @@ impl Checker<'_> {
             ExprKind::Index { base, index } => {
                 let base = self.expr(base, None)?;
                 let index_ty = self.expr(index, None)?;
+                if name_is(&base, "string") {
+                    if integer(&index_ty) {
+                        return Ok(Type::named("char"));
+                    }
+                    return Err(err(
+                        if name_is(&index_ty, "Range") {
+                            "string range slicing is not supported"
+                        } else {
+                            "string index requires an integer"
+                        },
+                        index.span,
+                    ));
+                }
                 let elem =
                     element(&base).ok_or_else(|| err("indexing requires a collection", e.span))?;
                 if name_is(&index_ty, "Range") {
@@ -1222,8 +1760,8 @@ impl Checker<'_> {
             }
             BinaryOp::Eq | BinaryOp::Ne => Ok(Type::named("bool")),
             BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
-                if !numeric(a) && !name_is(a, "string") {
-                    return Err(err("ordering requires numeric or string values", s));
+                if !numeric(a) && !name_is(a, "string") && !name_is(a, "char") {
+                    return Err(err("ordering requires numeric, string or char values", s));
                 }
                 Ok(Type::named("bool"))
             }
@@ -1266,6 +1804,7 @@ impl Checker<'_> {
         args: &[Argument],
         span: Span,
     ) -> Result<Type> {
+        self.valid_type_arguments(type_args, args, span)?;
         if let Some(path) = field_chain(callee) {
             if path.len() > 1 && self.lookup(&path[0], callee.span).is_err() {
                 return self.path_call(&path, type_args, args, span);
@@ -1280,6 +1819,15 @@ impl Checker<'_> {
                 return self.path_call(&path, type_args, args, span);
             }
             let receiver = self.expr(base, None)?;
+            if !type_args.is_empty()
+                && (element(&receiver).is_some()
+                    || matches!(
+                        name(&receiver),
+                        "Weak" | "Task" | "__taskThrows" | "string" | "Error"
+                    ))
+            {
+                return Err(err("method does not accept generic arguments", span));
+            }
             if let Type::Named(n, types) = &receiver {
                 if n == "Weak" && types.len() == 1 {
                     match method.as_str() {
@@ -1365,39 +1913,27 @@ impl Checker<'_> {
                     return Ok(a[0].clone());
                 }
             }
-            let f = self
-                .methods
-                .get(&(name(&receiver).to_string(), method.clone()))
-                .copied()
-                .or_else(|| {
-                    self.interfaces
-                        .get(name(&receiver))
-                        .and_then(|i| i.methods.iter().find(|f| f.name == *method))
-                })
-                .or_else(|| {
-                    self.generic_bounds.get(name(&receiver)).and_then(|bounds| {
-                        bounds.iter().find_map(|b| {
-                            self.interfaces
-                                .get(name(b))
-                                .and_then(|i| i.methods.iter().find(|f| f.name == *method))
-                        })
-                    })
-                })
-                .ok_or_else(|| err(format!("unknown method `{method}`"), span))?;
+            let f = self.specialize_method(&receiver, method, span)?;
             let has_self = f.params.first().is_some_and(|p| p.name == "this");
             if f.throws {
                 self.failure(span, true)?;
             }
-            return self.arguments(f, args, usize::from(has_self), type_args, span);
+            return self.arguments(&f, args, usize::from(has_self), type_args, span);
         }
         if let ExprKind::Path(p) = &callee.kind {
             return self.path_call(p, type_args, args, span);
+        }
+        if !type_args.is_empty() {
+            return Err(err("closure does not accept generic arguments", span));
         }
         let closure = self.expr(callee, None)?;
         if let Type::Named(n, types) = closure
             && matches!(n.as_str(), "__closure" | "__closureThrows")
             && !types.is_empty()
         {
+            if !type_args.is_empty() {
+                return Err(err("closure does not accept generic arguments", span));
+            }
             arity(args, types.len() - 1, span)?;
             for (a, t) in args.iter().zip(&types[..types.len() - 1]) {
                 let actual = self.expr(&a.value, Some(t))?;
@@ -1421,10 +1957,22 @@ impl Checker<'_> {
         if path.len() == 1 {
             let t = Type::named(&path[0]);
             if numeric(&t) || name(&t) == "char" {
+                if !type_args.is_empty() {
+                    return Err(err(
+                        "numeric conversion does not accept generic arguments",
+                        span,
+                    ));
+                }
                 arity(args, 1, span)?;
                 let actual = self.expr(&args[0].value, None)?;
-                if !numeric(&actual) && name(&actual) != "char" {
-                    return Err(err("numeric conversion requires a number", span));
+                let allowed = (numeric(&t) && numeric(&actual))
+                    || (integer(&t) && name_is(&actual, "char"))
+                    || (name_is(&t, "char") && (integer(&actual) || name_is(&actual, "char")));
+                if !allowed {
+                    return Err(err(
+                        "scalar conversion requires numbers, or integers/char for char conversion",
+                        span,
+                    ));
                 }
                 return Ok(t);
             }
@@ -1435,6 +1983,24 @@ impl Checker<'_> {
                 self.failure(span, true)?;
             }
             return self.arguments(f, args, 0, type_args, span);
+        }
+        if !type_args.is_empty()
+            && matches!(
+                canonical.as_str(),
+                "weak"
+                    | "io::println"
+                    | "io::print"
+                    | "assert"
+                    | "assert_eq"
+                    | "math::sqrt"
+                    | "math::abs"
+                    | "fs::readText"
+                    | "resource::readText"
+                    | "Error"
+                    | "panic"
+            )
+        {
+            return Err(err("builtin does not accept generic arguments", span));
         }
         match canonical.as_str() {
             "weak" => {
@@ -1504,12 +2070,30 @@ impl Checker<'_> {
             if let Some(e) = self.enums.get(&path[0]).copied()
                 && let Some(v) = e.variants.iter().find(|v| v.name == path[1])
             {
-                arity(args, v.payload.len(), span)?;
-                for (a, t) in args.iter().zip(&v.payload) {
-                    let actual = self.expr(&a.value, Some(t))?;
-                    self.require(t, &actual, span)?;
-                }
-                return Ok(Type::Named(e.name.clone(), type_args.to_vec()));
+                let constructor = Function {
+                    name: v.name.clone(),
+                    public: false,
+                    generics: e.generics.clone(),
+                    params: v
+                        .payload
+                        .iter()
+                        .enumerate()
+                        .map(|(index, ty)| Parameter {
+                            name: format!("value{index}"),
+                            ty: ty.clone(),
+                            mutable: false,
+                            span,
+                        })
+                        .collect(),
+                    return_type: Type::Named(
+                        e.name.clone(),
+                        e.generics.iter().map(|g| Type::named(&g.name)).collect(),
+                    ),
+                    throws: false,
+                    body: vec![],
+                    span,
+                };
+                return self.arguments(&constructor, args, 0, type_args, span);
             }
             if let Some(f) = self
                 .methods
@@ -1519,7 +2103,13 @@ impl Checker<'_> {
                 if f.throws {
                     self.failure(span, true)?;
                 }
-                return self.arguments(f, args, 0, type_args, span);
+                let owner = self.method_owners[&(path[0].clone(), path[1].clone())];
+                let mut function = f.clone();
+                function.generics.splice(0..0, owner.generics.clone());
+                if let Some(receiver) = function.params.first_mut() {
+                    receiver.ty = owner.target.clone();
+                }
+                return self.arguments(&function, args, 0, type_args, span);
             }
         }
         if let Some(f) = self.functions.get(&canonical).copied() {
@@ -1540,6 +2130,9 @@ impl Checker<'_> {
             && matches!(n.as_str(), "__closure" | "__closureThrows")
             && !types.is_empty()
         {
+            if !type_args.is_empty() {
+                return Err(err("closure does not accept generic arguments", span));
+            }
             arity(args, types.len() - 1, span)?;
             for (a, t) in args.iter().zip(&types[..types.len() - 1]) {
                 let actual = self.expr(&a.value, Some(t))?;
@@ -1564,74 +2157,84 @@ impl Checker<'_> {
         if !type_args.is_empty() && type_args.len() != f.generics.len() {
             return Err(err("wrong number of generic arguments", span));
         }
-        let mut bindings: BTreeMap<String, Type> = f
+        self.valid_type_arguments(type_args, args, span)?;
+        let mut bindings: BTreeMap<_, _> = f
             .generics
             .iter()
             .zip(type_args)
             .map(|(g, t)| (g.name.clone(), t.clone()))
             .collect();
-        let generic_names: BTreeSet<String> = f.generics.iter().map(|g| g.name.clone()).collect();
-        for (p, a) in f.params[skip..].iter().zip(args) {
-            if p.mutable != a.mutable {
+        let generic_names: BTreeSet<_> = f.generics.iter().map(|g| g.name.clone()).collect();
+        for (param, argument) in f.params[skip..].iter().zip(args) {
+            if param.mutable != argument.mutable {
                 return Err(err(
                     format!(
                         "parameter `{}` {} explicit ref",
-                        p.name,
-                        if p.mutable {
+                        param.name,
+                        if param.mutable {
                             "requires"
                         } else {
                             "does not accept"
                         }
                     ),
-                    a.value.span,
+                    argument.value.span,
                 ));
             }
-            if a.mutable {
-                self.place(&a.value)?;
+            if argument.mutable {
+                self.place(&argument.value)?;
             }
-            // An unbound callee generic is an inference hole, not a usable element context.
-            // Keep real caller generics supplied through type arguments or earlier arguments.
-            let mut hint_bindings = bindings.clone();
-            for g in &f.generics {
-                hint_bindings.entry(g.name.clone()).or_insert(Type::Infer);
-            }
-            let hint = subst(&p.ty, &hint_bindings);
-            let actual = self.expr(
-                &a.value,
+        }
+        let mut pending: Vec<_> = f.params[skip..].iter().zip(args).collect();
+        while !pending.is_empty() {
+            let index = pending
+                .iter()
+                .position(|(param, argument)| {
+                    known_type(&self.hint(&param.ty, &f.generics, &bindings))
+                        || !self.needs_context(&argument.value)
+                })
+                .unwrap_or(0);
+            let (param, argument) = pending.remove(index);
+            let hint = self.hint(&param.ty, &f.generics, &bindings);
+            let value_type = self.expr(
+                &argument.value,
                 if hint == Type::Infer {
                     None
                 } else {
                     Some(&hint)
                 },
             )?;
-            if let Type::Named(n, as_) = &p.ty
-                && as_.is_empty()
-                && f.generics.iter().any(|g| &g.name == n)
-            {
-                if let Some(existing) = bindings.get(n) {
-                    self.require(existing, &actual, a.value.span)?;
-                } else {
-                    bindings.insert(n.clone(), actual.clone());
+            let actual = if argument.mutable {
+                self.storage_type(&argument.value)?
+            } else {
+                value_type
+            };
+            let unbound = generic_names
+                .iter()
+                .filter(|n| !bindings.contains_key(*n))
+                .cloned()
+                .collect();
+            self.infer(
+                &param.ty,
+                &actual,
+                &unbound,
+                &mut bindings,
+                argument.value.span,
+            )?;
+            let expected = subst(&param.ty, &bindings);
+            if argument.mutable {
+                if !same_storage(&expected, &actual) {
+                    return Err(err(
+                        format!(
+                            "ref parameter storage type must match exactly: expected {expected:?}, found {actual:?}"
+                        ),
+                        argument.value.span,
+                    ));
                 }
-            }
-            unify(&p.ty, &actual, &generic_names, &mut bindings, a.value.span)?;
-            self.require(&subst(&p.ty, &bindings), &actual, a.value.span)?;
-        }
-        for g in &f.generics {
-            if let Some(t) = bindings.get(&g.name) {
-                for b in &g.bounds {
-                    if !self
-                        .implementations
-                        .contains(&(name(b).to_string(), name(t).to_string()))
-                    {
-                        return Err(err(
-                            format!("type `{}` does not implement `{}`", name(t), name(b)),
-                            span,
-                        ));
-                    }
-                }
+            } else {
+                self.require(&expected, &actual, argument.value.span)?;
             }
         }
+        self.finish_generics(&f.generics, &bindings, span)?;
         Ok(subst(&f.return_type, &bindings))
     }
 }
@@ -1704,8 +2307,14 @@ fn unify(
 ) -> Result<()> {
     match (pattern, actual) {
         (Type::Named(n, a), t) if a.is_empty() && names.contains(n) => {
+            if !inference_known(t) {
+                return Err(err(
+                    format!("cannot infer generic parameter `{n}` completely"),
+                    span,
+                ));
+            }
             if let Some(existing) = bindings.get(n) {
-                if !compatible(existing, t) {
+                if !same_storage(existing, t) {
                     return Err(err(
                         format!("inconsistent inference for generic `{n}`"),
                         span,
@@ -1721,6 +2330,7 @@ fn unify(
             }
         }
         (Type::Nullable(a), Type::Nullable(b)) => unify(a, b, names, bindings, span)?,
+        (Type::Nullable(a), b) if name(b) != "__null" => unify(a, b, names, bindings, span)?,
         (Type::Slice(a), Type::Slice(b) | Type::Array(b, _))
         | (Type::Array(a, _), Type::Array(b, _)) => unify(a, b, names, bindings, span)?,
         (Type::Slice(a), Type::Named(n, b)) if n == "List" && b.len() == 1 => {
