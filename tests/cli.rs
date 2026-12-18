@@ -145,3 +145,29 @@ fn tests_and_concise_version() {
     ok(&version);
     assert_eq!(String::from_utf8_lossy(&version.stdout).trim(), "yuz 0.2.0");
 }
+
+#[test]
+fn build_cannot_overwrite_any_linked_source_file() {
+    let d = dir();
+    let dependency = "export func answer() int{return 7;}";
+    std::fs::write(d.join("model.yuz"), dependency).unwrap();
+    std::fs::write(
+        d.join("main.yuz"),
+        "use app.model.answer;func main(){answer();}",
+    )
+    .unwrap();
+    for extra in [
+        &[][..],
+        &["--standalone", "--experimental-interpreter-only"][..],
+    ] {
+        let mut args = vec!["build", "main.yuz", "-o", "model.yuz"];
+        args.extend_from_slice(extra);
+        let output = tool(&d, &args);
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("cannot overwrite source"));
+        assert_eq!(
+            std::fs::read_to_string(d.join("model.yuz")).unwrap(),
+            dependency
+        );
+    }
+}

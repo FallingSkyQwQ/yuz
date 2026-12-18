@@ -20,6 +20,9 @@ impl SourceMap {
         self.files.push(SourceFile { name, text });
         Ok(id)
     }
+    pub fn files(&self) -> impl Iterator<Item = &SourceFile> {
+        self.files.iter()
+    }
     pub fn get(&self, id: SourceId) -> Option<&SourceFile> {
         self.files.get(id as usize)
     }

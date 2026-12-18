@@ -118,12 +118,17 @@ impl Drop for PendingOutput {
     }
 }
 fn protect_source(output: &Path, package: &Package) -> Result<(), String> {
-    let source = Path::new(&package.source_name);
-    if let Ok(source) = source.canonicalize() {
-        if output.canonicalize().ok().as_ref() == Some(&source)
-            || std::path::absolute(output).map_err(|e| e.to_string())? == source
-        {
-            return Err("build output cannot overwrite its entry source".into());
+    let absolute = std::path::absolute(output).map_err(|e| e.to_string())?;
+    let canonical = output.canonicalize().ok();
+    for source_name in std::iter::once(package.source_name.as_str())
+        .chain(package.sources.files().map(|file| file.name.as_str()))
+    {
+        if let Ok(source) = Path::new(source_name).canonicalize() {
+            if canonical.as_ref() == Some(&source) || absolute == source {
+                return Err(format!(
+                    "build output cannot overwrite source {source_name}"
+                ));
+            }
         }
     }
     Ok(())
