@@ -1,0 +1,36 @@
+use std.io;
+
+func identity[T](value T) T {
+    return value;
+}
+
+func next(value int) int {
+    return value + 1;
+}
+
+func first[T](values List[T]) T {
+    return values[0];
+}
+
+func main() {
+    const values = [1, 2, 3];
+    const oldView = values[0:2];
+    values.push(4);
+    const copied = values.clone();
+    values[0] = 9;
+    assert_eq(oldView[0], 1);
+    assert_eq(copied[0], 1);
+    assert_eq(first(values), 9);
+
+    var total = 0;
+    for index in 0..128 {
+        total += next(index);
+    }
+    for value in values {
+        total += identity(value);
+    }
+    const glyphs = Array[char, 2](['猫', '😀']);
+    assert_eq(glyphs[0], "A猫😀"[1]);
+    io.println(total);
+    io.println(glyphs[1]);
+}

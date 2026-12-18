@@ -236,3 +236,24 @@ fn typed_lists_and_generic_calls_really_execute_bytecode() {
     assert_eq!(stats["reference_fallback"], false);
     assert!(stats["lowered_functions"].as_u64().unwrap() >= 2);
 }
+
+#[test]
+fn compiler_smoke_runs_as_source_and_verified_package_without_ast_fallback() {
+    let d = dir();
+    std::fs::write(
+        d.join("main.yuz"),
+        include_str!("../examples/compiler-smoke.yuz"),
+    )
+    .unwrap();
+    let source = tool(&d, &["run", "main.yuz", "--engine", "vm", "--stats"]);
+    ok(&source);
+    assert_eq!(source.stdout, "8274\n😀\n".as_bytes());
+    let stats: serde_json::Value = serde_json::from_slice(&source.stderr).unwrap();
+    assert_eq!(stats["reference_fallback"], false);
+    ok(&tool(&d, &["build", "main.yuz", "-o", "app.yuzb"]));
+    let isolated = dir();
+    std::fs::copy(d.join("app.yuzb"), isolated.join("app.yuzb")).unwrap();
+    let package = tool(&isolated, &["run", "app.yuzb", "--engine", "vm"]);
+    ok(&package);
+    assert_eq!(package.stdout, source.stdout);
+}
