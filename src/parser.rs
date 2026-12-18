@@ -990,9 +990,10 @@ impl Parser {
         let kind = match token.kind {
             K::Int(value) => {
                 self.bump();
-                ExprKind::Int(i64::try_from(value).map_err(|_| {
-                    Diagnostic::new("integer literal is out of i64 range", token.span)
-                })?)
+                match i64::try_from(value) {
+                    Ok(value) => ExprKind::Int(value),
+                    Err(_) => ExprKind::UInt(value),
+                }
             }
             K::Float(value) => {
                 self.bump();
@@ -1104,16 +1105,17 @@ impl Parser {
                 } else {
                     UnaryOp::Not
                 };
-                // The magnitude of i64::MIN cannot be represented as a positive ExprKind::Int.
+                let expr = self.expression_bp(13, structs)?;
+                // Fold only the signed minimum, including a parenthesized magnitude.
+                // Larger negative magnitudes remain unary expressions for checker rejection.
                 if op == UnaryOp::Neg
-                    && matches!(self.current().kind, K::Int(value) if value == 1u64 << 63)
+                    && matches!(expr.kind, ExprKind::UInt(value) if value == 1u64 << 63)
                 {
-                    self.bump();
                     ExprKind::Int(i64::MIN)
                 } else {
                     ExprKind::Unary {
                         op,
-                        expr: Box::new(self.expression_bp(13, structs)?),
+                        expr: Box::new(expr),
                     }
                 }
             }

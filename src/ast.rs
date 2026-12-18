@@ -206,6 +206,8 @@ pub struct Expr {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ExprKind {
     Int(i64),
+    /// Positive integer magnitude above i64::MAX; requires uint64 context.
+    UInt(u64),
     Float(f64),
     Bool(bool),
     String(String),

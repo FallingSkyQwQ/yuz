@@ -388,3 +388,10 @@ fn generic_method_values_can_use_other_call_arguments_as_context() {
             var b=Box{value:3};assert_eq(unbound(ref b,4),int8(4));}
     "#);
 }
+
+#[test]
+fn null_coalescing_and_equality_keep_generic_callable_context() {
+    run(
+        "func id[T](value T) T{return value;}func main(){const f func(int8) int8=id;assert(f==id);var missing (func(int8) int8)?=null;const selected=missing??id;assert_eq(selected(127)+1,int8(-128));const w Weak[func(int8) int8]=weak(func(value int8) int8{return value;});const fallback=w.get()??id;assert_eq(fallback(127)+1,int8(-128));}",
+    );
+}

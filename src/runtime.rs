@@ -805,7 +805,8 @@ fn closure_free_variables(params: &[Parameter], body: &[Stmt]) -> BTreeSet<Strin
                         ));
                     }
                     Spawn(body) => work.push(CaptureWork::Block(body, vec![])),
-                    Int(_) | Float(_) | Bool(_) | String(_) | Char(_) | Unit | Null | Path(_) => {}
+                    Int(_) | UInt(_) | Float(_) | Bool(_) | String(_) | Char(_) | Unit | Null
+                    | Path(_) => {}
                 }
             }
             CaptureWork::Stmt(stmt) => {
@@ -1742,12 +1743,140 @@ impl<'a> Runtime<'a> {
             None => Err(self.error("index must be an integer", span)),
         }
     }
+    // Read types only: supplying RHS literal context must not execute or reorder it.
+    fn operand_hint(&self, e: &Expr, env: &Rc<Environment>) -> Option<Type> {
+        match &e.kind {
+            ExprKind::Int(_) => Some(Type::named("int64")),
+            ExprKind::Float(_) => Some(Type::named("float64")),
+            ExprKind::Path(path) if path.len() == 1 => {
+                let binding = env.lookup(&path[0])?;
+                binding
+                    .place
+                    .ty
+                    .as_ref()
+                    .map(|ty| self.resolve_type(ty))
+                    .filter(|ty| self.concrete_type(ty))
+                    .or_else(|| Some(self.value_type(&binding.place.root.borrow())))
+            }
+            ExprKind::Cast { ty, .. } => Some(self.resolve_type(ty)),
+            ExprKind::Unary { expr, .. } => self.operand_hint(expr, env),
+            ExprKind::Binary { left, right, .. } => {
+                if crate::check::numeric_literal_expr(left)
+                    && !crate::check::numeric_literal_expr(right)
+                {
+                    self.operand_hint(right, env)
+                } else {
+                    self.operand_hint(left, env)
+                }
+            }
+            ExprKind::Index { base, .. } => match self.operand_hint(base, env)? {
+                Type::Array(t, _) | Type::Slice(t) => Some(*t),
+                Type::Named(n, args) if n == "List" => args.into_iter().next(),
+                _ => None,
+            },
+            ExprKind::SafeField { base, name } => {
+                let mut receiver = self.operand_hint(base, env)?;
+                while let Type::Nullable(inner) = receiver {
+                    receiver = *inner;
+                }
+                let Type::Named(n, args) = receiver else {
+                    return None;
+                };
+                let definition = self.structs.get(&n)?;
+                let types = definition
+                    .generics
+                    .iter()
+                    .zip(args)
+                    .map(|(g, t)| (g.name.clone(), t))
+                    .collect();
+                let field = definition.fields.iter().find(|f| f.name == *name)?;
+                let ty = Self::substitute(&field.ty, &types, 0);
+                Some(if matches!(ty, Type::Nullable(_)) {
+                    ty
+                } else {
+                    Type::Nullable(Box::new(ty))
+                })
+            }
+            ExprKind::Field { base, name } => {
+                let Type::Named(n, args) = self.operand_hint(base, env)? else {
+                    return None;
+                };
+                let definition = self.structs.get(&n)?;
+                let types = definition
+                    .generics
+                    .iter()
+                    .zip(args)
+                    .map(|(g, ty)| (g.name.clone(), ty))
+                    .collect();
+                let field = definition.fields.iter().find(|f| f.name == *name)?;
+                Some(Self::substitute(&field.ty, &types, 0))
+            }
+            ExprKind::Call {
+                callee,
+                type_args,
+                args,
+            } => {
+                if let ExprKind::Field { base, name } = &callee.kind {
+                    let receiver = self.operand_hint(base, env)?;
+                    if let Type::Named(n, args) = receiver {
+                        if n == "Weak" && name == "get" && args.len() == 1 {
+                            return Some(Type::Nullable(Box::new(args[0].clone())));
+                        }
+                    }
+                    return None;
+                }
+                let ExprKind::Path(path) = &callee.kind else {
+                    return None;
+                };
+                if path.len() == 1 && env.lookup(&path[0]).is_some() {
+                    let Type::Function(f) = self.operand_hint(callee, env)? else {
+                        return None;
+                    };
+                    return Some(*f.return_type);
+                }
+                if path.len() == 1
+                    && matches!(
+                        path[0].as_str(),
+                        "int"
+                            | "int8"
+                            | "int16"
+                            | "int32"
+                            | "int64"
+                            | "uint8"
+                            | "uint16"
+                            | "uint32"
+                            | "uint64"
+                            | "float"
+                            | "float32"
+                            | "float64"
+                    )
+                {
+                    return Some(Type::named(&path[0]));
+                }
+                let function = self.functions.get(&self.canonical(path))?;
+                let names = function.generics.iter().map(|g| g.name.clone()).collect();
+                let mut types = function
+                    .generics
+                    .iter()
+                    .zip(type_args)
+                    .map(|(g, ty)| (g.name.clone(), self.resolve_type(ty)))
+                    .collect();
+                for (param, arg) in function.params.iter().zip(args) {
+                    if let Some(actual) = self.operand_hint(&arg.value, env) {
+                        Self::infer_types(&param.ty, &actual, &names, &mut types);
+                    }
+                }
+                Some(Self::substitute(&function.return_type, &types, 0))
+            }
+            _ => None,
+        }
+    }
     fn eval_expected(&mut self, e: &Expr, ty: Option<&Type>, env: &Rc<Environment>) -> Eval<Value> {
         if matches!(ty.map(|t| self.resolve_type(t)), Some(Type::Slice(_))) {
             let (value, _) = self.receiver(e, env)?;
             Ok(value)
         } else {
-            let value = self.eval(e, env)?;
+            let value = self.eval_context(e, ty, env)?;
             if let Some(ty) = ty {
                 let ty = self.resolve_type(ty);
                 let inner = if let Type::Nullable(inner) = &ty {
@@ -1755,7 +1884,10 @@ impl<'a> Runtime<'a> {
                 } else {
                     &ty
                 };
-                if matches!(inner, Type::Function(_)) && self.concrete_type(inner) {
+                if matches!(inner, Type::Function(_))
+                    && self.concrete_type(inner)
+                    && !matches!(value, Value::Null)
+                {
                     return self.coerce(value, &ty, e.span);
                 }
             }
@@ -1763,20 +1895,57 @@ impl<'a> Runtime<'a> {
         }
     }
     fn eval(&mut self, e: &Expr, env: &Rc<Environment>) -> Eval<Value> {
+        self.eval_context(e, None, env)
+    }
+    fn eval_context(&mut self, e: &Expr, ty: Option<&Type>, env: &Rc<Environment>) -> Eval<Value> {
         self.tick(e.span)?;
         if self.expression_depth >= 24 || self.nesting_units() >= 48 {
             return Err(self.error("expression nesting limit exceeded", e.span));
         }
         self.expression_depth += 1;
-        let result = self.eval_inner(e, env);
+        let ty = ty.map(|t| self.resolve_type(t));
+        let result = self.eval_inner(e, env, ty.as_ref());
         self.expression_depth -= 1;
         result
     }
-    fn eval_inner(&mut self, e: &Expr, env: &Rc<Environment>) -> Eval<Value> {
+    fn eval_inner(
+        &mut self,
+        e: &Expr,
+        env: &Rc<Environment>,
+        expected: Option<&Type>,
+    ) -> Eval<Value> {
         use ExprKind::*;
+        let mut concrete = expected;
+        while let Some(Type::Nullable(inner)) = concrete {
+            concrete = Some(inner);
+        }
+        let numeric = concrete.filter(|t| {
+            matches!(t, Type::Named(n, args) if args.is_empty()
+            && matches!(n.as_str(), "int" | "int8" | "int16" | "int32" | "int64"
+                | "uint8" | "uint16" | "uint32" | "uint64" | "float" | "float32" | "float64"))
+        });
         match &e.kind {
-            Int(v) => Ok(Value::Int(*v)),
-            Float(v) => Ok(Value::Float(*v)),
+            Int(v) => {
+                let value = Value::Int(*v);
+                if let Some(t @ Type::Named(n, _)) = numeric
+                    && (n.starts_with("int") || n.starts_with("uint"))
+                {
+                    self.cast(value, t, e.span)
+                } else {
+                    Ok(value)
+                }
+            }
+            UInt(v) => Ok(integer_value(*v as i64, 64, true)),
+            Float(v) => {
+                let value = Value::Float(*v);
+                if let Some(t @ Type::Named(n, _)) = numeric
+                    && n.starts_with("float")
+                {
+                    self.cast(value, t, e.span)
+                } else {
+                    Ok(value)
+                }
+            }
             Bool(v) => Ok(Value::Bool(*v)),
             String(v) => Ok(Value::String(v.clone())),
             Char(v) => Ok(Value::Char(*v)),
@@ -1785,8 +1954,13 @@ impl<'a> Runtime<'a> {
             Path(path) => self.path(path, env, e.span),
             Array(es) | Vec(es) => {
                 let mut values = std::vec::Vec::with_capacity(es.len());
+                let element = match concrete {
+                    Some(Type::Array(t, _) | Type::Slice(t)) => Some(&**t),
+                    Some(Type::Named(n, args)) if n == "List" => args.first(),
+                    _ => None,
+                };
                 for x in es {
-                    values.push(self.eval(x, env)?);
+                    values.push(self.eval_expected(x, element, env)?);
                 }
                 Ok(if matches!(&e.kind, Array(_)) {
                     Value::Array(Rc::new(RefCell::new(values)))
@@ -1830,6 +2004,19 @@ impl<'a> Runtime<'a> {
                 for generic in &def.generics {
                     types.remove(&generic.name);
                 }
+                if let Some(Type::Named(context, args)) = concrete
+                    && context == &name
+                {
+                    types.extend(
+                        def.generics
+                            .iter()
+                            .zip(args)
+                            // An unbound callee generic is not constructor
+                            // evidence. Let concrete field values infer it.
+                            .filter(|(_, ty)| self.concrete_type(ty))
+                            .map(|(g, ty)| (g.name.clone(), ty.clone())),
+                    );
+                }
                 let names = def.generics.iter().map(|g| g.name.clone()).collect();
                 for (key, expr) in fields {
                     let field = def.fields.iter().find(|f| f.name == *key).ok_or_else(|| {
@@ -1838,7 +2025,8 @@ impl<'a> Runtime<'a> {
                     if result.contains_key(key) {
                         return Err(self.error(format!("duplicate field `{key}`"), expr.span));
                     }
-                    let value = self.eval_expected(expr, Some(&field.ty), env)?;
+                    let hint = Self::substitute(&field.ty, &types, 0);
+                    let value = self.eval_expected(expr, Some(&hint), env)?;
                     Self::infer_types(&field.ty, &self.value_type(&value), &names, &mut types);
                     result.insert(key.clone(), value);
                 }
@@ -1860,7 +2048,7 @@ impl<'a> Runtime<'a> {
                 })
             }
             Unary { op, expr } => {
-                let v = self.eval(expr, env)?;
+                let v = self.eval_expected(expr, numeric, env)?;
                 match (op, v) {
                     (UnaryOp::Neg, Value::Int(i)) => Ok(Value::Int(i.wrapping_neg())),
                     (
@@ -1887,7 +2075,16 @@ impl<'a> Runtime<'a> {
                 }
             }
             Binary { op, left, right } => {
-                let l = self.eval(left, env)?;
+                let hint = if numeric.is_none()
+                    && !matches!(op, BinaryOp::And | BinaryOp::Or)
+                    && crate::check::numeric_literal_expr(left)
+                    && !crate::check::numeric_literal_expr(right)
+                {
+                    self.operand_hint(right, env)
+                } else {
+                    None
+                };
+                let l = self.eval_expected(left, hint.as_ref().or(numeric), env)?;
                 if matches!(op, BinaryOp::And | BinaryOp::Or) {
                     let Value::Bool(b) = l else {
                         return Err(
@@ -1905,7 +2102,20 @@ impl<'a> Runtime<'a> {
                     };
                     return Ok(Value::Bool(b));
                 }
-                let r = self.eval(right, env)?;
+                let operand_type = self.value_type(&l);
+                // Contextualize only numeric literal syntax. Typed values must
+                // not be silently converted, and null comparisons must not
+                // coerce null into the concrete non-null receiver type.
+                let numeric_hint = crate::check::numeric_literal_expr(right)
+                    && matches!(
+                        &l,
+                        Value::Int(_) | Value::Integer { .. } | Value::Float(_) | Value::Float32(_)
+                    );
+                let function_hint = matches!(op, BinaryOp::Eq | BinaryOp::Ne)
+                    && matches!(&operand_type, Type::Function(_))
+                    && !matches!(right.kind, ExprKind::Null);
+                let hint = (numeric_hint || function_hint).then_some(&operand_type);
+                let r = self.eval_expected(right, hint, env)?;
                 self.binary(*op, l, r, e.span)
             }
             Call {
@@ -2006,7 +2216,12 @@ impl<'a> Runtime<'a> {
             Coalesce { left, right } => {
                 let value = self.eval(left, env)?;
                 if matches!(value, Value::Null) {
-                    self.eval(right, env)
+                    let declared = self.operand_hint(left, env);
+                    let hint = match declared.as_ref() {
+                        Some(Type::Nullable(inner)) => Some(&**inner),
+                        _ => concrete,
+                    };
+                    self.eval_expected(right, hint, env)
                 } else {
                     Ok(value)
                 }
@@ -2213,12 +2428,35 @@ impl<'a> Runtime<'a> {
             _ => None,
         }
     }
-    fn callable_params(&self, value: &Value, span: Span) -> Vec<Parameter> {
+    fn instantiated_params(&self, function: &Function, type_args: &[Type]) -> Vec<Parameter> {
+        let owner_count = self
+            .method_owner_generics
+            .get(&function.name)
+            .copied()
+            .unwrap_or(0);
+        let types = function
+            .generics
+            .iter()
+            .skip(owner_count)
+            .zip(type_args)
+            .map(|(g, ty)| (g.name.clone(), self.resolve_type(ty)))
+            .collect();
+        function
+            .params
+            .iter()
+            .map(|p| {
+                let mut p = p.clone();
+                p.ty = Self::substitute(&p.ty, &types, 0);
+                p
+            })
+            .collect()
+    }
+    fn callable_params(&self, value: &Value, span: Span, type_args: &[Type]) -> Vec<Parameter> {
         match value {
             Value::Function(name) => self
                 .functions
                 .get(name)
-                .map(|f| f.params.clone())
+                .map(|f| self.instantiated_params(f, type_args))
                 .unwrap_or_default(),
             Value::FunctionInstance(f) => f
                 .signature
@@ -2236,6 +2474,16 @@ impl<'a> Runtime<'a> {
             _ => vec![],
         }
     }
+    fn callable_generics(&self, value: &Value) -> BTreeSet<String> {
+        match value {
+            Value::Function(name) => self
+                .functions
+                .get(name)
+                .map(|f| f.generics.iter().map(|g| g.name.clone()).collect())
+                .unwrap_or_default(),
+            _ => BTreeSet::new(),
+        }
+    }
     fn arguments(&mut self, args: &[Argument], env: &Rc<Environment>) -> Eval<Vec<CallArg>> {
         self.arguments_expected(args, env, &[])
     }
@@ -2245,20 +2493,44 @@ impl<'a> Runtime<'a> {
         env: &Rc<Environment>,
         params: &[Parameter],
     ) -> Eval<Vec<CallArg>> {
+        self.arguments_generic(args, env, params, &BTreeSet::new())
+    }
+    fn arguments_generic(
+        &mut self,
+        args: &[Argument],
+        env: &Rc<Environment>,
+        params: &[Parameter],
+        names: &BTreeSet<String>,
+    ) -> Eval<Vec<CallArg>> {
+        let mut types = BTreeMap::new();
         let mut result = Vec::with_capacity(args.len());
         for (index, a) in args.iter().enumerate() {
             if a.mutable {
                 let p = self.resolve_place(&a.value, env)?;
                 self.writable(&p, a.value.span)?;
                 let value = self.read_place(&p, a.value.span, true)?;
+                if let Some(param) = params.get(index) {
+                    let actual =
+                        p.ty.as_ref()
+                            .map(|ty| self.resolve_type(ty))
+                            .unwrap_or_else(|| self.value_type(&value));
+                    Self::infer_types(&param.ty, &actual, names, &mut types);
+                }
                 result.push(CallArg {
                     value,
                     place: Some(p),
                     mutable: true,
                 })
             } else {
+                let hint = params
+                    .get(index)
+                    .map(|p| Self::substitute(&p.ty, &types, 0));
+                let value = self.eval_expected(&a.value, hint.as_ref(), env)?;
+                if let Some(param) = params.get(index) {
+                    Self::infer_types(&param.ty, &self.value_type(&value), names, &mut types);
+                }
                 result.push(CallArg {
-                    value: self.eval_expected(&a.value, params.get(index).map(|p| &p.ty), env)?,
+                    value,
                     place: None,
                     mutable: false,
                 })
@@ -2282,8 +2554,9 @@ impl<'a> Runtime<'a> {
             if let Value::Namespace(n) = receiver {
                 let path = format!("{n}::{name}");
                 let value = self.path(&[path], env, callee.span)?;
-                let params = self.callable_params(&value, span);
-                let args = self.arguments_expected(args, env, &params)?;
+                let params = self.callable_params(&value, span, type_args);
+                let args =
+                    self.arguments_generic(args, env, &params, &self.callable_generics(&value))?;
                 return self.call_value_typed(value, args, type_args, span);
             }
             let method_key = format!("{}::{name}", receiver.type_name());
@@ -2302,7 +2575,9 @@ impl<'a> Runtime<'a> {
                     place,
                     mutable: first.mutable,
                 }];
-                arguments.extend(self.arguments_expected(args, env, &f.params[1..])?);
+                let params = self.instantiated_params(&f, type_args);
+                let names = f.generics.iter().map(|g| g.name.clone()).collect();
+                arguments.extend(self.arguments_generic(args, env, &params[1..], &names)?);
                 return self.invoke_typed(&f, arguments, None, type_args, BTreeMap::new(), span);
             }
             if !matches!(&receiver, Value::Struct { name: n, .. } if n == "Error" && name == "message")
@@ -2310,16 +2585,17 @@ impl<'a> Runtime<'a> {
                 && let Some(value) = fields.get(name)
             {
                 let value = value.clone();
-                let params = self.callable_params(&value, span);
-                let args = self.arguments_expected(args, env, &params)?;
+                let params = self.callable_params(&value, span, type_args);
+                let args =
+                    self.arguments_generic(args, env, &params, &self.callable_generics(&value))?;
                 return self.call_value_typed(value, args, type_args, span);
             }
             let args = self.arguments(args, env)?;
             return self.collection_method(receiver, place, name, args, span);
         }
         let value = self.eval(callee, env)?;
-        let params = self.callable_params(&value, span);
-        let args = self.arguments_expected(args, env, &params)?;
+        let params = self.callable_params(&value, span, type_args);
+        let args = self.arguments_generic(args, env, &params, &self.callable_generics(&value))?;
         self.call_value_typed(value, args, type_args, span)
     }
     fn call_value(&mut self, value: Value, args: Vec<CallArg>, span: Span) -> Eval<Value> {

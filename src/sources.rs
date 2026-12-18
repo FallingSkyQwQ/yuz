@@ -214,6 +214,7 @@ fn expr_spans(expr: &mut Expr, f: &mut impl FnMut(&mut Span)) {
         }
         ExprKind::Spawn(body) => body_spans(body, f),
         ExprKind::Int(_)
+        | ExprKind::UInt(_)
         | ExprKind::Float(_)
         | ExprKind::Bool(_)
         | ExprKind::String(_)

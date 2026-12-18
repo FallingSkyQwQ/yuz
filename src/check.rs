@@ -142,9 +142,9 @@ fn needs_element_context(e: &Expr) -> bool {
         _ => false,
     }
 }
-fn numeric_literal_expr(e: &Expr) -> bool {
+pub(crate) fn numeric_literal_expr(e: &Expr) -> bool {
     match &e.kind {
-        ExprKind::Int(_) | ExprKind::Float(_) => true,
+        ExprKind::Int(_) | ExprKind::UInt(_) | ExprKind::Float(_) => true,
         ExprKind::Unary {
             op: UnaryOp::Neg,
             expr,
@@ -1650,6 +1650,18 @@ impl Checker<'_> {
                     Type::named("int")
                 }
             }
+            ExprKind::UInt(_) => {
+                if let Some(t) = expected.map(non_nullable)
+                    && name(&norm(t)) == "u64"
+                {
+                    t.clone()
+                } else {
+                    return Err(err(
+                        "large positive integer literal requires an explicit uint64 context",
+                        e.span,
+                    ));
+                }
+            }
             ExprKind::Float(_) => expected
                 .map(non_nullable)
                 .filter(|t| matches!(name(&norm(t)), "f32" | "f64"))
@@ -1801,6 +1813,12 @@ impl Checker<'_> {
                 )
             }
             ExprKind::Unary { op, expr } => {
+                if *op == UnaryOp::Neg && matches!(expr.kind, ExprKind::UInt(_)) {
+                    return Err(err(
+                        "negative integer literal is out of int64 range",
+                        e.span,
+                    ));
+                }
                 if *op == UnaryOp::Neg
                     && let (ExprKind::Int(v), Some(t)) = (
                         &expr.kind,
@@ -1953,7 +1971,13 @@ impl Checker<'_> {
             }
             ExprKind::Cast { expr, ty } => {
                 self.valid_type(ty, e.span)?;
-                let actual = self.expr(expr, Some(ty))?;
+                let raw = Type::named("uint64");
+                let hint = if numeric(ty) && matches!(expr.kind, ExprKind::UInt(_)) {
+                    &raw
+                } else {
+                    ty
+                };
+                let actual = self.expr(expr, Some(hint))?;
                 if numeric(&actual) && numeric(ty) {
                 } else if let Some(target) = element(ty) {
                     let source = element(&actual)
@@ -2264,7 +2288,11 @@ impl Checker<'_> {
                     ));
                 }
                 arity(args, 1, span)?;
-                let actual = self.expr(&args[0].value, None)?;
+                // A conversion consumes the original unsigned magnitude, not a
+                // literal contextualized to (and range-checked against) its target.
+                let raw = Type::named("uint64");
+                let hint = matches!(args[0].value.kind, ExprKind::UInt(_)).then_some(&raw);
+                let actual = self.expr(&args[0].value, hint)?;
                 let allowed = (numeric(&t) && numeric(&actual))
                     || (integer(&t) && name_is(&actual, "char"))
                     || (name_is(&t, "char") && (integer(&actual) || name_is(&actual, "char")));

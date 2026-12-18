@@ -532,6 +532,84 @@ impl<'a, 'b> Builder<'a, 'b> {
         );
         Ok(dst)
     }
+    fn operand_hint(&self, e: &Expr) -> Option<ValueType> {
+        match &e.kind {
+            ExprKind::Int(_) => Some(ValueType::int()),
+            ExprKind::Float(_) => Some(ValueType::float()),
+            ExprKind::Bool(_) => Some(ValueType::Bool),
+            ExprKind::Char(_) => Some(ValueType::Char),
+            ExprKind::String(_) => Some(ValueType::String),
+            ExprKind::Path(path) if path.len() == 1 => self
+                .lookup(&path[0])
+                .map(|local| self.ty(local.reg).clone()),
+            ExprKind::Cast { ty, .. } => value_type(ty, e.span).ok(),
+            ExprKind::Unary { expr, .. } => self.operand_hint(expr),
+            ExprKind::Binary { op, left, right } => {
+                if matches!(
+                    op,
+                    BinaryOp::Eq
+                        | BinaryOp::Ne
+                        | BinaryOp::Lt
+                        | BinaryOp::Le
+                        | BinaryOp::Gt
+                        | BinaryOp::Ge
+                        | BinaryOp::And
+                        | BinaryOp::Or
+                ) {
+                    Some(ValueType::Bool)
+                } else if crate::check::numeric_literal_expr(left)
+                    && !crate::check::numeric_literal_expr(right)
+                {
+                    self.operand_hint(right)
+                } else {
+                    self.operand_hint(left)
+                }
+            }
+            ExprKind::Index { base, .. } => self.operand_hint(base)?.element().cloned(),
+            ExprKind::Call {
+                callee,
+                type_args,
+                args,
+            } => {
+                let path = self.call_path(callee)?;
+                if path.len() == 1
+                    && let Ok(ty) = value_type(&Type::named(&path[0]), e.span)
+                    && ty.is_numeric()
+                {
+                    return Some(ty);
+                }
+                let declaration = self.cx.declarations.get(&self.cx.canonical(&path))?;
+                let names = declaration
+                    .generics
+                    .iter()
+                    .map(|g| g.name.clone())
+                    .collect();
+                let mut bindings: BTreeMap<_, _> = declaration
+                    .generics
+                    .iter()
+                    .zip(type_args)
+                    .map(|(g, ty)| (g.name.clone(), ty.clone()))
+                    .collect();
+                if let Ok(ty) = value_type(
+                    &super::specialize::ty(&declaration.return_type, &bindings),
+                    e.span,
+                ) {
+                    return Some(ty);
+                }
+                for (param, arg) in declaration.params.iter().zip(args) {
+                    if let Some(actual) = self.operand_hint(&arg.value) {
+                        infer_instance(&param.ty, &actual, &names, &mut bindings, e.span).ok()?;
+                    }
+                }
+                value_type(
+                    &super::specialize::ty(&declaration.return_type, &bindings),
+                    e.span,
+                )
+                .ok()
+            }
+            _ => None,
+        }
+    }
     fn expr(&mut self, e: &Expr, expected: Option<&ValueType>) -> Result<Register> {
         let span = e.span;
         let reg = match &e.kind {
@@ -541,6 +619,28 @@ impl<'a, 'b> Builder<'a, 'b> {
                     .cloned()
                     .unwrap_or_else(ValueType::int);
                 self.int_literal(*n, ty, span)?
+            }
+            ExprKind::UInt(n) => {
+                let ty = ValueType::Int {
+                    bits: 64,
+                    signed: false,
+                };
+                if expected.is_none() {
+                    // Checked source may obtain context from a method/callable
+                    // that this VM cannot represent yet. Do not misclassify that
+                    // feature boundary as an invalid user program.
+                    return Err(LowerError::unsupported(
+                        "uint64 context depends on an unsupported VM expression",
+                        span,
+                    ));
+                }
+                if expected != Some(&ty) {
+                    return Err(LowerError::invalid(
+                        "large positive integer literal requires an explicit uint64 context",
+                        span,
+                    ));
+                }
+                self.constant(ty, Constant::Int(*n), span)?
             }
             ExprKind::Float(n) => {
                 let ty = expected
@@ -699,7 +799,15 @@ impl<'a, 'b> Builder<'a, 'b> {
                 } else {
                     expected
                 };
-                let l = self.expr(left, hint)?;
+                let rhs_hint = if !hint.is_some_and(ValueType::is_numeric)
+                    && crate::check::numeric_literal_expr(left)
+                    && !crate::check::numeric_literal_expr(right)
+                {
+                    self.operand_hint(right)
+                } else {
+                    None
+                };
+                let l = self.expr(left, rhs_hint.as_ref().or(hint))?;
                 let ty = self.ty(l).clone();
                 let r = self.expr(right, Some(&ty))?;
                 self.binary(*op, l, r, span)?
@@ -709,7 +817,12 @@ impl<'a, 'b> Builder<'a, 'b> {
                 if matches!(ty, ValueType::Array { .. }) {
                     return self.expr(expr, Some(&ty));
                 }
-                let src = self.expr(expr, None)?;
+                let raw = ValueType::Int {
+                    bits: 64,
+                    signed: false,
+                };
+                let hint = matches!(expr.kind, ExprKind::UInt(_)).then_some(&raw);
+                let src = self.expr(expr, hint)?;
                 if !valid_scalar_cast(self.ty(src), &ty) {
                     return Err(LowerError::invalid("unsupported scalar conversion", span));
                 }
@@ -903,7 +1016,12 @@ impl<'a, 'b> Builder<'a, 'b> {
                         span,
                     ));
                 }
-                let src = self.expr(&args[0].value, None)?;
+                let raw = ValueType::Int {
+                    bits: 64,
+                    signed: false,
+                };
+                let hint = matches!(args[0].value.kind, ExprKind::UInt(_)).then_some(&raw);
+                let src = self.expr(&args[0].value, hint)?;
                 let ty = value_type(&Type::named(&path[0]), span)?;
                 if !valid_scalar_cast(self.ty(src), &ty) {
                     return Err(LowerError::invalid("unsupported scalar conversion", span));
