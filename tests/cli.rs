@@ -223,3 +223,16 @@ fn unicode_scalar_programs_do_not_fall_back_to_reference() {
     assert_eq!(stats["reference_fallback"], false);
     assert!(stats["vm_calls"].is_null());
 }
+
+#[test]
+fn typed_lists_and_generic_calls_really_execute_bytecode() {
+    let d = dir();
+    std::fs::write(d.join("main.yuz"),"func first[T](values List[T]) T{return values[0];}func main(){const values=[7];values.push(8);var total=0;for value in values{total+=value;}std.io.println(first(values)+total);}").unwrap();
+    let output = tool(&d, &["run", "main.yuz", "--stats"]);
+    ok(&output);
+    assert_eq!(output.stdout, b"22\n");
+    let stats: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(stats["engine"], "vm");
+    assert_eq!(stats["reference_fallback"], false);
+    assert!(stats["lowered_functions"].as_u64().unwrap() >= 2);
+}

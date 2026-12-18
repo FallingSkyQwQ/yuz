@@ -45,3 +45,94 @@ fn list_receipts_release_after_last_owners_and_iterator_exit() {
     assert_eq!(stats.live_allocations(), 0);
     assert!(stats.peak_live_bytes() > 0);
 }
+
+#[test]
+fn returned_list_and_view_receipts_follow_their_last_owners() {
+    for (source, allocations) in [
+        ("func main() List[int]{return [1,2];}", 2),
+        (
+            "func main() View[int]{var values=[1,2];return values[:];}",
+            1,
+        ),
+    ] {
+        let module = execute(source);
+        let stats = yuz::vm::execute::MemoryStats::default();
+        let result =
+            yuz::vm::execute::execute_with_memory_stats(&module, &Default::default(), &stats)
+                .unwrap();
+        let alias = result.value.clone();
+        assert_eq!(stats.live_allocations(), allocations);
+        drop(result);
+        assert_eq!(stats.live_allocations(), allocations);
+        drop(alias);
+        assert_eq!(stats.live_allocations(), 0);
+        assert_eq!(stats.live_bytes(), 0);
+    }
+}
+#[test]
+fn malformed_collection_operations_are_rejected_before_calls_or_effects() {
+    use yuz::ast::{Diagnostic, Span};
+    use yuz::vm::{
+        execute::{NativeDispatcher, Options, Value},
+        ir::*,
+    };
+    struct Hook(usize);
+    impl NativeDispatcher for Hook {
+        fn call(
+            &mut self,
+            _: &Module,
+            _: FunctionId,
+            _: &[Value],
+            _: &mut u64,
+        ) -> Result<Option<Value>, Diagnostic> {
+            self.0 += 1;
+            Ok(None)
+        }
+    }
+    let original = execute(
+        "func id(values List[int]) List[int]{return values;}func main(){const values=[1];std.io.println(id(values).len());values.push(2);values.clone();}",
+    );
+    let main = &original.functions[original.entry as usize];
+    let list = main
+        .registers
+        .iter()
+        .position(|t| matches!(t, ValueType::List { .. }))
+        .unwrap() as u32;
+    let unit = main
+        .registers
+        .iter()
+        .position(|t| *t == ValueType::Unit)
+        .unwrap() as u32;
+    for op in [
+        Op::List {
+            dst: unit,
+            values: vec![],
+        },
+        Op::Push {
+            dst: unit,
+            base: list,
+            value: unit,
+        },
+        Op::Clone {
+            dst: list,
+            src: unit,
+        },
+        Op::Snapshot {
+            dst: list,
+            src: list,
+        },
+    ] {
+        let mut module = original.clone();
+        module.functions[original.entry as usize]
+            .code
+            .push(Instruction {
+                op,
+                span: Span::default(),
+            });
+        let mut hook = Hook(0);
+        assert!(
+            yuz::vm::execute::execute_with_native(&module, &Options::default(), &mut hook).is_err()
+        );
+        assert_eq!(hook.0, 0);
+    }
+}
