@@ -886,6 +886,7 @@ struct Runtime<'a> {
     error_types: BTreeSet<String>,
     interfaces: BTreeMap<String, InterfaceDef>,
     interface_implementations: Vec<(Type, Type)>,
+    method_owner_generics: BTreeMap<String, usize>,
     aliases: BTreeMap<String, String>,
     resources: &'a BTreeMap<String, Vec<u8>>,
     options: &'a ExecutionOptions,
@@ -914,6 +915,7 @@ impl<'a> Runtime<'a> {
             error_types: BTreeSet::new(),
             interfaces: BTreeMap::new(),
             interface_implementations: vec![],
+            method_owner_generics: BTreeMap::new(),
             aliases: BTreeMap::new(),
             resources,
             options,
@@ -976,6 +978,9 @@ impl<'a> Runtime<'a> {
                             receiver.ty = i.target.clone();
                         }
                         let key = format!("{target}::{}", f.name);
+                        r.method_owner_generics
+                            .insert(key.clone(), i.generics.len());
+                        f.name = key.clone();
                         if r.functions.insert(key.clone(), f.clone()).is_some() {
                             return Err(Diagnostic::new(
                                 format!("duplicate method `{key}`"),
@@ -1453,6 +1458,49 @@ impl<'a> Runtime<'a> {
             }
             _ => {}
         }
+    }
+    fn infer_interface_arguments(
+        &self,
+        formal: &Type,
+        actual: &Type,
+        names: &BTreeSet<String>,
+        types: &mut BTreeMap<String, Type>,
+        span: Span,
+    ) -> Eval<()> {
+        let Type::Named(interface_name, _) = formal else {
+            return Ok(());
+        };
+        if !self.interfaces.contains_key(interface_name) {
+            return Ok(());
+        }
+        let mut candidates = Vec::new();
+        for (target, implemented) in &self.interface_implementations {
+            let Type::Named(target_name, _) = target else {
+                continue;
+            };
+            let Some(def) = self.structs.get(target_name) else {
+                continue;
+            };
+            let target_names = def.generics.iter().map(|g| g.name.clone()).collect();
+            let mut target_types = BTreeMap::new();
+            Self::infer_types(target, actual, &target_names, &mut target_types);
+            if !Self::same_storage_type(&Self::substitute(target, &target_types, 0), actual) {
+                continue;
+            }
+            let instance = Self::substitute(implemented, &target_types, 0);
+            let mut inferred = types.clone();
+            Self::infer_types(formal, &instance, names, &mut inferred);
+            if Self::same_storage_type(&Self::substitute(formal, &inferred, 0), &instance) {
+                candidates.push(inferred);
+            }
+        }
+        if candidates.len() > 1 {
+            return Err(self.error("ambiguous generic interface inference", span));
+        }
+        if let Some(inferred) = candidates.pop() {
+            *types = inferred;
+        }
+        Ok(())
     }
     fn capture_environment(
         &self,
@@ -2235,10 +2283,15 @@ impl<'a> Runtime<'a> {
         }
         self.arity(&args, f.params.len(), span)?;
         if !type_args.is_empty() {
-            if type_args.len() != f.generics.len() {
+            let owner_count = self
+                .method_owner_generics
+                .get(&f.name)
+                .copied()
+                .unwrap_or(0);
+            if type_args.len() != f.generics.len() - owner_count {
                 return Err(self.error("generic argument count mismatch", span));
             }
-            for (generic, ty) in f.generics.iter().zip(type_args) {
+            for (generic, ty) in f.generics.iter().skip(owner_count).zip(type_args) {
                 types.insert(generic.name.clone(), self.resolve_type(ty));
             }
         }
@@ -2249,6 +2302,9 @@ impl<'a> Runtime<'a> {
                     .as_ref()
                     .and_then(|p| p.ty.as_ref())
                     .map(|ty| self.resolve_type(ty))
+                    .filter(
+                        |ty| matches!(ty, Type::Named(name, _) if name == arg.value.type_name()),
+                    )
                     .unwrap_or_else(|| self.value_type(&arg.value))
             } else {
                 self.value_type(&arg.value)
@@ -2256,6 +2312,7 @@ impl<'a> Runtime<'a> {
             if param.name == "this" {
                 types.insert("Self".into(), actual_type.clone());
             }
+            self.infer_interface_arguments(&param.ty, &actual_type, &names, &mut types, span)?;
             Self::infer_types(&param.ty, &actual_type, &names, &mut types);
         }
         for generic in &f.generics {
