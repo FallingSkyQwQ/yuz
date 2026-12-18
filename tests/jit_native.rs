@@ -145,3 +145,15 @@ fn tiered_native_failure_is_not_replayed() {
     assert_eq!(dispatcher.vm_calls, 2);
     assert_eq!(dispatcher.compilation_failures, 0);
 }
+
+#[test]
+#[ignore = "requires YUZ_LLVM_LIBRARY or llvm-static"]
+fn llvm_preserves_full_unsigned_literal_magnitude_and_conversions() {
+    let source = "func maximum() uint64{return 18446744073709551615;}func add(value uint64) uint64{return value+1;}func large(value uint64) bool{return value>=9223372036854775808;}func real(value uint64) float32{return float32(value);}func main(){std.io.println(maximum());assert_eq(add(maximum()),uint64(0));assert(large(maximum()));assert_eq(real(maximum()),float32(18446744073709551615));std.io.println(real(maximum()));}";
+    let m = module(source);
+    let expected = execute::execute(&m).unwrap();
+    let report = native::execute_report(&m, &Options::default()).unwrap();
+    assert_eq!(report.execution, expected);
+    assert!(report.native_calls >= 5);
+    assert!(report.compiled_functions >= 4);
+}

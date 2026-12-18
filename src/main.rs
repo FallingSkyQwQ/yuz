@@ -69,6 +69,10 @@ fn main() {
     }
 }
 fn entry() -> Result<(), String> {
+    if std::env::args().nth(1).as_deref() == Some("--licenses") {
+        print!("{}", include_str!("../THIRD_PARTY_NOTICES"));
+        return Ok(());
+    }
     let executable = std::env::current_exe().map_err(|e| e.to_string())?;
     if let Some(package) = artifact::read_embedded(&executable)? {
         let args: Vec<String> = std::env::args().skip(1).collect();
@@ -192,12 +196,12 @@ fn run(
                     #[cfg(feature = "llvm-jit")]
                     {
                         if engine == Engine::Auto {
-                            if let Some(path) = std::env::var_os("YUZ_LLVM_LIBRARY") {
+                            if let Some(path) = yuz::jit::native::auto_library_path() {
                                 let report = yuz::jit::native::execute_tiered(
                                     &module,
                                     &yuz::vm::execute::Options::default(),
                                     yuz::jit::native::TieringPolicy::default(),
-                                    &PathBuf::from(path),
+                                    &path,
                                 )
                                 .map_err(|e| package.render(&e))?;
                                 stats.engine = "tiered".into();

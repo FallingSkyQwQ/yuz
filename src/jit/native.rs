@@ -16,7 +16,11 @@ type Handle = *mut c_void;
 static APIS: std::sync::OnceLock<std::sync::Mutex<BTreeMap<PathBuf, std::sync::Arc<Api>>>> =
     std::sync::OnceLock::new();
 fn shared_api(path: &Path) -> Result<std::sync::Arc<Api>, Diagnostic> {
-    let path = path.canonicalize().map_err(|e| error(e.to_string()))?;
+    let path = if is_linked(path) {
+        path.to_owned()
+    } else {
+        path.canonicalize().map_err(|e| error(e.to_string()))?
+    };
     let mut apis = APIS
         .get_or_init(|| std::sync::Mutex::new(BTreeMap::new()))
         .lock()
@@ -35,15 +39,17 @@ fn error(message: impl Into<String>) -> Diagnostic {
 }
 macro_rules! api {
     ($($field:ident : $ty:ty = $symbol:literal),+ $(,)?)=>{
-        struct Api{$($field:$ty,)+ _library:Library}
+        struct Api{$($field:$ty,)+ _library:Option<Library>}
         impl Api {
             fn load(path:&Path)->Result<Self,Diagnostic>{
+                #[cfg(feature="llvm-static")]
+                if is_linked(path){return Ok(linked_api());}
                 let path=path.canonicalize().map_err(|e|error(format!("{}: {e}",path.display())))?;
                 #[cfg(windows)]
                 let library=unsafe{libloading::os::windows::Library::load_with_flags(&path,0x100|0x800)}.map(Library::from).map_err(|e|error(e.to_string()))?;
                 #[cfg(not(windows))]
                 let library=unsafe{Library::new(&path)}.map_err(|e|error(e.to_string()))?;
-                Ok(Self{$($field:unsafe{library.get::<$ty>($symbol)}.map(|s|*s).map_err(|e|error(e.to_string()))?,)+_library:library})
+                Ok(Self{$($field:unsafe{library.get::<$ty>($symbol)}.map(|s|*s).map_err(|e|error(format!("missing LLVM symbol {}: {e}",String::from_utf8_lossy($symbol).trim_end_matches('\0'))))?,)+_library:Some(library)})
             }
             fn check(&self,e:Handle)->Result<(),Diagnostic>{if e.is_null(){return Ok(());}let p=unsafe{(self.get_error)(e)};let text=if p.is_null(){"unknown error".into()}else{unsafe{CStr::from_ptr(p)}.to_string_lossy().into_owned()};if !p.is_null(){unsafe{(self.dispose_error)(p)}}Err(error(text))}
             fn message(&self,p:*mut c_char)->String{if p.is_null(){return "unknown IR error".into();}let text=unsafe{CStr::from_ptr(p)}.to_string_lossy().into_owned();unsafe{(self.dispose_message)(p)}text}
@@ -80,6 +86,11 @@ api! {
     get_error:unsafe extern "C" fn(Handle)->*mut c_char=b"LLVMGetErrorMessage\0",
     dispose_error:unsafe extern "C" fn(*mut c_char)=b"LLVMDisposeErrorMessage\0",
     dispose_message:unsafe extern "C" fn(*mut c_char)=b"LLVMDisposeMessage\0"
+}
+#[cfg(feature = "llvm-static")]
+include!(concat!(env!("OUT_DIR"), "/llvm-static.rs"));
+fn is_linked(path: &Path) -> bool {
+    cfg!(feature = "llvm-static") && path == Path::new("<linked-llvm>")
 }
 struct IrOwner<'a> {
     api: &'a Api,
@@ -331,9 +342,26 @@ pub struct RunReport {
     pub compiled_functions: usize,
 }
 pub fn library_path() -> Result<PathBuf, Diagnostic> {
-    std::env::var_os("YUZ_LLVM_LIBRARY")
-        .map(PathBuf::from)
-        .ok_or_else(|| error("set YUZ_LLVM_LIBRARY to the LLVM shared library"))
+    #[cfg(feature = "llvm-static")]
+    {
+        Ok(PathBuf::from("<linked-llvm>"))
+    }
+    #[cfg(not(feature = "llvm-static"))]
+    {
+        std::env::var_os("YUZ_LLVM_LIBRARY")
+            .map(PathBuf::from)
+            .ok_or_else(|| error("set YUZ_LLVM_LIBRARY to the LLVM shared library"))
+    }
+}
+pub fn auto_library_path() -> Option<PathBuf> {
+    #[cfg(feature = "llvm-static")]
+    {
+        library_path().ok()
+    }
+    #[cfg(not(feature = "llvm-static"))]
+    {
+        std::env::var_os("YUZ_LLVM_LIBRARY").map(PathBuf::from)
+    }
 }
 pub fn execute(module: &Module) -> Result<Execution, Diagnostic> {
     Ok(execute_report(module, &Options::default())?.execution)

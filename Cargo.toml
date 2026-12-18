@@ -19,3 +19,5 @@ strip = "debuginfo"
 [features]
 default = []
 llvm-jit = ["dep:libloading"]
+
+llvm-static = ["llvm-jit"]

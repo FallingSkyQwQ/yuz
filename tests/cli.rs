@@ -22,6 +22,15 @@ fn tool(d: &PathBuf, args: &[&str]) -> Output {
         .output()
         .unwrap()
 }
+fn auto_engine_name() -> &'static str {
+    if cfg!(feature = "llvm-static")
+        || (cfg!(feature = "llvm-jit") && std::env::var_os("YUZ_LLVM_LIBRARY").is_some())
+    {
+        "tiered"
+    } else {
+        "vm"
+    }
+}
 fn ok(o: &Output) {
     assert!(
         o.status.success(),
@@ -219,9 +228,11 @@ fn unicode_scalar_programs_do_not_fall_back_to_reference() {
     ok(&output);
     assert_eq!(output.stdout, "猫\n".as_bytes());
     let stats: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
-    assert_eq!(stats["engine"], "vm");
+    assert_eq!(stats["engine"], auto_engine_name());
     assert_eq!(stats["reference_fallback"], false);
-    assert!(stats["vm_calls"].is_null());
+    if auto_engine_name() == "vm" {
+        assert!(stats["vm_calls"].is_null());
+    }
 }
 
 #[test]
@@ -232,7 +243,7 @@ fn typed_lists_and_generic_calls_really_execute_bytecode() {
     ok(&output);
     assert_eq!(output.stdout, b"22\n");
     let stats: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
-    assert_eq!(stats["engine"], "vm");
+    assert_eq!(stats["engine"], auto_engine_name());
     assert_eq!(stats["reference_fallback"], false);
     assert!(stats["lowered_functions"].as_u64().unwrap() >= 2);
 }
@@ -256,4 +267,19 @@ fn compiler_smoke_runs_as_source_and_verified_package_without_ast_fallback() {
     let package = tool(&isolated, &["run", "app.yuzb", "--engine", "vm"]);
     ok(&package);
     assert_eq!(package.stdout, source.stdout);
+}
+
+#[test]
+fn unsigned_context_from_an_unsupported_receiver_is_not_an_invalid_program() {
+    let d = dir();
+    std::fs::write(d.join("main.yuz"),"struct S{func value() uint64{return 1;}}func main(){std.io.println(18446744073709551615>S{}.value());}").unwrap();
+    let output = tool(&d, &["run", "main.yuz", "--stats"]);
+    ok(&output);
+    assert_eq!(output.stdout, b"true\n");
+    let stats: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(stats["reference_fallback"], true);
+    assert_eq!(stats["engine"], "reference");
+    let forced = tool(&d, &["run", "main.yuz", "--engine", "vm"]);
+    assert!(!forced.status.success());
+    assert!(String::from_utf8_lossy(&forced.stderr).contains("unsupported VM expression"));
 }
