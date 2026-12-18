@@ -2,6 +2,9 @@ use crate::ast::*;
 use std::collections::{BTreeMap, BTreeSet};
 
 type Result<T> = std::result::Result<T, Diagnostic>;
+// The borrowed AST stays alive and unmoved for the entire check. Diagnostic
+// spans are not identities: imported/synthetic statements can share a span.
+type StatementKey = *const Stmt;
 #[derive(Clone)]
 struct Binding {
     ty: Type,
@@ -22,12 +25,15 @@ struct Checker<'a> {
     generic_bounds: BTreeMap<String, Vec<Type>>,
     unstable: BTreeSet<String>,
     loops: usize,
-    task_scopes: usize,
+    // Catch depth at each parallel entry: only those catches cover its exit.
+    task_scopes: Vec<usize>,
     throws: bool,
     catch_depth: usize,
     error_calls: usize,
     infer_return: bool,
     refinements: Vec<BTreeMap<String, Type>>,
+    exhaustive_matches: BTreeSet<StatementKey>,
+    unhandled_error: bool,
 }
 fn err(message: impl Into<String>, span: Span) -> Diagnostic {
     Diagnostic::new(message, span)
@@ -242,12 +248,14 @@ pub fn check(program: &Program) -> Result<()> {
         generic_bounds: BTreeMap::new(),
         unstable: BTreeSet::new(),
         loops: 0,
-        task_scopes: 0,
+        task_scopes: vec![],
         throws: false,
         catch_depth: 0,
         error_calls: 0,
         infer_return: false,
         refinements: vec![],
+        exhaustive_matches: BTreeSet::new(),
+        unhandled_error: false,
     };
     let mut names = BTreeSet::new();
     for item in &program.items {
@@ -806,12 +814,17 @@ impl Checker<'_> {
         }
         Ok(())
     }
-    fn failure(&self, span: Span, call: bool) -> Result<()> {
+    fn failure(&mut self, span: Span, call: bool) -> Result<()> {
         if call && self.error_calls == 0 && self.catch_depth == 0 {
             return Err(err("fallible call requires try or try/catch", span));
         }
         if !self.throws && self.catch_depth == 0 {
             return Err(err("error propagation requires throws", span));
+        }
+        // Record effects while checking every expression, rather than rescanning
+        // a subset of the syntax after the body has been checked.
+        if self.catch_depth == 0 {
+            self.unhandled_error = true;
         }
         Ok(())
     }
@@ -891,6 +904,9 @@ impl Checker<'_> {
             self.infer_return,
             self.loops,
             self.refinements.clone(),
+            self.task_scopes.clone(),
+            self.unhandled_error,
+            self.unstable.clone(),
         );
         self.ret = if *ret == Type::Infer {
             hints.last().cloned().unwrap_or(Type::Infer)
@@ -903,6 +919,11 @@ impl Checker<'_> {
         self.error_calls = 0;
         self.loops = 0;
         self.refinements.clear();
+        // A new function owns its own tasks and cannot inherit the caller's group.
+        self.task_scopes.clear();
+        self.unhandled_error = false;
+        self.unstable
+            .extend(params.iter().filter(|p| p.mutable).map(|p| p.name.clone()));
         self.scopes.push(BTreeMap::new());
         let mut types = vec![];
         for (i, p) in params.iter().enumerate() {
@@ -929,10 +950,11 @@ impl Checker<'_> {
         if self.ret == Type::Infer {
             self.ret = Type::Unit;
         }
-        if self.ret != Type::Unit && !returns(body) {
+        if self.ret != Type::Unit && !returns(body, &self.exhaustive_matches) {
             return Err(err("anonymous function must return on every path", span));
         }
         types.push(self.ret.clone());
+        let fallible = throws || self.unhandled_error;
         self.scopes.pop();
         (
             self.ret,
@@ -942,9 +964,12 @@ impl Checker<'_> {
             self.infer_return,
             self.loops,
             self.refinements,
+            self.task_scopes,
+            self.unhandled_error,
+            self.unstable,
         ) = saved;
         Ok(Type::Named(
-            if throws || body_fallible(body) {
+            if fallible {
                 "__closureThrows"
             } else {
                 "__closure"
@@ -1026,6 +1051,12 @@ impl Checker<'_> {
         self.scopes = vec![BTreeMap::new()];
         self.install_generics(owner, &f.generics, f.span)?;
         self.unstable = unstable_names(&f.body);
+        self.unstable.extend(
+            f.params
+                .iter()
+                .filter(|p| p.mutable)
+                .map(|p| p.name.clone()),
+        );
         self.ret = f.return_type.clone();
         self.throws = f.throws;
         self.catch_depth = 0;
@@ -1033,7 +1064,9 @@ impl Checker<'_> {
         self.infer_return = false;
         self.refinements.clear();
         self.loops = 0;
-        self.task_scopes = 0;
+        self.task_scopes.clear();
+        self.exhaustive_matches.clear();
+        self.unhandled_error = false;
         self.valid_type(&self.ret, f.span)?;
         for p in &f.params {
             let ty = if p.name == "this" {
@@ -1058,7 +1091,7 @@ impl Checker<'_> {
             }
         }
         self.block(&f.body)?;
-        if self.ret != Type::Unit && !returns(&f.body) {
+        if self.ret != Type::Unit && !returns(&f.body, &self.exhaustive_matches) {
             return Err(err(
                 format!(
                     "function `{}` must explicitly return a value on every path",
@@ -1245,9 +1278,11 @@ impl Checker<'_> {
             StmtKind::While { condition, body } => {
                 let t = self.expr(condition, Some(&Type::named("bool")))?;
                 self.require(&Type::named("bool"), &t, condition.span)?;
+                self.refinements.push(self.refine(condition, true));
                 self.loops += 1;
                 self.block(body)?;
                 self.loops -= 1;
+                self.refinements.pop();
             }
             StmtKind::Loop(body) => {
                 self.loops += 1;
@@ -1293,11 +1328,12 @@ impl Checker<'_> {
                 self.block(body)?;
             }
             StmtKind::Scope(body) => {
-                self.task_scopes += 1;
+                self.task_scopes.push(self.catch_depth);
                 self.block(body)?;
-                self.task_scopes -= 1;
+                self.task_scopes.pop();
             }
             StmtKind::Match { value, arms } => {
+                self.exhaustive_matches.remove(&statement_key(s));
                 let ty = self.expr(value, None)?;
                 let mut covered = BTreeSet::new();
                 let mut wildcard = false;
@@ -1317,15 +1353,18 @@ impl Checker<'_> {
                         .map(|e| e.variants.iter().map(|v| v.name.clone()).collect()),
                     _ => None,
                 };
-                if !wildcard
-                    && expected
-                        .map(|vs| vs.iter().any(|v| !covered.contains(v)))
-                        .unwrap_or(false)
-                {
+                let exhaustive = wildcard
+                    || expected
+                        .as_ref()
+                        .is_some_and(|vs| vs.iter().all(|v| covered.contains(v)));
+                if !exhaustive && expected.is_some() {
                     return Err(err(
                         "non-exhaustive match; cover every variant or add _",
                         s.span,
                     ));
+                }
+                if exhaustive {
+                    self.exhaustive_matches.insert(statement_key(s));
                 }
             }
         }
@@ -1726,11 +1765,16 @@ impl Checker<'_> {
             ExprKind::Spawn(body) => {
                 let t = self.closure(&[], &Type::Infer, false, body, None, e.span)?;
                 let Type::Named(n, a) = t else { unreachable!() };
-                if n == "__closureThrows"
-                    && !self.throws
-                    && !(self.task_scopes > 0 && self.catch_depth > 0)
-                {
-                    return Err(err("owner of fallible tasks requires throws", e.span));
+                if n == "__closureThrows" {
+                    let exit_caught = self.task_scopes.last().is_some_and(|depth| *depth > 0);
+                    if !exit_caught {
+                        if !self.throws {
+                            return Err(err("owner of fallible tasks requires throws", e.span));
+                        }
+                        // A catch around spawn alone does not handle the later
+                        // group exit (or an owner without a parallel group).
+                        self.unhandled_error = true;
+                    }
                 }
                 Type::Named(
                     if n == "__closureThrows" {
@@ -2251,25 +2295,58 @@ fn arity(args: &[Argument], count: usize, span: Span) -> Result<()> {
 fn name_is(t: &Type, n: &str) -> bool {
     name(t) == n
 }
-fn returns(body: &[Stmt]) -> bool {
+fn statement_key(stmt: &Stmt) -> StatementKey {
+    stmt as *const Stmt
+}
+fn returns(body: &[Stmt], exhaustive: &BTreeSet<StatementKey>) -> bool {
     body.iter().any(|s| match &s.kind {
         StmtKind::Return(_) | StmtKind::Throw(_) => true,
         StmtKind::TryCatch {
             body, catch_body, ..
-        } => returns(body) && returns(catch_body),
+        } => returns(body, exhaustive) && returns(catch_body, exhaustive),
         StmtKind::If {
             then_body,
             else_body,
             ..
-        } => !else_body.is_empty() && returns(then_body) && returns(else_body),
-        StmtKind::Match { arms, .. } => !arms.is_empty() && arms.iter().all(|a| returns(&a.body)),
-        StmtKind::Block(b) | StmtKind::Scope(b) => returns(b),
+        } => {
+            !else_body.is_empty()
+                && returns(then_body, exhaustive)
+                && returns(else_body, exhaustive)
+        }
+        StmtKind::Match { arms, .. } => {
+            exhaustive.contains(&statement_key(s))
+                && !arms.is_empty()
+                && arms.iter().all(|a| returns(&a.body, exhaustive))
+        }
+        StmtKind::Loop(body) => !contains_loop_break(body),
+        StmtKind::Block(b) | StmtKind::Scope(b) => returns(b, exhaustive),
+        _ => false,
+    })
+}
+// Only a break targeting this loop defeats the simple non-fallthrough proof.
+// Nested loops consume their own breaks; new functions are not executed here.
+fn contains_loop_break(body: &[Stmt]) -> bool {
+    body.iter().any(|s| match &s.kind {
+        StmtKind::Break => true,
+        StmtKind::If {
+            then_body,
+            else_body,
+            ..
+        } => contains_loop_break(then_body) || contains_loop_break(else_body),
+        StmtKind::TryCatch {
+            body, catch_body, ..
+        } => contains_loop_break(body) || contains_loop_break(catch_body),
+        StmtKind::Block(body) | StmtKind::Scope(body) => contains_loop_break(body),
+        StmtKind::Match { arms, .. } => arms.iter().any(|a| contains_loop_break(&a.body)),
         _ => false,
     })
 }
 fn contains_control(body: &[Stmt]) -> bool {
     body.iter().any(|s| match &s.kind {
         StmtKind::Return(_) | StmtKind::Break | StmtKind::Continue => true,
+        StmtKind::TryCatch {
+            body, catch_body, ..
+        } => contains_control(body) || contains_control(catch_body),
         StmtKind::If {
             then_body,
             else_body,
@@ -2339,40 +2416,6 @@ fn unify(
         _ => {}
     }
     Ok(())
-}
-fn body_fallible(body: &[Stmt]) -> bool {
-    body.iter().any(|s| match &s.kind {
-        StmtKind::Throw(_) => true,
-        StmtKind::Let { value, .. } | StmtKind::Expr(value) | StmtKind::Return(Some(value)) => {
-            expr_fallible(value)
-        }
-        StmtKind::If {
-            then_body,
-            else_body,
-            ..
-        } => body_fallible(then_body) || body_fallible(else_body),
-        StmtKind::TryCatch { catch_body, .. } => body_fallible(catch_body),
-        StmtKind::While { body, .. }
-        | StmtKind::For { body, .. }
-        | StmtKind::Loop(body)
-        | StmtKind::Block(body)
-        | StmtKind::Scope(body)
-        | StmtKind::Defer(body) => body_fallible(body),
-        StmtKind::Match { arms, .. } => arms.iter().any(|a| body_fallible(&a.body)),
-        _ => false,
-    })
-}
-fn expr_fallible(e: &Expr) -> bool {
-    match &e.kind {
-        ExprKind::Try(_) => true,
-        ExprKind::Binary { left, right, .. } | ExprKind::Coalesce { left, right } => {
-            expr_fallible(left) || expr_fallible(right)
-        }
-        ExprKind::Call { callee, args, .. } => {
-            expr_fallible(callee) || args.iter().any(|a| expr_fallible(&a.value))
-        }
-        _ => false,
-    }
 }
 fn unstable_names(body: &[Stmt]) -> BTreeSet<String> {
     fn expr(e: &Expr, capture: bool, out: &mut BTreeSet<String>) {
