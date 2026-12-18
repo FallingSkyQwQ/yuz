@@ -189,8 +189,14 @@ pub enum Value {
     Float32(f32),
     Float64(f64),
     String(Rc<HeapString>),
+    List(Rc<HeapList>),
     Array(ArrayValue),
     Slice(SliceValue),
+}
+#[derive(Debug)]
+pub struct HeapList {
+    storage: RefCell<Storage>,
+    _receipt: Receipt,
 }
 #[derive(Clone, Debug)]
 pub struct ArrayValue {
@@ -258,7 +264,9 @@ impl PartialEq for Value {
             (Self::Float32(a), Self::Float32(b)) => a == b,
             (Self::Float64(a), Self::Float64(b)) => a == b,
             (Self::String(a), Self::String(b)) => a == b,
-            (Self::Array(_), Self::Array(_)) | (Self::Slice(_), Self::Slice(_)) => {
+            (Self::List(_), Self::List(_))
+            | (Self::Array(_), Self::Array(_))
+            | (Self::Slice(_), Self::Slice(_)) => {
                 let (Some((a, ai, an)), Some((b, bi, bn))) = (collection(self), collection(other))
                 else {
                     return false;
@@ -301,7 +309,7 @@ impl fmt::Display for Value {
             Self::Float32(v) => write!(f, "{v}"),
             Self::Float64(v) => write!(f, "{v}"),
             Self::String(v) => f.write_str(v),
-            Self::Array(_) | Self::Slice(_) => {
+            Self::List(_) | Self::Array(_) | Self::Slice(_) => {
                 let (storage, start, len) = collection(self).ok_or(fmt::Error)?;
                 let data = storage.try_borrow().map_err(|_| fmt::Error)?;
                 let end = start.checked_add(len).ok_or(fmt::Error)?;
@@ -380,10 +388,15 @@ fn int(raw: u64, bits: u8, signed: bool) -> Value {
         signed,
     }
 }
-fn collection(value: &Value) -> Option<(&Storage, usize, usize)> {
+fn collection(value: &Value) -> Option<(Storage, usize, usize)> {
     match value {
-        Value::Array(a) => Some((&a.storage, 0, a.storage.try_borrow().ok()?.len())),
-        Value::Slice(s) => Some((&s.storage, s.start, s.len)),
+        Value::List(list) => {
+            let storage = Rc::clone(&*list.storage.try_borrow().ok()?);
+            let len = storage.try_borrow().ok()?.len();
+            Some((storage, 0, len))
+        }
+        Value::Array(a) => Some((Rc::clone(&a.storage), 0, a.storage.try_borrow().ok()?.len())),
+        Value::Slice(s) => Some((Rc::clone(&s.storage), s.start, s.len)),
         _ => None,
     }
 }
@@ -422,6 +435,107 @@ impl Budget {
             .map_err(|_| error("collection allocation failed", span))?;
         receipt.resize(allocation_bytes(values.capacity())?, span)?;
         Ok((values, receipt))
+    }
+    fn list(&mut self, storage: Storage, span: Span) -> Result<Value, Diagnostic> {
+        let receipt = Receipt::reserve(&self.stats, size_of::<HeapList>() + RC_HEADER_BYTES, span)?;
+        Ok(Value::List(Rc::new(HeapList {
+            storage: RefCell::new(storage),
+            _receipt: receipt,
+        })))
+    }
+    fn snapshot(
+        &mut self,
+        value: &Value,
+        deep: bool,
+        depth: usize,
+        span: Span,
+    ) -> Result<Value, Diagnostic> {
+        if depth > 16 {
+            return Err(error("clone nesting limit exceeded", span));
+        }
+        let Some((storage, start, len)) = collection(value) else {
+            return self.copy(value, span);
+        };
+        let data = storage
+            .try_borrow()
+            .map_err(|_| error("collection backing is borrowed", span))?;
+        let (mut values, receipt) = self.values(len, span)?;
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| error("snapshot offset overflow", span))?;
+        for value in data
+            .get(start..end)
+            .ok_or_else(|| error("invalid snapshot backing", span))?
+        {
+            values.push(if deep {
+                self.snapshot(value, true, depth + 1, span)?
+            } else {
+                self.copy(value, span)?
+            });
+        }
+        let storage = Rc::new(HeapStorage {
+            data: RefCell::new(values),
+            _receipt: receipt,
+        });
+        if !deep {
+            return Ok(Value::Slice(SliceValue {
+                storage,
+                start: 0,
+                len,
+            }));
+        }
+        match value {
+            Value::List(_) => self.list(storage, span),
+            Value::Array(_) => Ok(Value::Array(ArrayValue { storage })),
+            Value::Slice(_) => Ok(Value::Slice(SliceValue {
+                storage,
+                start: 0,
+                len,
+            })),
+            _ => unreachable!(),
+        }
+    }
+    fn push(&mut self, list: &Rc<HeapList>, value: Value, span: Span) -> Result<(), Diagnostic> {
+        let storage = Rc::clone(
+            &*list
+                .storage
+                .try_borrow()
+                .map_err(|_| error("List header is borrowed", span))?,
+        );
+        let (len, capacity) = {
+            let data = storage
+                .try_borrow()
+                .map_err(|_| error("List backing is borrowed", span))?;
+            (data.len(), data.capacity())
+        };
+        if len >= verify::MAX_ELEMENTS {
+            return Err(error("List exceeds element limit", span));
+        }
+        if len == capacity {
+            let capacity = len.saturating_mul(2).max(1).min(verify::MAX_ELEMENTS);
+            let (mut data, receipt) = self.values(capacity, span)?;
+            data.extend(
+                storage
+                    .try_borrow()
+                    .map_err(|_| error("List backing is borrowed", span))?
+                    .iter()
+                    .cloned(),
+            );
+            data.push(value);
+            *list
+                .storage
+                .try_borrow_mut()
+                .map_err(|_| error("List header is borrowed", span))? = Rc::new(HeapStorage {
+                data: RefCell::new(data),
+                _receipt: receipt,
+            });
+        } else {
+            storage
+                .try_borrow_mut()
+                .map_err(|_| error("List backing is borrowed", span))?
+                .push(value);
+        }
+        Ok(())
     }
     // Build directly into the final String buffer (no second Rc<str> copy).
     fn string_parts(&mut self, parts: &[&str], span: Span) -> Result<Value, Diagnostic> {
@@ -550,7 +664,7 @@ pub fn execute_with_native(
     execute_inner(module, options, Some(dispatcher), MemoryStats::default())
 }
 /// Separate observability API: Options and Execution remain unchanged.
-/// Counters include VM array/string payloads, their actual buffer capacities and
+/// Counters include VM List headers and collection/string payloads, their actual buffer capacities and
 /// Rc headers, not module constants, register/frame vectors, stdout, allocator
 /// metadata or trusted native-owned allocations. Errors release partial work.
 pub fn execute_with_memory_stats(
@@ -783,6 +897,34 @@ fn execute_inner(
                     span,
                 )?;
             }
+            Op::List { dst, values } => {
+                let (mut data, receipt) = budget.values(values.len(), span)?;
+                for r in values {
+                    data.push(budget.copy(frame.get(*r, span)?, span)?);
+                }
+                let storage = Rc::new(HeapStorage {
+                    data: RefCell::new(data),
+                    _receipt: receipt,
+                });
+                let value = budget.list(storage, span)?;
+                frame.set(*dst, value, span)?;
+            }
+            Op::Push { dst, base, value } => {
+                let value = budget.copy(frame.get(*value, span)?, span)?;
+                let Value::List(list) = frame.get(*base, span)? else {
+                    return Err(error("push requires List", span));
+                };
+                budget.push(list, value, span)?;
+                frame.set(*dst, Value::Unit, span)?;
+            }
+            Op::Clone { dst, src } => {
+                let value = budget.snapshot(frame.get(*src, span)?, true, 0, span)?;
+                frame.set(*dst, value, span)?;
+            }
+            Op::Snapshot { dst, src } => {
+                let value = budget.snapshot(frame.get(*src, span)?, false, 0, span)?;
+                frame.set(*dst, value, span)?;
+            }
             Op::Index {
                 dst,
                 base,
@@ -869,7 +1011,7 @@ fn execute_inner(
                     .checked_add(start)
                     .ok_or_else(|| error("slice offset overflow", span))?;
                 let v = Value::Slice(SliceValue {
-                    storage: Rc::clone(storage),
+                    storage: Rc::clone(&storage),
                     start: slice_start,
                     len: slice_len,
                 });
@@ -961,7 +1103,8 @@ fn value_matches_type(value: &Value, ty: &ValueType) -> bool {
             };
             values.iter().all(|v| value_matches_type(v, element))
         }
-        (Value::Slice(_), ValueType::Slice { element }) => {
+        (Value::List(_), ValueType::List { element })
+        | (Value::Slice(_), ValueType::Slice { element }) => {
             let Some((storage, start, len)) = collection(value) else {
                 return false;
             };
@@ -1117,11 +1260,11 @@ fn cast(
             Ok(Value::Float32(v))
         }
         ValueType::Float { bits: 64 } => Ok(Value::Float64(numeric_f64(value, span)?)),
-        ValueType::Slice { .. } if matches!(value, Value::Array(_)) => {
+        ValueType::Slice { .. } if matches!(value, Value::Array(_) | Value::List(_)) => {
             let (storage, start, len) =
                 collection(value).ok_or_else(|| error("invalid array-to-slice cast", span))?;
             Ok(Value::Slice(SliceValue {
-                storage: Rc::clone(storage),
+                storage: Rc::clone(&storage),
                 start,
                 len,
             }))

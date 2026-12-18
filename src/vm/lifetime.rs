@@ -28,7 +28,10 @@ fn charge(work: &mut usize, amount: usize, span: Span) -> Result<(), Diagnostic>
 fn reference(ty: &ValueType) -> bool {
     matches!(
         ty,
-        ValueType::String | ValueType::Array { .. } | ValueType::Slice { .. }
+        ValueType::String
+            | ValueType::List { .. }
+            | ValueType::Array { .. }
+            | ValueType::Slice { .. }
     )
 }
 fn set(bits: &mut [u64], index: usize) {

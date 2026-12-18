@@ -59,9 +59,9 @@ pub fn lower(program: &ast::Program, entry: &str) -> Result<ir::Module> {
     let mut functions = Vec::new();
     while functions.len() < cx.pending.len() {
         let id = functions.len();
-        let source = cx.pending[id];
+        let source = cx.pending[id].clone();
         let signature = cx.signatures[id].clone();
-        functions.push(Builder::new(&mut cx, source, signature)?.build(source)?);
+        functions.push(Builder::new(&mut cx, &source, signature)?.build(&source)?);
     }
     let mut module = ir::Module {
         version: ir::FORMAT_VERSION,
@@ -81,30 +81,52 @@ struct Context<'a> {
     unsupported_names: BTreeSet<String>,
     aliases: BTreeMap<String, Vec<String>>,
     ids: BTreeMap<String, ir::FunctionId>,
-    pending: Vec<&'a ast::Function>,
+    pending: Vec<ast::Function>,
     signatures: Vec<Signature>,
 }
 impl<'a> Context<'a> {
     fn function(&mut self, name: &str, span: Span) -> Result<ir::FunctionId> {
-        if let Some(id) = self.ids.get(name) {
+        self.instance(name, &BTreeMap::new(), span)
+    }
+    fn instance(
+        &mut self,
+        name: &str,
+        bindings: &BTreeMap<String, Type>,
+        span: Span,
+    ) -> Result<ir::FunctionId> {
+        let key = if bindings.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{name}${bindings:?}")
+        };
+        if let Some(id) = self.ids.get(&key) {
             return Ok(*id);
         }
-        let f = *self
+        let declaration = *self
             .declarations
             .get(name)
             .ok_or_else(|| LowerError::invalid(format!("unknown function `{name}`"), span))?;
-        if f.throws {
+        if declaration.throws {
             return Err(LowerError::unsupported(
                 "fallible functions require the reference engine",
                 span,
             ));
         }
-        if !f.generics.is_empty() {
+        if declaration
+            .generics
+            .iter()
+            .any(|g| !bindings.contains_key(&g.name))
+        {
             return Err(LowerError::unsupported(
-                "generic functions are not supported by bytecode",
-                f.span,
+                "generic function needs concrete type arguments for bytecode",
+                declaration.span,
             ));
         }
+        if self.pending.len() >= 4096 {
+            return Err(LowerError::invalid("too many function instances", span));
+        }
+        let mut f = super::specialize::function(declaration, bindings);
+        f.name = key.clone();
         let mut params = Vec::new();
         for p in &f.params {
             if p.mutable {
@@ -116,9 +138,8 @@ impl<'a> Context<'a> {
             params.push(value_type(&p.ty, p.span)?);
         }
         let ret = value_type(&f.return_type, f.span)?;
-        let id = u32::try_from(self.pending.len())
-            .map_err(|_| LowerError::invalid("too many functions", span))?;
-        self.ids.insert(name.to_owned(), id);
+        let id = self.pending.len() as ir::FunctionId;
+        self.ids.insert(key, id);
         self.pending.push(f);
         self.signatures.push(Signature { params, ret });
         Ok(id)
@@ -135,6 +156,59 @@ impl<'a> Context<'a> {
         let name = expanded.join("::");
         name.strip_prefix("std::").unwrap_or(&name).to_owned()
     }
+}
+fn source_type(ty: &ValueType) -> Type {
+    match ty {
+        ValueType::Unit => Type::Unit,
+        ValueType::Bool => Type::named("bool"),
+        ValueType::Char => Type::named("char"),
+        ValueType::String => Type::named("string"),
+        ValueType::Int { bits, signed } => {
+            Type::named(format!("{}{bits}", if *signed { "int" } else { "uint" }))
+        }
+        ValueType::Float { bits } => Type::named(format!("float{bits}")),
+        ValueType::List { element } => Type::Named("List".into(), vec![source_type(element)]),
+        ValueType::Array { element, len } => Type::Array(Box::new(source_type(element)), *len),
+        ValueType::Slice { element } => Type::Slice(Box::new(source_type(element))),
+    }
+}
+fn infer_instance(
+    pattern: &Type,
+    actual: &ValueType,
+    names: &BTreeSet<String>,
+    bindings: &mut BTreeMap<String, Type>,
+    span: Span,
+) -> Result<()> {
+    match (pattern, actual) {
+        (Type::Named(name, args), _) if args.is_empty() && names.contains(name) => {
+            if let Some(existing) = bindings.get(name) {
+                if value_type(existing, span)? != *actual {
+                    return Err(LowerError::invalid(
+                        "conflicting generic instance types",
+                        span,
+                    ));
+                }
+            } else {
+                bindings.insert(name.clone(), source_type(actual));
+            }
+        }
+        (Type::Named(name, args), ValueType::List { element })
+            if name == "List" && args.len() == 1 =>
+        {
+            infer_instance(&args[0], element, names, bindings, span)?
+        }
+        (Type::Array(t, n), ValueType::Array { element, len }) if n == len => {
+            infer_instance(t, element, names, bindings, span)?
+        }
+        (
+            Type::Slice(t),
+            ValueType::Slice { element }
+            | ValueType::Array { element, .. }
+            | ValueType::List { element },
+        ) => infer_instance(t, element, names, bindings, span)?,
+        _ => {}
+    }
+    Ok(())
 }
 fn valid_scalar_cast(source: &ValueType, target: &ValueType) -> bool {
     (source.is_numeric() && target.is_numeric())
@@ -154,6 +228,9 @@ fn value_type(ty: &Type, span: Span) -> Result<ValueType> {
         Type::Array(t, len) => ValueType::Array {
             element: Box::new(value_type(t, span)?),
             len: *len,
+        },
+        Type::Named(n, args) if n == "List" && args.len() == 1 => ValueType::List {
+            element: Box::new(value_type(&args[0], span)?),
         },
         Type::Named(n, args) if args.is_empty() => match n.as_str() {
             "int" | "int64" => ValueType::int(),
@@ -388,8 +465,10 @@ impl<'a, 'b> Builder<'a, 'b> {
         if self.ty(src) == expected {
             return Ok(src);
         }
-        if let (ValueType::Array { element: a, .. }, ValueType::Slice { element: b }) =
-            (self.ty(src), expected)
+        if let (
+            ValueType::Array { element: a, .. } | ValueType::List { element: a },
+            ValueType::Slice { element: b },
+        ) = (self.ty(src), expected)
             && a == b
         {
             let dst = self.alloc(expected.clone(), span)?;
@@ -539,6 +618,34 @@ impl<'a, 'b> Builder<'a, 'b> {
                 self.emit(Op::Array { dst, values: regs }, span);
                 dst
             }
+            ExprKind::Vec(values) => {
+                let mut element = expected.and_then(ValueType::element).cloned();
+                let mut registers = Vec::new();
+                for value in values {
+                    let r = self.expr(value, element.as_ref())?;
+                    if element.is_none() {
+                        element = Some(self.ty(r).clone());
+                    }
+                    registers.push(r);
+                }
+                let element = element.ok_or_else(|| {
+                    LowerError::invalid("empty List needs a concrete element type", span)
+                })?;
+                let dst = self.alloc(
+                    ValueType::List {
+                        element: Box::new(element),
+                    },
+                    span,
+                )?;
+                self.emit(
+                    Op::List {
+                        dst,
+                        values: registers,
+                    },
+                    span,
+                );
+                dst
+            }
             ExprKind::Unary { op, expr } => {
                 if *op == UnaryOp::Neg
                     && let ExprKind::Int(n) = expr.kind
@@ -616,22 +723,15 @@ impl<'a, 'b> Builder<'a, 'b> {
                 type_args,
                 args,
             } => {
-                if !type_args.is_empty() {
-                    return Err(LowerError::unsupported(
-                        "explicit generic calls are not supported by bytecode",
-                        span,
-                    ));
-                }
                 if args.iter().any(|arg| arg.mutable) {
                     return Err(LowerError::unsupported(
                         "mut call arguments are not supported by bytecode",
                         span,
                     ));
                 }
-                self.call(callee, args, span)?
+                self.call(callee, type_args, args, span)?
             }
             ExprKind::Array(_)
-            | ExprKind::Vec(_)
             | ExprKind::Struct { .. }
             | ExprKind::Closure { .. }
             | ExprKind::Spawn(_)
@@ -762,9 +862,23 @@ impl<'a, 'b> Builder<'a, 'b> {
             _ => None,
         }
     }
-    fn call(&mut self, callee: &Expr, args: &[ast::Argument], span: Span) -> Result<Register> {
+    fn call(
+        &mut self,
+        callee: &Expr,
+        type_args: &[Type],
+        args: &[ast::Argument],
+        span: Span,
+    ) -> Result<Register> {
         if let Some(path) = self.call_path(callee) {
             let name = self.cx.canonical(&path);
+            if let Some(declaration) = self.cx.declarations.get(&name) {
+                if !declaration.generics.is_empty() {
+                    return self.generic_call(&name, type_args, args, span);
+                }
+            }
+            if !type_args.is_empty() {
+                return Err(LowerError::invalid("unexpected type arguments", span));
+            }
             if path.len() == 1
                 && matches!(
                     path[0].as_str(),
@@ -867,10 +981,99 @@ impl<'a, 'b> Builder<'a, 'b> {
             let base = self.receiver(base)?;
             return self.len(base, span);
         }
+        if let ExprKind::Field { base, name } = &callee.kind {
+            if name == "push" {
+                if args.len() != 1 {
+                    return Err(LowerError::invalid("push takes one argument", span));
+                }
+                let base = self.receiver(base)?;
+                let ValueType::List { element } = self.ty(base) else {
+                    return Err(LowerError::invalid("push requires List", span));
+                };
+                let element = *element.clone();
+                let value = self.expr(&args[0].value, Some(&element))?;
+                let dst = self.alloc(ValueType::Unit, span)?;
+                self.emit(Op::Push { dst, base, value }, span);
+                return Ok(dst);
+            }
+            if name == "clone" {
+                if !args.is_empty() {
+                    return Err(LowerError::invalid("clone takes no arguments", span));
+                }
+                let src = self.receiver(base)?;
+                if self.ty(src).element().is_none() {
+                    return Err(LowerError::invalid("clone requires collection", span));
+                }
+                let dst = self.alloc(self.ty(src).clone(), span)?;
+                self.emit(Op::Clone { dst, src }, span);
+                return Ok(dst);
+            }
+        }
         Err(LowerError::unsupported(
             "method/indirect calls are not supported by bytecode",
             span,
         ))
+    }
+    fn generic_call(
+        &mut self,
+        name: &str,
+        type_args: &[Type],
+        args: &[ast::Argument],
+        span: Span,
+    ) -> Result<Register> {
+        let declaration = self.cx.declarations[name].clone();
+        if args.len() != declaration.params.len()
+            || (!type_args.is_empty() && type_args.len() != declaration.generics.len())
+        {
+            return Err(LowerError::invalid(
+                "generic call argument count mismatch",
+                span,
+            ));
+        }
+        let names: BTreeSet<_> = declaration
+            .generics
+            .iter()
+            .map(|g| g.name.clone())
+            .collect();
+        let mut bindings = BTreeMap::new();
+        for (generic, t) in declaration.generics.iter().zip(type_args) {
+            let concrete = value_type(t, span)?;
+            bindings.insert(generic.name.clone(), source_type(&concrete));
+        }
+        let mut registers = Vec::new();
+        for (parameter, argument) in declaration.params.iter().zip(args) {
+            let hint = value_type(
+                &super::specialize::ty(&parameter.ty, &bindings),
+                argument.value.span,
+            )
+            .ok();
+            let register = self.expr(&argument.value, hint.as_ref())?;
+            infer_instance(
+                &parameter.ty,
+                self.ty(register),
+                &names,
+                &mut bindings,
+                span,
+            )?;
+            registers.push(register);
+        }
+        let function = self.cx.instance(name, &bindings, span)?;
+        let signature = self.cx.signatures[function as usize].clone();
+        let registers = registers
+            .into_iter()
+            .zip(&signature.params)
+            .map(|(r, ty)| self.coerce(r, Some(ty), span))
+            .collect::<Result<Vec<_>>>()?;
+        let dst = self.alloc(signature.ret, span)?;
+        self.emit(
+            Op::Call {
+                dst,
+                function,
+                args: registers,
+            },
+            span,
+        );
+        Ok(dst)
     }
     fn len(&mut self, base: Register, span: Span) -> Result<Register> {
         if self.ty(base).element().is_none() && *self.ty(base) != ValueType::String {
@@ -944,7 +1147,10 @@ impl<'a, 'b> Builder<'a, 'b> {
                 Some(reg) != keep
                     && matches!(
                         self.ty(reg),
-                        ValueType::String | ValueType::Array { .. } | ValueType::Slice { .. }
+                        ValueType::String
+                            | ValueType::List { .. }
+                            | ValueType::Array { .. }
+                            | ValueType::Slice { .. }
                     )
             })
             .collect();
@@ -1132,29 +1338,9 @@ impl<'a, 'b> Builder<'a, 'b> {
                 );
             }
             ExprKind::Index { base, index } => {
-                let ExprKind::Path(path) = &base.kind else {
-                    return Err(LowerError::unsupported(
-                        "nested indexed assignment is not supported by bytecode",
-                        target.span,
-                    ));
-                };
-                let [name] = path.as_slice() else {
-                    return Err(LowerError::invalid(
-                        "invalid index storage path",
-                        target.span,
-                    ));
-                };
-                let local = self
-                    .lookup(name)
-                    .ok_or_else(|| LowerError::invalid("unknown index storage", target.span))?;
-                if !local.mutable {
-                    return Err(LowerError::invalid(
-                        "indexed assignment needs a var binding",
-                        target.span,
-                    ));
-                }
-                let ty = self.ty(local.reg).element().cloned().ok_or_else(|| {
-                    LowerError::invalid("index storage must be array/slice", target.span)
+                let base = self.receiver(base)?;
+                let ty = self.ty(base).element().cloned().ok_or_else(|| {
+                    LowerError::invalid("index storage must be a mutable collection", target.span)
                 })?;
                 if matches!(index.kind, ExprKind::Range { .. }) {
                     return Err(LowerError::unsupported(
@@ -1169,7 +1355,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                 self.emit(
                     Op::Index {
                         dst: old,
-                        base: local.reg,
+                        base,
                         index,
                     },
                     target.span,
@@ -1180,7 +1366,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                 }
                 self.emit(
                     Op::StoreIndex {
-                        base: local.reg,
+                        base,
                         index,
                         value: src,
                     },
@@ -1269,22 +1455,29 @@ impl<'a, 'b> Builder<'a, 'b> {
             }
             self.finish_loop(next, exit);
         } else {
-            let base = self.expr(iterable, None)?;
-            let elem = match self.ty(base) {
-                ValueType::Array { element, .. } => *element.clone(),
-                ValueType::Slice { .. } => {
-                    return Err(LowerError::unsupported(
-                        "dynamic-slice foreach needs a snapshot allocation opcode",
-                        iterable.span,
-                    ));
-                }
-                _ => {
-                    return Err(LowerError::invalid(
-                        "for needs a finite range or array/slice",
-                        iterable.span,
-                    ));
-                }
-            };
+            let mut base = self.expr(iterable, None)?;
+            let elem = self.ty(base).element().cloned().ok_or_else(|| {
+                LowerError::invalid("for needs finite range or collection", iterable.span)
+            })?;
+            if matches!(
+                self.ty(base),
+                ValueType::List { .. } | ValueType::Slice { .. }
+            ) {
+                let snapshot = self.alloc(
+                    ValueType::Slice {
+                        element: Box::new(elem.clone()),
+                    },
+                    span,
+                )?;
+                self.emit(
+                    Op::Snapshot {
+                        dst: snapshot,
+                        src: base,
+                    },
+                    span,
+                );
+                base = snapshot;
+            }
             // The snapshot belongs to the iterator scope, including zero-trip
             // loops, break exits and early returns. It survives body continues.
             self.scopes.last_mut().unwrap().owned.push(base);

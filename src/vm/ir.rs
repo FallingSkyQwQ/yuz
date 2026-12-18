@@ -13,6 +13,7 @@ pub enum ValueType {
     Int { bits: u8, signed: bool },
     Float { bits: u8 },
     String,
+    List { element: Box<ValueType> },
     Array { element: Box<ValueType>, len: usize },
     Slice { element: Box<ValueType> },
 }
@@ -31,7 +32,9 @@ impl ValueType {
     }
     pub fn element(&self) -> Option<&Self> {
         match self {
-            Self::Array { element, .. } | Self::Slice { element } => Some(element),
+            Self::List { element } | Self::Array { element, .. } | Self::Slice { element } => {
+                Some(element)
+            }
             _ => None,
         }
     }
@@ -106,6 +109,23 @@ pub enum Op {
     Array {
         dst: Register,
         values: Vec<Register>,
+    },
+    List {
+        dst: Register,
+        values: Vec<Register>,
+    },
+    Push {
+        dst: Register,
+        base: Register,
+        value: Register,
+    },
+    Clone {
+        dst: Register,
+        src: Register,
+    },
+    Snapshot {
+        dst: Register,
+        src: Register,
     },
     Index {
         dst: Register,

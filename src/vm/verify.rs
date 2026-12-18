@@ -64,7 +64,9 @@ fn validate_type(ty: &ValueType, span: Span, nodes: &mut usize) -> Result<(), Di
                 }
                 todo.push((element, depth + 1));
             }
-            ValueType::Slice { element } => todo.push((element, depth + 1)),
+            ValueType::Slice { element } | ValueType::List { element } => {
+                todo.push((element, depth + 1))
+            }
             _ => {}
         }
     }
@@ -168,7 +170,7 @@ pub fn verify(module: &Module) -> Result<(), Diagnostic> {
                     "operand count",
                     instruction.span,
                 )?,
-                Op::Array { values, .. } => bound(
+                Op::Array { values, .. } | Op::List { values, .. } => bound(
                     &mut operands,
                     values.len(),
                     MAX_TOTAL,
@@ -271,7 +273,7 @@ fn validate_instruction(module: &Module, f: &Function, i: &Instruction) -> Resul
                     || (d.is_numeric() && s.is_numeric())
                     || matches!((s, d), (T::Char, T::Int { .. }) | (T::Int { .. }, T::Char))
                     || matches!((s, d),
-                (T::Array { element: a, .. }, T::Slice { element: b }) if a == b),
+                (T::Array { element: a, .. } | T::List { element: a }, T::Slice { element: b }) if a == b),
                 "unsupported cast/type mismatch",
             )
         }
@@ -314,6 +316,41 @@ fn validate_instruction(module: &Module, f: &Function, i: &Instruction) -> Resul
                 same(ty(*r)?, element)?;
             }
             Ok(())
+        }
+        Op::List { dst, values } => {
+            let T::List { element } = ty(*dst)? else {
+                return Err(err("list destination must be List", span));
+            };
+            require(
+                values.len() <= MAX_ELEMENTS,
+                "list element count exceeds limit",
+            )?;
+            for r in values {
+                same(ty(*r)?, element)?;
+            }
+            Ok(())
+        }
+        Op::Push { dst, base, value } => {
+            let T::List { element } = ty(*base)? else {
+                return Err(err("push base must be List", span));
+            };
+            same(ty(*value)?, element)?;
+            same(ty(*dst)?, &T::Unit)
+        }
+        Op::Clone { dst, src } => {
+            require(ty(*src)?.element().is_some(), "clone requires a collection")?;
+            same(ty(*dst)?, ty(*src)?)
+        }
+        Op::Snapshot { dst, src } => {
+            let element = ty(*src)?
+                .element()
+                .ok_or_else(|| err("snapshot requires a collection", span))?;
+            same(
+                ty(*dst)?,
+                &T::Slice {
+                    element: Box::new(element.clone()),
+                },
+            )
         }
         Op::Index { dst, base, index } => {
             let element = if *ty(*base)? == T::String {
@@ -416,6 +453,10 @@ pub(crate) fn destination(op: &Op) -> Option<Register> {
         | Op::Cast { dst, .. }
         | Op::Call { dst, .. }
         | Op::Array { dst, .. }
+        | Op::List { dst, .. }
+        | Op::Push { dst, .. }
+        | Op::Clone { dst, .. }
+        | Op::Snapshot { dst, .. }
         | Op::Index { dst, .. }
         | Op::Slice { dst, .. }
         | Op::Len { dst, .. }
@@ -428,7 +469,9 @@ pub(crate) fn reads(op: &Op, mut visit: impl FnMut(Register)) {
         Op::Copy { src, .. }
         | Op::Unary { src, .. }
         | Op::Cast { src, .. }
-        | Op::Return { src } => visit(*src),
+        | Op::Return { src }
+        | Op::Clone { src, .. }
+        | Op::Snapshot { src, .. } => visit(*src),
         Op::Binary { left, right, .. } => {
             visit(*left);
             visit(*right);
@@ -439,10 +482,14 @@ pub(crate) fn reads(op: &Op, mut visit: impl FnMut(Register)) {
                 visit(*r);
             }
         }
-        Op::Array { values, .. } => {
+        Op::Array { values, .. } | Op::List { values, .. } => {
             for r in values {
                 visit(*r);
             }
+        }
+        Op::Push { base, value, .. } => {
+            visit(*base);
+            visit(*value);
         }
         Op::Index { base, index, .. } => {
             visit(*base);

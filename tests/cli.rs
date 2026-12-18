@@ -186,7 +186,7 @@ fn execution_statistics_identify_vm_and_reference_fallback_without_polluting_std
     assert!(stats["steps"].as_u64().unwrap() > 0);
     std::fs::write(
         d.join("main.yuz"),
-        "func main(){const values=[7];std.io.println(values[0]);}",
+        "func main(){const value=()=>7;std.io.println(value());}",
     )
     .unwrap();
     let output = tool(&d, &["run", "main.yuz", "--stats"]);
