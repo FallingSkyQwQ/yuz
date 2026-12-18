@@ -63,11 +63,13 @@ pub fn lower(program: &ast::Program, entry: &str) -> Result<ir::Module> {
         let signature = cx.signatures[id].clone();
         functions.push(Builder::new(&mut cx, source, signature)?.build(source)?);
     }
-    Ok(ir::Module {
+    let mut module = ir::Module {
         version: ir::FORMAT_VERSION,
         entry: entry_id,
         functions,
-    })
+    };
+    super::lifetime::optimize(&mut module).map_err(LowerError::Invalid)?;
+    Ok(module)
 }
 #[derive(Clone)]
 struct Signature {
@@ -217,6 +219,7 @@ struct Builder<'a, 'b> {
     scopes: Vec<BTreeMap<String, Local>>,
     loops: Vec<Loop>,
     ret: ValueType,
+    preserve: BTreeSet<Register>,
 }
 impl<'a, 'b> Builder<'a, 'b> {
     fn new(cx: &'b mut Context<'a>, f: &ast::Function, sig: Signature) -> Result<Self> {
@@ -242,6 +245,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             scopes: vec![scope],
             loops: Vec::new(),
             ret: sig.ret,
+            preserve: (0..f.params.len() as Register).collect(),
         })
     }
     fn build(mut self, f: &ast::Function) -> Result<ir::Function> {
@@ -275,6 +279,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             registers: self.registers,
             code: self.code,
             span: f.span,
+            preserve: self.preserve.into_iter().collect(),
         })
     }
     fn alloc(&mut self, ty: ValueType, span: Span) -> Result<Register> {
@@ -800,10 +805,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             }
             let first = name.split("::").next().unwrap_or("");
             if self.cx.unsupported_names.contains(first)
-                || matches!(
-                    first,
-                    "fs" | "resource" | "task" | "List" | "Option" | "Result"
-                )
+                || matches!(first, "fs" | "resource" | "task" | "List" | "weak" | "Weak")
                 || matches!(
                     name.as_str(),
                     "clone" | "panic" | "Some" | "None" | "Ok" | "Err"
@@ -904,7 +906,15 @@ impl<'a, 'b> Builder<'a, 'b> {
             let next = self.stmt(stmt, active && falls)?;
             falls &= next;
         }
-        self.scopes.pop();
+        let locals = self.scopes.pop().unwrap();
+        for local in locals.values() {
+            if matches!(
+                self.ty(local.reg),
+                ValueType::String | ValueType::Array { .. } | ValueType::Slice { .. }
+            ) {
+                self.emit(Op::Drop { src: local.reg }, Span::default());
+            }
+        }
         Ok(falls)
     }
     fn stmt(&mut self, s: &Stmt, active: bool) -> Result<bool> {
@@ -924,6 +934,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                 let src = self.expr(value, expected.as_ref())?;
                 let reg = self.copy(src, span)?;
                 self.bind(name, reg, *mutable, span)?;
+                self.preserve.insert(reg);
             }
             StmtKind::Assign { target, op, value } => {
                 self.assign(target, *op, value, span)?;

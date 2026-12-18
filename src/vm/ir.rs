@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 pub type Register = u32;
 pub type FunctionId = u32;
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ValueType {
     Unit,
@@ -59,6 +59,9 @@ pub enum Builtin {
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Op {
+    Drop {
+        src: Register,
+    },
     Constant {
         dst: Register,
         value: Constant,
@@ -142,6 +145,8 @@ pub struct Function {
     /// Parameters occupy registers 0..params.len().
     pub registers: Vec<ValueType>,
     pub code: Vec<Instruction>,
+    #[serde(default)]
+    pub preserve: Vec<Register>,
     pub span: Span,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

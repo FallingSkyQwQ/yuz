@@ -1,0 +1,16 @@
+use std.io;
+
+func expired() Weak[List[int]] {
+    const values = [1, 2, 3];
+    return weak(values);
+}
+
+func main() {
+    var values = [1, 2, 3];
+    const link = weak(values);
+    var current = link.get();
+    if current != null {
+        io.println(current.len());
+    }
+    io.println(expired().get() == null);
+}

@@ -461,7 +461,7 @@ impl Checker<'_> {
         match t {
             Type::Named(n, a) => {
                 let arity = match n.as_str() {
-                    "List" | "Task" => Some(1),
+                    "List" | "Task" | "Weak" => Some(1),
                     "int8" | "int16" | "int32" | "int64" | "uint8" | "uint16" | "uint32"
                     | "uint64" | "int" | "float" | "float32" | "float64" | "bool" | "string"
                     | "char" | "Error" => Some(0),
@@ -482,6 +482,15 @@ impl Checker<'_> {
                 let count = arity.ok_or_else(|| err(format!("unknown type `{n}`"), s))?;
                 if a.len() != count {
                     return Err(err(format!("type `{n}` expects {count} type arguments"), s));
+                }
+                if n == "Weak"
+                    && a.len() == 1
+                    && !matches!(&a[0], Type::Slice(_) | Type::Named(_, _))
+                {
+                    return Err(err("Weak target must be a managed value", s));
+                }
+                if n == "Weak" && matches!(&a[0],Type::Named(n,_)if n!="List") {
+                    return Err(err("Weak target must be List or View", s));
                 }
                 for a in a {
                     self.valid_type(a, s)?;
@@ -1189,6 +1198,22 @@ impl Checker<'_> {
                 return self.path_call(&path, type_args, args, span);
             }
             let receiver = self.expr(base, None)?;
+            if let Type::Named(n, types) = &receiver {
+                if n == "Weak" && types.len() == 1 {
+                    match method.as_str() {
+                        "get" => {
+                            arity(args, 0, span)?;
+                            return Ok(Type::Nullable(Box::new(types[0].clone())));
+                        }
+                        "clone" => {
+                            arity(args, 0, span)?;
+                            return Ok(receiver.clone());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
             if let Some(elem) = element(&receiver) {
                 match method.as_str() {
                     "len" => {
@@ -1322,7 +1347,27 @@ impl Checker<'_> {
                 return Ok(t);
             }
         }
+
+        if let Some(f) = self.functions.get(&canonical).copied() {
+            if f.throws {
+                self.failure(span, true)?;
+            }
+            return self.arguments(f, args, 0, type_args, span);
+        }
         match canonical.as_str() {
+            "weak" => {
+                arity(args, 1, span)?;
+                let target = self.expr(&args[0].value, None)?;
+                if !(matches!(&target, Type::Slice(_))
+                    || matches!(&target,Type::Named(n,_) if matches!(n.as_str(),"List"|"__closure"|"__closureThrows")))
+                {
+                    return Err(err(
+                        "weak requires List, View, or an anonymous function",
+                        span,
+                    ));
+                }
+                return Ok(Type::Named("Weak".into(), vec![target]));
+            }
             "io::println" | "io::print" => {
                 arity(args, 1, span)?;
                 self.expr(&args[0].value, None)?;
@@ -1403,7 +1448,13 @@ impl Checker<'_> {
         }
         if path.len() == 1
             && let Ok(binding) = self.lookup(&path[0], span)
-            && let Type::Named(n, types) = binding.ty
+            && let Type::Named(n, types) = self
+                .refinements
+                .iter()
+                .rev()
+                .find_map(|r| r.get(&path[0]))
+                .cloned()
+                .unwrap_or(binding.ty)
             && matches!(n.as_str(), "__closure" | "__closureThrows")
             && !types.is_empty()
         {

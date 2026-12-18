@@ -8,8 +8,8 @@ pub(crate) const MAX_ELEMENTS: usize = 1_048_576;
 pub(crate) const MAX_STRING_BYTES: usize = 16 * 1024 * 1024;
 const MAX_FUNCTIONS: usize = 4096;
 const MAX_REGISTERS: usize = 16_384;
-const MAX_CODE: usize = 262_144;
-const MAX_TOTAL: usize = 1_048_576;
+pub(crate) const MAX_CODE: usize = 262_144;
+pub(crate) const MAX_TOTAL: usize = 1_048_576;
 const MAX_CFG_WORDS: usize = 4_194_304;
 const MAX_CFG_WORK: usize = 67_108_864;
 const MAX_TYPE_DEPTH: usize = 16;
@@ -124,6 +124,19 @@ pub fn verify(module: &Module) -> Result<(), Diagnostic> {
         if f.params.len() > f.registers.len() {
             return Err(err("parameter count exceeds register count", f.span));
         }
+        if f.preserve.len() > f.registers.len() {
+            return Err(err("preserve metadata exceeds register count", f.span));
+        }
+        let mut preserved = vec![false; f.registers.len()];
+        for &r in &f.preserve {
+            let seen = preserved
+                .get_mut(r as usize)
+                .ok_or_else(|| err(format!("preserve register {r} out of bounds"), f.span))?;
+            if *seen {
+                return Err(err("duplicate register in preserve metadata", f.span));
+            }
+            *seen = true;
+        }
         validate_type(&f.return_type, f.span, &mut nodes)?;
         for t in &f.registers {
             validate_type(t, f.span, &mut nodes)?;
@@ -202,6 +215,11 @@ fn validate_instruction(module: &Module, f: &Function, i: &Instruction) -> Resul
     };
     let target = |t: u32| require((t as usize) < f.code.len(), "branch target out of bounds");
     match &i.op {
+        // Drop is idempotent: it checks bounds, but never reads the slot.
+        Op::Drop { src } => {
+            ty(*src)?;
+            Ok(())
+        }
         Op::Constant { dst, value } => require(
             matches!(
                 (ty(*dst)?, value),
@@ -383,7 +401,7 @@ fn validate_instruction(module: &Module, f: &Function, i: &Instruction) -> Resul
     }
 }
 
-fn destination(op: &Op) -> Option<Register> {
+pub(crate) fn destination(op: &Op) -> Option<Register> {
     match op {
         Op::Constant { dst, .. }
         | Op::Copy { dst, .. }
@@ -399,7 +417,7 @@ fn destination(op: &Op) -> Option<Register> {
         _ => None,
     }
 }
-fn reads(op: &Op, mut visit: impl FnMut(Register)) {
+pub(crate) fn reads(op: &Op, mut visit: impl FnMut(Register)) {
     match op {
         Op::Copy { src, .. }
         | Op::Unary { src, .. }
@@ -441,7 +459,7 @@ fn reads(op: &Op, mut visit: impl FnMut(Register)) {
         _ => {}
     }
 }
-fn successors(f: &Function, pc: usize) -> [Option<usize>; 2] {
+pub(crate) fn successors(f: &Function, pc: usize) -> [Option<usize>; 2] {
     match f.code[pc].op {
         Op::Jump { target } => [Some(target as usize), None],
         Op::Branch {
@@ -490,6 +508,9 @@ fn initialization(f: &Function, work: &mut usize) -> Result<(), Diagnostic> {
         let mut output = state.clone();
         if let Some(r) = destination(&f.code[pc].op) {
             output[r as usize / 64] |= 1u64 << (r % 64);
+        }
+        if let Op::Drop { src } = f.code[pc].op {
+            output[src as usize / 64] &= !(1u64 << (src % 64));
         }
         for successor in successors(f, pc).into_iter().flatten() {
             if successor >= f.code.len() {

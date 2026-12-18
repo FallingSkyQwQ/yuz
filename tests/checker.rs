@@ -86,3 +86,17 @@ fn task_effect_is_checked() {
         "requires throws",
     );
 }
+#[test]
+fn weak_types_and_nullable_get_compile() {
+    let p = yuz::compile(include_str!("../examples/weak.yuz")).unwrap();
+    assert_eq!(yuz::runtime::execute(&p).unwrap().stdout, "3\ntrue\n");
+    assert!(
+        yuz::compile("func main(){const w=weak(1);}")
+            .unwrap_err()
+            .message
+            .contains("weak requires")
+    );
+    let p=yuz::compile("func main(){const f=()=>7;const w=weak(f);var current=w.get();if current!=null{assert_eq(current(),7);}}").unwrap();
+    yuz::runtime::execute(&p).unwrap();
+    assert!(yuz::compile("func f(w Weak[int]){}").is_err());
+}

@@ -18,6 +18,7 @@ fn function(registers: Vec<ValueType>, return_type: ValueType, ops: Vec<Op>) -> 
         return_type,
         registers,
         code: ops.into_iter().map(ins).collect(),
+        preserve: vec![],
         span: Span::default(),
     }
 }

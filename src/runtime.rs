@@ -3,7 +3,7 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     fmt,
-    rc::Rc,
+    rc::{Rc, Weak},
 };
 
 type Cell = Rc<RefCell<Value>>;
@@ -44,6 +44,7 @@ pub enum Value {
     },
     Function(String),
     Closure(Rc<ClosureValue>),
+    Weak(WeakValue),
     #[doc(hidden)]
     Namespace(String),
 }
@@ -87,6 +88,68 @@ pub struct ClosureValue {
     types: BTreeMap<String, Type>,
     body: Vec<Stmt>,
     environment: Rc<Environment>,
+}
+
+/// A non-owning managed reference. View references preserve their original
+/// backing and range; List references follow the shared header through growth.
+#[derive(Clone)]
+pub struct WeakValue {
+    target: WeakTarget,
+    target_type: Type,
+}
+#[derive(Clone)]
+enum WeakTarget {
+    List(Weak<RefCell<VectorState>>),
+    View {
+        storage: Weak<RefCell<Vec<Value>>>,
+        start: usize,
+        len: usize,
+    },
+    Closure(Weak<ClosureValue>),
+}
+impl WeakValue {
+    /// Upgrade without retaining the target in the weak reference itself.
+    pub fn get(&self) -> Value {
+        match &self.target {
+            WeakTarget::List(inner) => inner
+                .upgrade()
+                .map(|inner| Value::Vec(VectorValue { inner })),
+            WeakTarget::View {
+                storage,
+                start,
+                len,
+            } => storage.upgrade().map(|storage| {
+                Value::Slice(SliceValue {
+                    storage,
+                    start: *start,
+                    len: *len,
+                })
+            }),
+            WeakTarget::Closure(closure) => closure.upgrade().map(Value::Closure),
+        }
+        .unwrap_or(Value::Null)
+    }
+}
+impl PartialEq for WeakValue {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.target, &other.target) {
+            (WeakTarget::List(a), WeakTarget::List(b)) => Weak::ptr_eq(a, b),
+            (
+                WeakTarget::View {
+                    storage: a,
+                    start: x,
+                    len: n,
+                },
+                WeakTarget::View {
+                    storage: b,
+                    start: y,
+                    len: m,
+                },
+            ) => Weak::ptr_eq(a, b) && x == y && n == m,
+            (WeakTarget::Closure(a), WeakTarget::Closure(b)) => Weak::ptr_eq(a, b),
+            _ => false,
+        }
+    }
 }
 
 impl Value {
@@ -175,6 +238,7 @@ impl Value {
             Self::Variant { enum_name, .. } => enum_name,
             Self::Range { .. } => "range",
             Self::Function(_) | Self::Closure(_) => "function",
+            Self::Weak(_) => "Weak",
             Self::Namespace(_) => "namespace",
         }
     }
@@ -226,6 +290,7 @@ impl Clone for Value {
             },
             Self::Function(v) => Self::Function(v.clone()),
             Self::Closure(v) => Self::Closure(v.clone()),
+            Self::Weak(v) => Self::Weak(v.clone()),
             Self::Namespace(v) => Self::Namespace(v.clone()),
         }
     }
@@ -348,6 +413,7 @@ fn format_inner(
         }
         Value::Function(name) => write!(f, "<fn {name}>"),
         Value::Closure(_) => f.write_str("<closure>"),
+        Value::Weak(_) => f.write_str("<weak>"),
         Value::Namespace(n) => write!(f, "<namespace {n}>"),
     };
     if let Some(key) = identity {
@@ -517,6 +583,7 @@ fn equal_inner(a: &Value, b: &Value, depth: usize, seen: &mut EqualitySeen) -> b
         ) => a == x && b == y && c == z,
         (Value::Function(a), Value::Function(b)) => a == b,
         (Value::Closure(a), Value::Closure(b)) => Rc::ptr_eq(a, b),
+        (Value::Weak(a), Value::Weak(b)) => a == b,
         _ => false,
     }
 }
@@ -639,17 +706,173 @@ impl Environment {
         }
         None
     }
-    fn captures_borrow(self: &Rc<Self>) -> bool {
-        let mut env = Some(self.clone());
-        while let Some(e) = env {
-            if e.bindings.borrow().values().any(|b| b.borrowed) {
-                return true;
-            }
-            env = e.parent.clone();
-        }
-        false
-    }
 }
+enum CaptureWork<'a> {
+    Expr(&'a Expr),
+    Stmt(&'a Stmt),
+    Block(&'a [Stmt], Vec<&'a str>),
+    Enter(Vec<&'a str>),
+    Exit,
+    Bind(&'a str),
+}
+fn closure_free_variables(params: &[Parameter], body: &[Stmt]) -> BTreeSet<String> {
+    let mut scopes: Vec<BTreeSet<&str>> = vec![params.iter().map(|p| p.name.as_str()).collect()];
+    let mut free = BTreeSet::new();
+    let mut work = vec![CaptureWork::Block(body, vec![])];
+    while let Some(step) = work.pop() {
+        match step {
+            CaptureWork::Enter(names) => scopes.push(names.into_iter().collect()),
+            CaptureWork::Exit => {
+                scopes.pop();
+            }
+            CaptureWork::Bind(name) => {
+                scopes.last_mut().unwrap().insert(name);
+            }
+            CaptureWork::Block(body, names) => {
+                work.push(CaptureWork::Exit);
+                // The interpreter runs deferred bodies after this block's
+                // declarations, in LIFO order, against the completed scope.
+                work.extend(
+                    body.iter()
+                        .filter(|s| matches!(&s.kind, StmtKind::Defer(_)))
+                        .map(CaptureWork::Stmt),
+                );
+                work.extend(
+                    body.iter()
+                        .rev()
+                        .filter(|s| !matches!(&s.kind, StmtKind::Defer(_)))
+                        .map(CaptureWork::Stmt),
+                );
+                work.push(CaptureWork::Enter(names));
+            }
+            CaptureWork::Expr(expr) => {
+                use ExprKind::*;
+                match &expr.kind {
+                    Path(path) if path.len() == 1 => {
+                        let name = path[0].as_str();
+                        if !scopes.iter().rev().any(|scope| scope.contains(name)) {
+                            free.insert(name.to_owned());
+                        }
+                    }
+                    Array(values) | Vec(values) => {
+                        work.extend(values.iter().rev().map(CaptureWork::Expr));
+                    }
+                    Struct { fields, .. } => {
+                        work.extend(fields.iter().rev().map(|(_, e)| CaptureWork::Expr(e)));
+                    }
+                    Unary { expr, .. } | Try(expr) | Cast { expr, .. } => {
+                        work.push(CaptureWork::Expr(expr));
+                    }
+                    Binary { left, right, .. } | Coalesce { left, right } => {
+                        work.push(CaptureWork::Expr(right));
+                        work.push(CaptureWork::Expr(left));
+                    }
+                    Call { callee, args, .. } => {
+                        work.extend(args.iter().rev().map(|a| CaptureWork::Expr(&a.value)));
+                        work.push(CaptureWork::Expr(callee));
+                    }
+                    Field { base, .. } | SafeField { base, .. } => {
+                        work.push(CaptureWork::Expr(base));
+                    }
+                    Index { base, index } => {
+                        work.push(CaptureWork::Expr(index));
+                        work.push(CaptureWork::Expr(base));
+                    }
+                    Range { start, end, .. } => {
+                        if let Some(end) = end {
+                            work.push(CaptureWork::Expr(end));
+                        }
+                        if let Some(start) = start {
+                            work.push(CaptureWork::Expr(start));
+                        }
+                    }
+                    Closure { params, body, .. } => {
+                        // Nested lambdas also require free outer names, but their
+                        // own parameters and enclosing lambda locals shadow them.
+                        work.push(CaptureWork::Block(
+                            body,
+                            params.iter().map(|p| p.name.as_str()).collect(),
+                        ));
+                    }
+                    Spawn(body) => work.push(CaptureWork::Block(body, vec![])),
+                    Int(_) | Float(_) | Bool(_) | String(_) | Char(_) | Unit | Null | Path(_) => {}
+                }
+            }
+            CaptureWork::Stmt(stmt) => {
+                use StmtKind::*;
+                match &stmt.kind {
+                    Let { name, value, .. } => {
+                        // Initializers see the previous binding, not the new one.
+                        work.push(CaptureWork::Bind(name));
+                        work.push(CaptureWork::Expr(value));
+                    }
+                    Assign { target, value, .. } => {
+                        work.push(CaptureWork::Expr(value));
+                        work.push(CaptureWork::Expr(target));
+                    }
+                    Expr(expr) | Throw(expr) => work.push(CaptureWork::Expr(expr)),
+                    Return(expr) => {
+                        if let Some(expr) = expr {
+                            work.push(CaptureWork::Expr(expr));
+                        }
+                    }
+                    TryCatch {
+                        body,
+                        error,
+                        catch_body,
+                    } => {
+                        work.push(CaptureWork::Block(catch_body, vec![error]));
+                        work.push(CaptureWork::Block(body, vec![]));
+                    }
+                    If {
+                        condition,
+                        then_body,
+                        else_body,
+                    } => {
+                        work.push(CaptureWork::Block(else_body, vec![]));
+                        work.push(CaptureWork::Block(then_body, vec![]));
+                        work.push(CaptureWork::Expr(condition));
+                    }
+                    While { condition, body } => {
+                        work.push(CaptureWork::Block(body, vec![]));
+                        work.push(CaptureWork::Expr(condition));
+                    }
+                    For {
+                        name,
+                        iterable,
+                        body,
+                    } => {
+                        work.push(CaptureWork::Block(body, vec![name]));
+                        work.push(CaptureWork::Expr(iterable));
+                    }
+                    Loop(body) | Block(body) | Scope(body) | Defer(body) => {
+                        work.push(CaptureWork::Block(body, vec![]));
+                    }
+                    Match { value, arms } => {
+                        for arm in arms.iter().rev() {
+                            let mut names = Vec::new();
+                            let mut patterns = vec![&arm.pattern];
+                            while let Some(pattern) = patterns.pop() {
+                                match pattern {
+                                    Pattern::Binding(name) if name != "_" => {
+                                        names.push(name.as_str())
+                                    }
+                                    Pattern::Variant(_, values) => patterns.extend(values),
+                                    _ => {}
+                                }
+                            }
+                            work.push(CaptureWork::Block(&arm.body, names));
+                        }
+                        work.push(CaptureWork::Expr(value));
+                    }
+                    Break | Continue => {}
+                }
+            }
+        }
+    }
+    free
+}
+
 enum Signal {
     Error(Diagnostic),
     Throw(Value, Span),
@@ -1107,6 +1330,24 @@ impl<'a> Runtime<'a> {
                     .map(|v| self.value_type_at(v, depth + 1))
                     .unwrap_or(Type::Infer),
             )),
+            Value::Weak(weak) => Type::Named("Weak".into(), vec![weak.target_type.clone()]),
+            Value::Closure(closure) => {
+                let mut types: Vec<Type> = closure
+                    .params
+                    .iter()
+                    .map(|p| Self::substitute(&p.ty, &closure.types, 0))
+                    .collect();
+                types.push(Self::substitute(&closure.return_type, &closure.types, 0));
+                Type::Named(
+                    if closure.throws {
+                        "__closureThrows"
+                    } else {
+                        "__closure"
+                    }
+                    .into(),
+                    types,
+                )
+            }
             Value::Struct { name, fields } => {
                 let mut types = BTreeMap::new();
                 if let Some(def) = self.structs.get(name) {
@@ -1213,35 +1454,39 @@ impl<'a> Runtime<'a> {
             _ => {}
         }
     }
-    fn capture_environment(&self, env: &Rc<Environment>, span: Span) -> Eval<Rc<Environment>> {
+    fn capture_environment(
+        &self,
+        env: &Rc<Environment>,
+        names: &BTreeSet<String>,
+        span: Span,
+    ) -> Eval<Rc<Environment>> {
         let captured = Environment::new(None);
-        let mut next = Some(env.clone());
-        while let Some(current) = next {
-            for (name, binding) in current.bindings.borrow().iter() {
-                if captured.bindings.borrow().contains_key(name) {
-                    continue;
-                }
-                let binding = if binding.place.writable {
-                    binding.clone()
-                } else {
-                    Binding {
-                        place: Place {
-                            root: Rc::new(RefCell::new(self.read_place(
-                                &binding.place,
-                                span,
-                                true,
-                            )?)),
-                            projections: vec![],
-                            binding_depth: 0,
-                            writable: false,
-                            ty: binding.place.ty.clone(),
-                        },
-                        borrowed: false,
-                    }
-                };
-                captured.bindings.borrow_mut().insert(name.clone(), binding);
+        for name in names {
+            // Globals/functions/imports are resolved by Runtime, not captured.
+            let Some(binding) = env.lookup(name) else {
+                continue;
+            };
+            if binding.borrowed {
+                return Err(self.error(
+                    "closures capturing ref parameter views are not implemented (views must not escape)",
+                    span,
+                ));
             }
-            next = current.parent.clone();
+            let binding = if binding.place.writable {
+                binding
+            } else {
+                Binding {
+                    place: Place {
+                        root: Rc::new(RefCell::new(self.read_place(&binding.place, span, true)?)),
+                        projections: vec![],
+                        binding_depth: 0,
+                        writable: false,
+                        ty: binding.place.ty,
+                    },
+                    borrowed: false,
+                }
+            };
+            captured.bindings.borrow_mut().insert(name.clone(), binding);
         }
         Ok(captured)
     }
@@ -1616,16 +1861,14 @@ impl<'a> Runtime<'a> {
                 throws,
                 body,
             } => {
-                if env.captures_borrow() {
-                    return Err(self.error("closures capturing ref parameter views are not implemented (views must not escape)",e.span));
-                }
+                let names = closure_free_variables(params, body);
                 Ok(Value::Closure(Rc::new(ClosureValue {
                     params: params.clone(),
                     return_type: return_type.clone(),
                     throws: *throws,
                     types: self.current_types(),
                     body: body.clone(),
-                    environment: self.capture_environment(env, e.span)?,
+                    environment: self.capture_environment(env, &names, e.span)?,
                 })))
             }
             Spawn(_) => Err(self.error(
@@ -1776,6 +2019,7 @@ impl<'a> Runtime<'a> {
                 | "resource::readText"
                 | "len"
                 | "clone"
+                | "weak"
                 | "panic"
                 | "Error"
                 | "int"
@@ -2634,6 +2878,19 @@ impl<'a> Runtime<'a> {
                     }
                     Ok(value)
                 }
+                "Weak" => {
+                    if args.len() != 1 {
+                        return Err(self.error("Weak requires exactly one type argument", span));
+                    }
+                    let Value::Weak(mut weak) = value else {
+                        return Err(self.error("expected Weak managed reference", span));
+                    };
+                    if !Self::weak_type_compatible(&weak.target_type, &args[0]) {
+                        return Err(self.error("Weak target type mismatch", span));
+                    }
+                    weak.target_type = Self::refine_weak_type(&weak.target_type, &args[0]);
+                    Ok(Value::Weak(weak))
+                }
                 "Error" | "std::Error" => {
                     if matches!(&value, Value::Struct { name, fields } if (name == "Error" && matches!(fields.get("message"), Some(Value::String(_)))) || self.error_types.contains(name))
                     {
@@ -2645,7 +2902,7 @@ impl<'a> Runtime<'a> {
                         ))
                     }
                 }
-                "__closure" | "__throws_closure"
+                "__closure" | "__throws_closure" | "__closureThrows"
                     if matches!(value, Value::Closure(_) | Value::Function(_)) =>
                 {
                     Ok(value)
@@ -2698,6 +2955,68 @@ impl<'a> Runtime<'a> {
             },
         }
     }
+    fn make_weak(&self, value: &Value, span: Span) -> Eval<Value> {
+        let target = match value {
+            Value::Vec(v) => WeakTarget::List(Rc::downgrade(&v.inner)),
+            Value::Slice(v) => WeakTarget::View {
+                storage: Rc::downgrade(&v.storage),
+                start: v.start,
+                len: v.len,
+            },
+            Value::Closure(v) => WeakTarget::Closure(Rc::downgrade(v)),
+            _ => {
+                return Err(self.error(
+                    format!(
+                        "weak requires a managed List, View, or Closure; {} is not supported",
+                        value.type_name()
+                    ),
+                    span,
+                ));
+            }
+        };
+        Ok(Value::Weak(WeakValue {
+            target,
+            target_type: self.value_type(value),
+        }))
+    }
+    fn weak_type_compatible(actual: &Type, expected: &Type) -> bool {
+        match (actual, expected) {
+            (Type::Infer, _) | (_, Type::Infer) => true,
+            (Type::Named(a, aa), Type::Named(b, bb)) => {
+                Self::normalize_type(&Type::named(a)) == Self::normalize_type(&Type::named(b))
+                    && aa.len() == bb.len()
+                    && aa
+                        .iter()
+                        .zip(bb)
+                        .all(|(a, b)| Self::weak_type_compatible(a, b))
+            }
+            (Type::Nullable(a), Type::Nullable(b)) | (Type::Slice(a), Type::Slice(b)) => {
+                Self::weak_type_compatible(a, b)
+            }
+            (Type::Array(a, n), Type::Array(b, m)) => n == m && Self::weak_type_compatible(a, b),
+            _ => actual == expected,
+        }
+    }
+    fn refine_weak_type(actual: &Type, expected: &Type) -> Type {
+        match (actual, expected) {
+            (Type::Infer, expected) => expected.clone(),
+            (Type::Named(name, aa), Type::Named(_, bb)) => Type::Named(
+                name.clone(),
+                aa.iter()
+                    .zip(bb)
+                    .map(|(a, b)| Self::refine_weak_type(a, b))
+                    .collect(),
+            ),
+            (Type::Nullable(a), Type::Nullable(b)) => {
+                Type::Nullable(Box::new(Self::refine_weak_type(a, b)))
+            }
+            (Type::Slice(a), Type::Slice(b)) => Type::Slice(Box::new(Self::refine_weak_type(a, b))),
+            (Type::Array(a, n), Type::Array(b, _)) => {
+                Type::Array(Box::new(Self::refine_weak_type(a, b)), *n)
+            }
+            _ => actual.clone(),
+        }
+    }
     fn builtin(&mut self, name: &str, args: Vec<CallArg>, span: Span) -> Eval<Value> {
         self.no_mut(&args, span)?;
         let name = Self::builtin_name(name);
@@ -2706,6 +3025,10 @@ impl<'a> Runtime<'a> {
             | "uint64" | "float" | "float32" | "float64" | "char" => {
                 self.arity(&args, 1, span)?;
                 return self.cast(args[0].value.clone(), &Type::named(name), span);
+            }
+            "weak" => {
+                self.arity(&args, 1, span)?;
+                self.make_weak(&args[0].value, span)
             }
             "Error" => {
                 self.arity(&args, 1, span)?;
@@ -2982,6 +3305,11 @@ impl<'a> Runtime<'a> {
                     s.inner.borrow_mut().len = len - 1;
                     Ok(value)
                 }
+            }
+            "get" if matches!(v, Value::Weak(_)) => {
+                self.arity(&args, 0, span)?;
+                let Value::Weak(weak) = v else { unreachable!() };
+                Ok(weak.get())
             }
             "get" => {
                 self.arity(&args, 1, span)?;

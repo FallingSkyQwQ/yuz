@@ -1,6 +1,3 @@
-//! Verified typed bytecode execution with scalar slots and explicit call frames.
-//! Arrays copy on language transfers; slices retain shared backing. This is a
-//! bounded reference VM, not a tracing GC or a production JIT.
 use super::{ir::*, verify};
 use crate::ast::{BinaryOp, Diagnostic, Span, UnaryOp};
 use std::{cell::RefCell, fmt, mem::size_of, rc::Rc};
@@ -405,6 +402,16 @@ fn execute_inner(
         steps += 1;
         frame.pc += 1;
         match &instruction.op {
+            Op::Drop { src } => {
+                let slot = frame
+                    .registers
+                    .get_mut(*src as usize)
+                    .ok_or_else(|| error("register out of bounds", span))?;
+                // Clearing an empty slot is harmless. Rc handles are released
+                // now, not retained until frame teardown; allocation charges
+                // remain cumulative and register capacity is unchanged.
+                *slot = None;
+            }
             Op::Constant { dst, value } => {
                 let ty = &function.registers[*dst as usize];
                 let v = match (value, ty) {
