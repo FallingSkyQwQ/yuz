@@ -34,6 +34,27 @@ pub fn load_project(
     src_root: &Path,
     package_name: &str,
 ) -> Result<LoadedProject> {
+    let roots = BTreeMap::from([(
+        package_name.to_owned(),
+        crate::project::PackageRoot {
+            source_root: src_root.into(),
+            entry: PathBuf::from(source_name),
+            dependencies: BTreeSet::new(),
+        },
+    )]);
+    load_project_with_packages(source, source_name, package_name, roots)
+}
+
+pub fn load_project_with_packages(
+    source: &str,
+    source_name: &str,
+    package_name: &str,
+    mut packages: BTreeMap<String, crate::project::PackageRoot>,
+) -> Result<LoadedProject> {
+    let src_root = &packages
+        .get(package_name)
+        .ok_or("root package is not registered")?
+        .source_root;
     if !identifier(package_name) || package_name == "std" {
         return Err(format!(
             "{source_name}: error: invalid or reserved package name {package_name:?}"
@@ -55,24 +76,32 @@ pub fn load_project(
     let mut program = parser::parse(source).map_err(|e| e.render(source_name, source))?;
     let source_id = sources.add(source_name.into(), source.into())?;
     crate::sources::assign(&mut program, source_id);
-    let module = Module::new(vec![], source_name.into(), source.into(), program)?;
+    let root_id = vec![package_name.to_owned()];
+    let module = Module::new(root_id.clone(), source_name.into(), source.into(), program)?;
+    for package in packages.values_mut() {
+        package.source_root = package
+            .source_root
+            .canonicalize()
+            .map_err(|e| e.to_string())?;
+    }
     let mut loader = Loader {
         root,
         package: package_name.into(),
-        modules: BTreeMap::from([(vec![], module)]),
+        modules: BTreeMap::from([(root_id.clone(), module)]),
         files: BTreeMap::new(),
         states: BTreeMap::new(),
         stack: vec![],
         std_imports: BTreeMap::new(),
         sources,
+        packages,
     };
     // An import of the actual entry file must not silently duplicate root globals.
     if let Ok(file) = Path::new(source_name).canonicalize() {
         if file.starts_with(&loader.root) {
-            loader.files.insert(file, vec![]);
+            loader.files.insert(file, root_id.clone());
         }
     }
-    loader.visit(&vec![])?;
+    loader.visit(&root_id)?;
     loader.finish()
 }
 
@@ -95,12 +124,37 @@ struct Module {
     source: String,
     program: Program,
     symbols: BTreeMap<String, DeclKind>,
+    exported: BTreeSet<String>,
+    reexports: BTreeMap<String, UseDecl>,
 }
 impl Module {
     fn new(id: ModuleId, source_name: String, source: String, program: Program) -> Result<Self> {
         let mut symbols = BTreeMap::new();
+        let mut exported = BTreeSet::new();
+        let mut reexports = BTreeMap::new();
         for item in &program.items {
+            if let Item::Use(import) = item {
+                if import.public {
+                    if let Some(alias) = import.alias.as_ref().or_else(|| import.path.last()) {
+                        exported.insert(alias.clone());
+                        if reexports.insert(alias.clone(), import.clone()).is_some() {
+                            return Err(Diagnostic::new("duplicate re-export", import.span)
+                                .render(&source_name, &source));
+                        }
+                    }
+                }
+            }
             if let Some((name, kind, span)) = declaration(item) {
+                let public = match item {
+                    Item::Function(i) => i.public,
+                    Item::Struct(i) => i.public,
+                    Item::Enum(i) => i.public,
+                    Item::Interface(i) => i.public,
+                    _ => false,
+                };
+                if public {
+                    exported.insert(name.to_owned());
+                }
                 if symbols.insert(name.into(), kind).is_some() {
                     return Err(Diagnostic::new(
                         format!("duplicate declaration '{name}' in module"),
@@ -116,6 +170,8 @@ impl Module {
             source,
             program,
             symbols,
+            exported,
+            reexports,
         })
     }
     fn error(&self, span: Span, message: impl Into<String>) -> String {
@@ -150,46 +206,45 @@ struct Loader {
     stack: Vec<ModuleId>,
     std_imports: BTreeMap<Vec<String>, UseDecl>,
     sources: SourceMap,
+    packages: BTreeMap<String, crate::project::PackageRoot>,
 }
 impl Loader {
     fn flat(&self, id: &[String], name: &str) -> String {
-        if id.is_empty() {
+        if id.len() == 1 && id[0] == self.package {
             name.into()
         } else {
             // '$' is not a source identifier character; length-prefix every
             // segment so root names and different module paths cannot collide.
             let mut flat = String::from("$yuz$");
-            for segment in std::iter::once(self.package.as_str())
-                .chain(id.iter().map(String::as_str))
-                .chain(std::iter::once(name))
-            {
+            for segment in id.iter().map(String::as_str).chain(std::iter::once(name)) {
                 flat.push_str(&format!("{}:{segment}", segment.len()));
             }
             flat
         }
     }
     fn label(&self, id: &[String]) -> String {
-        if id.is_empty() {
-            self.package.clone()
-        } else {
-            format!("{}::{}", self.package, id.join("::"))
-        }
+        id.join("::")
     }
     fn locate(&self, path: &[String], caller: &Module, span: Span) -> Result<Located> {
-        if path.first() != Some(&self.package) {
+        let Some(package_name) = path.first() else {
+            return Err(caller.error(span, "empty package path"));
+        };
+        let Some(package) = self.packages.get(package_name) else {
+            return Err(caller.error(span, format!("undeclared package `{package_name}`")));
+        };
+        let owner = &caller.id[0];
+        if package_name != owner && !self.packages[owner].dependencies.contains(package_name) {
             return Err(caller.error(
                 span,
-                format!(
-                    "foreign package imports are not supported: {}",
-                    path.join("::")
-                ),
+                format!("package `{owner}` does not depend on `{package_name}`"),
             ));
         }
+        let root_id = vec![package_name.clone()];
         let parts = &path[1..];
         if parts.is_empty() {
             return Ok(Located {
-                id: vec![],
-                file: None,
+                id: root_id.clone(),
+                file: Some(package.entry.clone()),
                 suffix: vec![],
             });
         }
@@ -201,7 +256,7 @@ impl Loader {
         }
         // Prefer the longest existing file/directory module prefix, not the first.
         for length in (1..=parts.len()).rev() {
-            let mut base = self.root.clone();
+            let mut base = package.source_root.clone();
             for part in &parts[..length] {
                 base.push(part);
             }
@@ -229,28 +284,29 @@ impl Loader {
                         format!("cannot resolve module {}: {e}", file.display()),
                     )
                 })?;
-                if !file.starts_with(&self.root) {
+                if !file.starts_with(&package.source_root) {
                     return Err(caller.error(
                         span,
                         format!("module path escapes source root: {}", file.display()),
                     ));
                 }
                 return Ok(Located {
-                    id: parts[..length].to_vec(),
+                    id: std::iter::once(package_name.clone())
+                        .chain(parts[..length].iter().cloned())
+                        .collect(),
                     file: Some(file),
                     suffix: parts[length..].to_vec(),
                 });
             }
         }
         // Root declarations retain their names, including explicit app::main.
-        if self
-            .modules
-            .get(&vec![])
-            .is_some_and(|m| m.symbols.contains_key(&parts[0]))
+        if self.modules.get(&root_id).is_some_and(|m| {
+            m.symbols.contains_key(&parts[0]) || m.reexports.contains_key(&parts[0])
+        }) || package.entry.is_file()
         {
             return Ok(Located {
-                id: vec![],
-                file: None,
+                id: root_id,
+                file: Some(package.entry.clone()),
                 suffix: parts.to_vec(),
             });
         }
@@ -259,7 +315,7 @@ impl Loader {
             format!(
                 "module or declaration not found: {}; searched {} for .yuz/index.yuz modules",
                 path.join("::"),
-                self.root.display()
+                package.source_root.display()
             ),
         ))
     }
@@ -275,9 +331,8 @@ impl Loader {
             return Ok(());
         }
         if self.states.get(&located.id) == Some(&State::Visiting) {
-            let mut chain: Vec<_> = self.stack.iter().map(|id| self.label(id)).collect();
-            chain.push(self.label(&located.id));
-            return Err(caller.error(span, format!("module import cycle: {}", chain.join(" -> "))));
+            self.resolve(path, caller, span, true)?;
+            return Ok(());
         }
         if !self.modules.contains_key(&located.id) {
             if self.modules.len() >= MAX_MODULES {
@@ -355,13 +410,7 @@ impl Loader {
                     .entry(u.path.clone())
                     .and_modify(|old| old.public |= u.public)
                     .or_insert_with(|| u.clone());
-            } else if first == &self.package {
-                if u.public {
-                    return Err(module.error(
-                        u.span,
-                        "public own-package re-exports are not supported in this module linker",
-                    ));
-                }
+            } else if self.packages.contains_key(first) {
                 self.dependency(&u.path, &module, u.span, false)?;
             } else {
                 return Err(module.error(
@@ -400,6 +449,28 @@ impl Loader {
         span: Span,
         allow_namespace: bool,
     ) -> Result<Resolved> {
+        self.resolve_inner(path, caller, span, allow_namespace, &mut BTreeSet::new())
+    }
+    fn resolve_inner(
+        &self,
+        path: &[String],
+        caller: &Module,
+        span: Span,
+        allow_namespace: bool,
+        visited: &mut BTreeSet<Vec<String>>,
+    ) -> Result<Resolved> {
+        if visited.len() >= MAX_IMPORT_DEPTH || !visited.insert(path.to_vec()) {
+            return Err(caller.error(span, "re-export cycle or depth limit exceeded"));
+        }
+        if path.first().map(String::as_str) == Some("std") {
+            crate::stdlib::validate_import(path, span)
+                .map_err(|e| caller.error(e.span, e.message))?;
+            return Ok(Resolved {
+                path: path.to_vec(),
+                kind: None,
+                suffix: 0,
+            });
+        }
         let located = self.locate(path, caller, span)?;
         if located.suffix.is_empty() {
             if allow_namespace {
@@ -424,6 +495,20 @@ impl Loader {
             )
         })?;
         let name = &located.suffix[0];
+        if target.id[0] != caller.id[0] && !target.exported.contains(name) {
+            return Err(caller.error(
+                span,
+                format!(
+                    "declaration `{name}` is not exported by package `{}`",
+                    target.id[0]
+                ),
+            ));
+        }
+        if let Some(reexport) = target.reexports.get(name) {
+            let mut expanded = reexport.path.clone();
+            expanded.extend_from_slice(&located.suffix[1..]);
+            return self.resolve_inner(&expanded, target, reexport.span, allow_namespace, visited);
+        }
         let kind = target.symbols.get(name).copied().ok_or_else(|| {
             caller.error(
                 span,
@@ -527,7 +612,9 @@ impl<'a> Rewriter<'a> {
     }
     fn namespace_root(&self, name: &str) -> bool {
         !self.local(name)
-            && (name == self.loader.package || name == "std" || self.aliases.contains_key(name))
+            && (self.loader.packages.contains_key(name)
+                || name == "std"
+                || self.aliases.contains_key(name))
     }
     fn path(&mut self, original: &[String], span: Span, values: bool) -> Result<Resolved> {
         let Some(first) = original.first() else {
@@ -545,14 +632,16 @@ impl<'a> Rewriter<'a> {
             path.extend_from_slice(&original[1..]);
             path
         } else if self.module.symbols.contains_key(first) {
-            let mut path = vec![self.loader.package.clone()];
-            path.extend(self.module.id.clone());
+            let mut path = self.module.id.clone();
             path.extend_from_slice(original);
             path
         } else {
             original.to_vec()
         };
-        if expanded.first() == Some(&self.loader.package) {
+        if expanded
+            .first()
+            .is_some_and(|name| self.loader.packages.contains_key(name))
+        {
             if self.discover {
                 self.requests.push((expanded.clone(), span));
                 Ok(Resolved {

@@ -12,6 +12,8 @@ struct Manifest {
     package: PackageConfig,
     #[serde(default)]
     resources: BTreeMap<String, String>,
+    #[serde(default)]
+    dependencies: BTreeMap<String, yuz::project::Dependency>,
 }
 #[derive(Default, Deserialize)]
 struct PackageConfig {
@@ -256,11 +258,18 @@ fn load(input: Option<&str>) -> Result<Package, String> {
             .to_path_buf()
     };
     let package_name = manifest.package.name.as_deref().unwrap_or("app");
-    let loaded = yuz::modules::load_project(
+    let roots = yuz::project::resolve(
+        &current,
+        &source_root,
+        &entry,
+        package_name,
+        &manifest.dependencies,
+    )?;
+    let loaded = yuz::modules::load_project_with_packages(
         &source,
         &entry.display().to_string(),
-        &source_root,
         package_name,
+        roots,
     )?;
     let program = loaded.program;
     yuz::check::check(&program).map_err(|e| loaded.sources.render(&e))?;

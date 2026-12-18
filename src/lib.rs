@@ -20,3 +20,5 @@ pub mod jit;
 pub mod sources;
 
 pub mod stdlib;
+
+pub mod project;
