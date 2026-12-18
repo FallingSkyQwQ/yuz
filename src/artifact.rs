@@ -49,6 +49,15 @@ impl Package {
         }
     }
     pub fn validate(&self) -> Result<(), String> {
+        self.sources.validate_program(&self.program, &self.source)?;
+        if let Some(module) = &self.bytecode {
+            for function in &module.functions {
+                self.sources.validate_span(function.span, &self.source)?;
+                for instruction in &function.code {
+                    self.sources.validate_span(instruction.span, &self.source)?;
+                }
+            }
+        }
         match (&self.bytecode, self.version, self.representation.as_str()) {
             (None, 3, "source-ir") => {}
             (Some(module), 3, "register-bytecode") => {

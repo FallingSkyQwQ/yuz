@@ -89,3 +89,20 @@ fn invalid_format_and_program_never_replace_previous_outputs() {
         1
     );
 }
+
+#[test]
+fn forged_source_identities_and_non_utf8_boundaries_are_rejected() {
+    let mut package = package();
+    let yuz::ast::Item::Function(function) = &mut package.program.items[0] else {
+        panic!();
+    };
+    function.span.source = 99;
+    assert!(package.validate().unwrap_err().contains("source identity"));
+    let mut package = self::package();
+    package.source = "猫".into();
+    let yuz::ast::Item::Function(function) = &mut package.program.items[0] else {
+        panic!();
+    };
+    function.span = yuz::ast::Span::new(1, 2);
+    assert!(package.validate().unwrap_err().contains("source span"));
+}
