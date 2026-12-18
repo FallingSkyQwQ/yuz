@@ -897,6 +897,8 @@ struct Runtime<'a> {
     structs: BTreeMap<String, StructDef>,
     enums: BTreeMap<String, EnumDef>,
     error_types: BTreeSet<String>,
+    interfaces: BTreeMap<String, InterfaceDef>,
+    interface_implementations: Vec<(Type, Type)>,
     aliases: BTreeMap<String, String>,
     resources: &'a BTreeMap<String, Vec<u8>>,
     options: &'a ExecutionOptions,
@@ -923,6 +925,8 @@ impl<'a> Runtime<'a> {
             structs: BTreeMap::new(),
             enums: BTreeMap::new(),
             error_types: BTreeSet::new(),
+            interfaces: BTreeMap::new(),
+            interface_implementations: vec![],
             aliases: BTreeMap::new(),
             resources,
             options,
@@ -970,6 +974,10 @@ impl<'a> Runtime<'a> {
                     {
                         r.error_types.insert(target.clone());
                     }
+                    if let Some(interface) = &i.interface {
+                        r.interface_implementations
+                            .push((i.target.clone(), interface.clone()));
+                    }
                     for f in &i.methods {
                         let mut f = f.clone();
                         let mut generics = i.generics.clone();
@@ -1002,9 +1010,14 @@ impl<'a> Runtime<'a> {
                         return Err(Diagnostic::new("empty import path", u.span));
                     }
                 }
-                // Interfaces are declarations only. Dynamic interface values/casts
-                // are rejected below; ordinary struct methods dispatch by name.
-                Item::Interface(_) => {}
+                Item::Interface(i) => {
+                    if r.interfaces.insert(i.name.clone(), i.clone()).is_some() {
+                        return Err(Diagnostic::new(
+                            format!("duplicate interface `{}`", i.name),
+                            i.span,
+                        ));
+                    }
+                }
             }
         }
         Ok(r)
@@ -2907,6 +2920,43 @@ impl<'a> Runtime<'a> {
                 {
                     Ok(value)
                 }
+                _ if self.interfaces.contains_key(name) => {
+                    if args.len() != self.interfaces[name].generics.len() {
+                        return Err(self.error("interface generic argument count mismatch", span));
+                    }
+                    let actual = self.value_type(&value);
+                    let implemented =
+                        self.interface_implementations
+                            .iter()
+                            .any(|(target, interface)| {
+                                let Type::Named(target_name, _) = target else {
+                                    return false;
+                                };
+                                if value.type_name() != target_name {
+                                    return false;
+                                }
+                                let Some(def) = self.structs.get(target_name) else {
+                                    return false;
+                                };
+                                let names = def.generics.iter().map(|g| g.name.clone()).collect();
+                                let mut bindings = BTreeMap::new();
+                                Self::infer_types(target, &actual, &names, &mut bindings);
+                                let target = Self::substitute(target, &bindings, 0);
+                                let interface = Self::substitute(interface, &bindings, 0);
+                                Self::same_storage_type(&target, &actual)
+                                    && Self::same_storage_type(&interface, ty)
+                            });
+                    if implemented {
+                        // Keep the concrete value: method lookup uses its actual
+                        // struct name, while the declared binding carries the interface.
+                        Ok(value)
+                    } else {
+                        Err(self.error(
+                            format!("{} does not implement {name}", value.type_name()),
+                            span,
+                        ))
+                    }
+                }
                 _ if self.structs.contains_key(name) => {
                     let Value::Struct {
                         name: actual,
@@ -2954,6 +3004,26 @@ impl<'a> Runtime<'a> {
                 _ => Err(self.error(format!("unknown runtime type `{name}`"), span)),
             },
         }
+    }
+    fn same_storage_type(left: &Type, right: &Type) -> bool {
+        fn normalized(ty: &Type) -> Type {
+            match ty {
+                Type::Named(name, args) => Type::Named(
+                    match name.as_str() {
+                        "int" => "int64",
+                        "float" => "float64",
+                        other => other,
+                    }
+                    .into(),
+                    args.iter().map(normalized).collect(),
+                ),
+                Type::Array(t, n) => Type::Array(Box::new(normalized(t)), *n),
+                Type::Slice(t) => Type::Slice(Box::new(normalized(t))),
+                Type::Nullable(t) => Type::Nullable(Box::new(normalized(t))),
+                other => other.clone(),
+            }
+        }
+        normalized(left) == normalized(right)
     }
     fn make_weak(&self, value: &Value, span: Span) -> Eval<Value> {
         let target = match value {
