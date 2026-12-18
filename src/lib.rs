@@ -8,6 +8,7 @@ pub mod runtime;
 
 pub fn compile(source: &str) -> Result<ast::Program, ast::Diagnostic> {
     let program = parser::parse(source)?;
+    stdlib::validate_imports(&program)?;
     check::check(&program)?;
     Ok(program)
 }
@@ -17,3 +18,5 @@ pub mod vm;
 pub mod jit;
 
 pub mod sources;
+
+pub mod stdlib;

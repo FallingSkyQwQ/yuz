@@ -349,6 +349,8 @@ impl Loader {
                 ));
             }
             if first == "std" {
+                crate::stdlib::validate_import(&u.path, u.span)
+                    .map_err(|e| e.render(&module.source_name, &module.source))?;
                 self.std_imports
                     .entry(u.path.clone())
                     .and_modify(|old| old.public |= u.public)
