@@ -9,6 +9,8 @@ type StatementKey = *const Stmt;
 struct Binding {
     ty: Type,
     mutable: bool,
+    // Provenance is not part of the structural callable type. Runtime still guards unknown origins.
+    named_callable: bool,
 }
 struct Checker<'a> {
     functions: BTreeMap<String, &'a Function>,
@@ -47,6 +49,7 @@ fn name(ty: &Type) -> &str {
         Type::Unit => "()",
         Type::Infer => "_",
         Type::Nullable(_) => "nullable",
+        Type::Function(_) => "function",
     }
 }
 fn norm(ty: &Type) -> Type {
@@ -72,6 +75,7 @@ fn norm(ty: &Type) -> Type {
         Type::Slice(t) => Type::Slice(Box::new(norm(t))),
         Type::Array(t, n) => Type::Array(Box::new(norm(t)), *n),
         Type::Nullable(t) => Type::Nullable(Box::new(norm(t))),
+        Type::Function(f) => Type::Function(f.map_types(norm)),
         t => t.clone(),
     }
 }
@@ -83,15 +87,17 @@ fn compatible(a: &Type, b: &Type) -> bool {
         (Type::Nullable(e), Type::Nullable(a)) => compatible(e, a),
         (Type::Nullable(e), a) => compatible(e, a),
         (Type::Named(an, aa), Type::Named(bn, ba)) => {
-            an == bn
-                && aa.len() == ba.len()
-                && aa.iter().zip(ba).all(|(a, b)| {
-                    if matches!(an.as_str(), "__closure" | "__closureThrows") {
-                        compatible(a, b)
-                    } else {
-                        norm(a) == norm(b)
-                    }
-                })
+            an == bn && aa.len() == ba.len() && aa.iter().zip(ba).all(|(a, b)| norm(a) == norm(b))
+        }
+        (Type::Function(expected), Type::Function(actual)) => {
+            expected.params.len() == actual.params.len()
+                && expected
+                    .params
+                    .iter()
+                    .zip(&actual.params)
+                    .all(|(e, a)| e.mutable == a.mutable && norm(&e.ty) == norm(&a.ty))
+                && compatible(&expected.return_type, &actual.return_type)
+                && (expected.throws || !actual.throws)
         }
         (Type::Slice(a), Type::Slice(b)) => same_storage(a, b),
         (Type::Array(a, n), Type::Array(b, m)) => n == m && same_storage(a, b),
@@ -122,6 +128,9 @@ fn known_type(ty: &Type) -> bool {
     match ty {
         Type::Infer => false,
         Type::Named(_, args) => args.iter().all(known_type),
+        Type::Function(f) => {
+            f.params.iter().all(|p| known_type(&p.ty)) && known_type(&f.return_type)
+        }
         Type::Slice(inner) | Type::Array(inner, _) | Type::Nullable(inner) => known_type(inner),
         _ => true,
     }
@@ -164,6 +173,9 @@ fn inference_known(ty: &Type) -> bool {
     match ty {
         Type::Infer => false,
         Type::Named(n, args) => n != "__null" && args.iter().all(inference_known),
+        Type::Function(f) => {
+            f.params.iter().all(|p| inference_known(&p.ty)) && inference_known(&f.return_type)
+        }
         Type::Slice(t) | Type::Array(t, _) | Type::Nullable(t) => inference_known(t),
         _ => true,
     }
@@ -201,6 +213,14 @@ fn match_instance(
             match_instance(a, b, names, bindings)
         }
         (Type::Array(a, n), Type::Array(b, m)) => n == m && match_instance(a, b, names, bindings),
+        (Type::Function(a), Type::Function(b)) => {
+            a.throws == b.throws
+                && a.params.len() == b.params.len()
+                && a.params.iter().zip(&b.params).all(|(a, b)| {
+                    a.mutable == b.mutable && match_instance(&a.ty, &b.ty, names, bindings)
+                })
+                && match_instance(&a.return_type, &b.return_type, names, bindings)
+        }
         _ => same_storage(&pattern, &actual),
     }
 }
@@ -229,6 +249,7 @@ fn subst(t: &Type, bindings: &BTreeMap<String, Type>) -> Type {
         Type::Slice(t) => Type::Slice(Box::new(subst(t, bindings))),
         Type::Array(t, n) => Type::Array(Box::new(subst(t, bindings)), *n),
         Type::Nullable(t) => Type::Nullable(Box::new(subst(t, bindings))),
+        Type::Function(f) => Type::Function(f.map_types(|t| subst(t, bindings))),
         t => t.clone(),
     }
 }
@@ -420,9 +441,137 @@ impl Checker<'_> {
         self.valid_type(&ty, span)?;
         Ok(ty)
     }
+    fn value_function(&self, path: &[String]) -> Option<Function> {
+        let canonical = self.canonical(path);
+        if let Some(f) = self.functions.get(&canonical) {
+            return Some((*f).clone());
+        }
+        let (owner, method) = canonical.rsplit_once("::")?;
+        let key = (owner.to_owned(), method.to_owned());
+        let mut function = (*self.methods.get(&key)?).clone();
+        let implementation = self.method_owners[&key];
+        function
+            .generics
+            .splice(0..0, implementation.generics.clone());
+        if let Some(receiver) = function.params.first_mut() {
+            receiver.ty = implementation.target.clone();
+        }
+        Some(function)
+    }
+    fn named_callable(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Path(p) if p.len() == 1 => self
+                .lookup(&p[0], e.span)
+                .map(|b| b.named_callable)
+                .unwrap_or_else(|_| self.value_function(p).is_some()),
+            ExprKind::Path(p) => self.value_function(p).is_some(),
+            ExprKind::Field { .. } => field_chain(e).is_some_and(|p| {
+                if self.lookup(&p[0], e.span).is_err() {
+                    return self.value_function(&p).is_some();
+                }
+                p.len() == 2
+                    && self.lookup(&p[0], e.span).is_ok_and(|binding| {
+                        self.field_type(&binding.ty, &p[1], e.span).is_err()
+                            && self.specialize_method(&binding.ty, &p[1], e.span).is_ok()
+                    })
+            }),
+            ExprKind::Cast { expr, .. } => self.named_callable(expr),
+            _ => false,
+        }
+    }
+    fn function_value(
+        &self,
+        function: &Function,
+        expected: Option<&Type>,
+        span: Span,
+    ) -> Result<Type> {
+        let mut bindings = BTreeMap::new();
+        if !function.generics.is_empty() {
+            let Some(Type::Function(hint)) = expected.map(non_nullable) else {
+                return Err(err(
+                    "generic function value requires a function type context",
+                    span,
+                ));
+            };
+            if function.params.len() != hint.params.len() {
+                return Err(err("function parameter count mismatch", span));
+            }
+            for (p, h) in function.params.iter().zip(&hint.params) {
+                if known_type(&h.ty) {
+                    let names = function
+                        .generics
+                        .iter()
+                        .filter(|g| !bindings.contains_key(&g.name))
+                        .map(|g| g.name.clone())
+                        .collect();
+                    self.infer(&p.ty, &h.ty, &names, &mut bindings, span)?;
+                }
+            }
+            if known_type(&hint.return_type) {
+                let names = function
+                    .generics
+                    .iter()
+                    .filter(|g| !bindings.contains_key(&g.name))
+                    .map(|g| g.name.clone())
+                    .collect();
+                self.infer(
+                    &function.return_type,
+                    &hint.return_type,
+                    &names,
+                    &mut bindings,
+                    span,
+                )?;
+            }
+            self.finish_generics(&function.generics, &bindings, span)?;
+        }
+        let signature = Type::Function(FunctionType::from_function(&specialize(
+            function, &bindings,
+        )));
+        if let Some(expected) = expected.map(non_nullable) {
+            // map's unknown result is contextual inference, not a declared parameter type.
+            if let Type::Function(hint) = expected {
+                let Type::Function(actual) = &signature else {
+                    unreachable!()
+                };
+                if hint.params.len() != actual.params.len()
+                    || hint.params.iter().zip(&actual.params).any(|(h, a)| {
+                        h.mutable != a.mutable || known_type(&h.ty) && !same_storage(&h.ty, &a.ty)
+                    })
+                    || !compatible(&hint.return_type, &actual.return_type)
+                    || !hint.throws && actual.throws
+                {
+                    return Err(err(
+                        format!("expected {expected:?}, found {signature:?}"),
+                        span,
+                    ));
+                }
+            }
+        }
+        Ok(signature)
+    }
     fn needs_context(&self, expression: &Expr) -> bool {
         match &expression.kind {
             ExprKind::Null => true,
+            ExprKind::Closure { params, .. } => params.iter().any(|p| !known_type(&p.ty)),
+            ExprKind::Field { .. } => field_chain(expression).is_some_and(|p| {
+                if self.lookup(&p[0], expression.span).is_err() {
+                    return self
+                        .value_function(&p)
+                        .is_some_and(|f| !f.generics.is_empty());
+                }
+                p.len() == 2
+                    && self.lookup(&p[0], expression.span).is_ok_and(|b| {
+                        self.specialize_method(&b.ty, &p[1], expression.span)
+                            .is_ok_and(|f| !f.generics.is_empty())
+                    })
+            }),
+            ExprKind::Path(p) => {
+                self.lookup(&p[0], expression.span).is_err()
+                    && self
+                        .functions
+                        .get(&self.canonical(p))
+                        .is_some_and(|f| !f.generics.is_empty())
+            }
             ExprKind::Array(values) | ExprKind::Vec(values) => {
                 values.iter().all(|v| self.needs_context(v))
             }
@@ -891,11 +1040,25 @@ impl Checker<'_> {
         hint: Option<&Type>,
         span: Span,
     ) -> Result<Type> {
-        let hints = if let Some(Type::Named(n, a)) = hint {
-            if n == "__closure" { a.clone() } else { vec![] }
+        let hint = hint.map(non_nullable);
+        let hints = if let Some(Type::Function(f)) = hint {
+            Some(f)
         } else {
-            vec![]
+            None
         };
+        if let Some(hint) = hints {
+            if hint.params.len() != params.len() {
+                return Err(err("anonymous function parameter count mismatch", span));
+            }
+            for (p, h) in params.iter().zip(&hint.params) {
+                if p.mutable != h.mutable {
+                    return Err(err(
+                        "anonymous parameter ref mode does not match function type",
+                        p.span,
+                    ));
+                }
+            }
+        }
         let saved = (
             self.ret.clone(),
             self.throws,
@@ -909,7 +1072,9 @@ impl Checker<'_> {
             self.unstable.clone(),
         );
         self.ret = if *ret == Type::Infer {
-            hints.last().cloned().unwrap_or(Type::Infer)
+            hints
+                .map(|f| (*f.return_type).clone())
+                .unwrap_or(Type::Infer)
         } else {
             ret.clone()
         };
@@ -929,9 +1094,9 @@ impl Checker<'_> {
         for (i, p) in params.iter().enumerate() {
             let t = if p.ty == Type::Infer {
                 hints
-                    .get(i)
-                    .filter(|_| i + 1 < hints.len())
-                    .cloned()
+                    .and_then(|f| f.params.get(i))
+                    .map(|p| p.ty.clone())
+                    .filter(known_type)
                     .ok_or_else(|| err("anonymous parameter needs a type context", p.span))?
             } else {
                 self.valid_type(&p.ty, p.span)?;
@@ -941,6 +1106,7 @@ impl Checker<'_> {
             self.scopes.last_mut().unwrap().insert(
                 p.name.clone(),
                 Binding {
+                    named_callable: false,
                     ty: t,
                     mutable: true,
                 },
@@ -953,7 +1119,7 @@ impl Checker<'_> {
         if self.ret != Type::Unit && !returns(body, &self.exhaustive_matches) {
             return Err(err("anonymous function must return on every path", span));
         }
-        types.push(self.ret.clone());
+        let return_type = self.ret.clone();
         let fallible = throws || self.unhandled_error;
         self.scopes.pop();
         (
@@ -968,15 +1134,18 @@ impl Checker<'_> {
             self.unhandled_error,
             self.unstable,
         ) = saved;
-        Ok(Type::Named(
-            if fallible {
-                "__closureThrows"
-            } else {
-                "__closure"
-            }
-            .into(),
-            types,
-        ))
+        Ok(Type::Function(FunctionType {
+            params: params
+                .iter()
+                .zip(types)
+                .map(|(p, ty)| FunctionParameter {
+                    ty,
+                    mutable: p.mutable,
+                })
+                .collect(),
+            return_type: Box::new(return_type),
+            throws: fallible,
+        }))
     }
 
     fn valid_type(&self, t: &Type, s: Span) -> Result<()> {
@@ -1007,7 +1176,10 @@ impl Checker<'_> {
                 }
                 if n == "Weak"
                     && a.len() == 1
-                    && !matches!(&a[0], Type::Slice(_) | Type::Named(_, _))
+                    && !matches!(
+                        &a[0],
+                        Type::Slice(_) | Type::Named(_, _) | Type::Function(_)
+                    )
                 {
                     return Err(err("Weak target must be a managed value", s));
                 }
@@ -1037,6 +1209,12 @@ impl Checker<'_> {
                 if !self.interfaces.contains_key(n) {
                     return Err(err(format!("unknown interface `{n}`"), s));
                 }
+            }
+            Type::Function(f) => {
+                for p in &f.params {
+                    self.valid_type(&p.ty, s)?;
+                }
+                self.valid_type(&f.return_type, s)?;
             }
             Type::Unit | Type::Infer => {}
         }
@@ -1081,6 +1259,7 @@ impl Checker<'_> {
                 .insert(
                     p.name.clone(),
                     Binding {
+                        named_callable: false,
                         ty,
                         mutable: p.name != "this",
                     },
@@ -1184,6 +1363,7 @@ impl Checker<'_> {
                 for r in &mut self.refinements {
                     r.remove(name);
                 }
+                let named_callable = self.named_callable(value);
                 let frame = self.scopes.last_mut().unwrap();
                 if frame.contains_key(name) {
                     return Err(err(
@@ -1194,6 +1374,7 @@ impl Checker<'_> {
                 frame.insert(
                     name.clone(),
                     Binding {
+                        named_callable,
                         ty: inferred,
                         mutable: *mutable,
                     },
@@ -1217,6 +1398,12 @@ impl Checker<'_> {
                 }
                 if let ExprKind::Path(p) = &target.kind {
                     if p.len() == 1 {
+                        let named = self.named_callable(value);
+                        if let Some(binding) =
+                            self.scopes.iter_mut().rev().find_map(|s| s.get_mut(&p[0]))
+                        {
+                            binding.named_callable |= named;
+                        }
                         for r in &mut self.refinements {
                             r.remove(&p[0]);
                         }
@@ -1254,6 +1441,7 @@ impl Checker<'_> {
                 self.scopes.push(BTreeMap::from([(
                     error.clone(),
                     Binding {
+                        named_callable: false,
                         ty: Type::named("Error"),
                         mutable: false,
                     },
@@ -1308,7 +1496,11 @@ impl Checker<'_> {
                     })?;
                 self.scopes.push(BTreeMap::from([(
                     name.clone(),
-                    Binding { ty, mutable: false },
+                    Binding {
+                        ty,
+                        mutable: false,
+                        named_callable: false,
+                    },
                 )]));
                 self.loops += 1;
                 self.block(body)?;
@@ -1385,6 +1577,7 @@ impl Checker<'_> {
                 self.scopes.last_mut().unwrap().insert(
                     n.clone(),
                     Binding {
+                        named_callable: false,
                         ty: ty.clone(),
                         mutable: false,
                     },
@@ -1471,14 +1664,18 @@ impl Checker<'_> {
                 .cloned()
                 .unwrap_or_else(|| Type::named("__null")),
             ExprKind::Path(p) => {
-                if p.len() == 1 {
+                if p.len() == 1
+                    && let Ok(binding) = self.lookup(&p[0], e.span)
+                {
                     self.refinements
                         .iter()
                         .rev()
                         .find_map(|f| f.get(&p[0]))
                         .cloned()
-                        .unwrap_or(self.lookup(&p[0], e.span)?.ty)
-                } else if let Some(en) = self.enums.get(&p[0]) {
+                        .unwrap_or(binding.ty)
+                } else if let Some(function) = self.value_function(p) {
+                    self.function_value(&function, expected, e.span)?
+                } else if let Some(en) = self.enums.get(&p[..p.len() - 1].join("::")) {
                     if en
                         .variants
                         .iter()
@@ -1672,8 +1869,26 @@ impl Checker<'_> {
                         }
                     }
                 }
+                if let Some(path) = field_chain(e) {
+                    if self.lookup(&path[0], e.span).is_err()
+                        && let Some(f) = self.value_function(&path)
+                    {
+                        return self.function_value(&f, expected, e.span);
+                    }
+                }
                 let t = self.expr(base, None)?;
-                self.field_type(&t, field, e.span)?
+                match self.field_type(&t, field, e.span) {
+                    Ok(field_ty) => field_ty,
+                    Err(field_error) => {
+                        let Ok(mut function) = self.specialize_method(&t, field, e.span) else {
+                            return Err(field_error);
+                        };
+                        if function.params.first().is_some_and(|p| p.name == "this") {
+                            function.params.remove(0);
+                        }
+                        self.function_value(&function, expected, e.span)?
+                    }
+                }
             }
             ExprKind::Index { base, index } => {
                 let base = self.expr(base, None)?;
@@ -1764,8 +1979,8 @@ impl Checker<'_> {
             } => self.closure(params, return_type, *throws, body, expected, e.span)?,
             ExprKind::Spawn(body) => {
                 let t = self.closure(&[], &Type::Infer, false, body, None, e.span)?;
-                let Type::Named(n, a) = t else { unreachable!() };
-                if n == "__closureThrows" {
+                let Type::Function(f) = t else { unreachable!() };
+                if f.throws {
                     let exit_caught = self.task_scopes.last().is_some_and(|depth| *depth > 0);
                     if !exit_caught {
                         if !self.throws {
@@ -1777,13 +1992,8 @@ impl Checker<'_> {
                     }
                 }
                 Type::Named(
-                    if n == "__closureThrows" {
-                        "__taskThrows"
-                    } else {
-                        "Task"
-                    }
-                    .into(),
-                    vec![a.last().cloned().unwrap_or(Type::Unit)],
+                    if f.throws { "__taskThrows" } else { "Task" }.into(),
+                    vec![*f.return_type],
                 )
             }
         };
@@ -1896,33 +2106,45 @@ impl Checker<'_> {
                     }
                     "map" | "filter" => {
                         arity(args, 1, span)?;
-                        let hint = Type::Named(
-                            "__closure".into(),
-                            vec![
-                                elem.clone(),
-                                if method == "filter" {
-                                    Type::named("bool")
-                                } else {
-                                    Type::Infer
-                                },
-                            ],
-                        );
+                        if args[0].mutable {
+                            return Err(err(
+                                "map/filter does not accept ref callback arguments",
+                                span,
+                            ));
+                        }
+                        let hint = Type::Function(FunctionType {
+                            params: vec![FunctionParameter {
+                                ty: elem.clone(),
+                                mutable: false,
+                            }],
+                            return_type: Box::new(if method == "filter" {
+                                Type::named("bool")
+                            } else {
+                                Type::Infer
+                            }),
+                            throws: true,
+                        });
                         let t = self.expr(&args[0].value, Some(&hint))?;
-                        let Type::Named(n, a) = t else {
+                        let Type::Function(f) = t else {
                             return Err(err("map/filter requires a function", span));
                         };
-                        if !matches!(n.as_str(), "__closure" | "__closureThrows") || a.len() != 2 {
+                        if f.params.len() != 1 {
                             return Err(err("map/filter requires one argument", span));
                         }
-                        self.require(&elem, &a[0], span)?;
-                        if n == "__closureThrows" {
+                        if f.params[0].mutable || !same_storage(&elem, &f.params[0].ty) {
+                            return Err(err(
+                                "map/filter callback parameter type/ref mode must match element type",
+                                span,
+                            ));
+                        }
+                        if f.throws {
                             self.failure(span, true)?;
                         }
                         if method == "filter" {
-                            self.require(&Type::named("bool"), &a[1], span)?;
+                            self.require(&Type::named("bool"), &f.return_type, span)?;
                             return Ok(Type::Named("List".into(), vec![elem]));
                         }
-                        return Ok(Type::Named("List".into(), vec![a[1].clone()]));
+                        return Ok(Type::Named("List".into(), vec![*f.return_type]));
                     }
                     "clone" => {
                         arity(args, 0, span)?;
@@ -1957,6 +2179,9 @@ impl Checker<'_> {
                     return Ok(a[0].clone());
                 }
             }
+            if let Ok(field_ty) = self.field_type(&receiver, method, span) {
+                return self.callable_arguments(&field_ty, args, type_args, span);
+            }
             let f = self.specialize_method(&receiver, method, span)?;
             let has_self = f.params.first().is_some_and(|p| p.name == "this");
             if f.throws {
@@ -1967,28 +2192,50 @@ impl Checker<'_> {
         if let ExprKind::Path(p) = &callee.kind {
             return self.path_call(p, type_args, args, span);
         }
+        let callable = self.expr(callee, None)?;
+        self.callable_arguments(&callable, args, type_args, span)
+    }
+    fn callable_arguments(
+        &mut self,
+        ty: &Type,
+        args: &[Argument],
+        type_args: &[Type],
+        span: Span,
+    ) -> Result<Type> {
+        let Type::Function(signature) = ty else {
+            return Err(err("expression is not callable", span));
+        };
         if !type_args.is_empty() {
-            return Err(err("closure does not accept generic arguments", span));
+            return Err(err(
+                "function value does not accept generic arguments",
+                span,
+            ));
         }
-        let closure = self.expr(callee, None)?;
-        if let Type::Named(n, types) = closure
-            && matches!(n.as_str(), "__closure" | "__closureThrows")
-            && !types.is_empty()
-        {
-            if !type_args.is_empty() {
-                return Err(err("closure does not accept generic arguments", span));
-            }
-            arity(args, types.len() - 1, span)?;
-            for (a, t) in args.iter().zip(&types[..types.len() - 1]) {
-                let actual = self.expr(&a.value, Some(t))?;
-                self.require(t, &actual, span)?;
-            }
-            if n == "__closureThrows" {
-                self.failure(span, true)?;
-            }
-            return Ok(types.last().unwrap().clone());
+        if signature.throws {
+            self.failure(span, true)?;
         }
-        Err(err("expression is not callable", span))
+        // Reuse the same strict argument path for every callable, including ref storage invariance.
+        let function = Function {
+            name: "<callable>".into(),
+            public: false,
+            generics: vec![],
+            params: signature
+                .params
+                .iter()
+                .enumerate()
+                .map(|(i, p)| Parameter {
+                    name: format!("arg{i}"),
+                    ty: p.ty.clone(),
+                    mutable: p.mutable,
+                    span,
+                })
+                .collect(),
+            return_type: (*signature.return_type).clone(),
+            throws: signature.throws,
+            body: vec![],
+            span,
+        };
+        self.arguments(&function, args, 0, type_args, span)
     }
     fn path_call(
         &mut self,
@@ -1997,6 +2244,15 @@ impl Checker<'_> {
         args: &[Argument],
         span: Span,
     ) -> Result<Type> {
+        // A lexical value always wins, even when it is not callable.
+        if path.len() == 1 && self.lookup(&path[0], span).is_ok() {
+            let value = Expr {
+                kind: ExprKind::Path(path.to_vec()),
+                span,
+            };
+            let ty = self.expr(&value, None)?;
+            return self.callable_arguments(&ty, args, type_args, span);
+        }
         let canonical = self.canonical(path);
         if path.len() == 1 {
             let t = Type::named(&path[0]);
@@ -2051,7 +2307,8 @@ impl Checker<'_> {
                 arity(args, 1, span)?;
                 let target = self.expr(&args[0].value, None)?;
                 if !(matches!(&target, Type::Slice(_))
-                    || matches!(&target,Type::Named(n,_) if matches!(n.as_str(),"List"|"__closure"|"__closureThrows")))
+                    || matches!(&target, Type::Function(_)) && !self.named_callable(&args[0].value)
+                    || matches!(&target,Type::Named(n,_) if n == "List"))
                 {
                     return Err(err(
                         "weak requires List, View, or an anonymous function",
@@ -2161,31 +2418,6 @@ impl Checker<'_> {
                 self.failure(span, true)?;
             }
             return self.arguments(f, args, 0, type_args, span);
-        }
-        if path.len() == 1
-            && let Ok(binding) = self.lookup(&path[0], span)
-            && let Type::Named(n, types) = self
-                .refinements
-                .iter()
-                .rev()
-                .find_map(|r| r.get(&path[0]))
-                .cloned()
-                .unwrap_or(binding.ty)
-            && matches!(n.as_str(), "__closure" | "__closureThrows")
-            && !types.is_empty()
-        {
-            if !type_args.is_empty() {
-                return Err(err("closure does not accept generic arguments", span));
-            }
-            arity(args, types.len() - 1, span)?;
-            for (a, t) in args.iter().zip(&types[..types.len() - 1]) {
-                let actual = self.expr(&a.value, Some(t))?;
-                self.require(t, &actual, span)?;
-            }
-            if n == "__closureThrows" {
-                self.failure(span, true)?;
-            }
-            return Ok(types.last().unwrap().clone());
         }
         Err(err(format!("unknown function `{canonical}`"), span))
     }
@@ -2405,6 +2637,12 @@ fn unify(
             for (a, b) in a.iter().zip(b) {
                 unify(a, b, names, bindings, span)?;
             }
+        }
+        (Type::Function(a), Type::Function(b)) if a.params.len() == b.params.len() => {
+            for (a, b) in a.params.iter().zip(&b.params) {
+                unify(&a.ty, &b.ty, names, bindings, span)?;
+            }
+            unify(&a.return_type, &b.return_type, names, bindings, span)?;
         }
         (Type::Nullable(a), Type::Nullable(b)) => unify(a, b, names, bindings, span)?,
         (Type::Nullable(a), b) if name(b) != "__null" => unify(a, b, names, bindings, span)?,

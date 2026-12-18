@@ -53,10 +53,59 @@ pub enum Type {
     Infer,
     Dyn(String),
     Nullable(Box<Type>),
+    Function(FunctionType),
 }
 impl Type {
     pub fn named(name: impl Into<String>) -> Self {
         Self::Named(name.into(), vec![])
+    }
+}
+/// A callable signature, independent of its named/anonymous value identity.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FunctionType {
+    pub params: Vec<FunctionParameter>,
+    pub return_type: Box<Type>,
+    pub throws: bool,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FunctionParameter {
+    pub ty: Type,
+    pub mutable: bool,
+}
+impl FunctionType {
+    pub fn from_function(function: &Function) -> Self {
+        Self::from_parts(
+            &function.params,
+            function.return_type.clone(),
+            function.throws,
+        )
+    }
+    pub fn from_parts(params: &[Parameter], return_type: Type, throws: bool) -> Self {
+        Self {
+            params: params
+                .iter()
+                .map(|p| FunctionParameter {
+                    ty: p.ty.clone(),
+                    mutable: p.mutable,
+                })
+                .collect(),
+            return_type: Box::new(return_type),
+            throws,
+        }
+    }
+    pub fn map_types(&self, mut map: impl FnMut(&Type) -> Type) -> Self {
+        Self {
+            params: self
+                .params
+                .iter()
+                .map(|p| FunctionParameter {
+                    ty: map(&p.ty),
+                    mutable: p.mutable,
+                })
+                .collect(),
+            return_type: Box::new(map(&self.return_type)),
+            throws: self.throws,
+        }
     }
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

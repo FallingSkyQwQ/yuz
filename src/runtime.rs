@@ -43,6 +43,7 @@ pub enum Value {
         inclusive: bool,
     },
     Function(String),
+    FunctionInstance(Rc<NamedFunctionValue>),
     Closure(Rc<ClosureValue>),
     Weak(WeakValue),
     #[doc(hidden)]
@@ -80,6 +81,13 @@ pub struct SliceValue {
     storage: Storage,
     start: usize,
     len: usize,
+}
+/// An instantiated named callable is never an anonymous, weak-addressable closure.
+pub struct NamedFunctionValue {
+    name: String,
+    types: BTreeMap<String, Type>,
+    signature: FunctionType,
+    receiver: Option<CallArg>,
 }
 pub struct ClosureValue {
     params: Vec<Parameter>,
@@ -237,7 +245,7 @@ impl Value {
             Self::Struct { name, .. } => name,
             Self::Variant { enum_name, .. } => enum_name,
             Self::Range { .. } => "range",
-            Self::Function(_) | Self::Closure(_) => "function",
+            Self::Function(_) | Self::FunctionInstance(_) | Self::Closure(_) => "function",
             Self::Weak(_) => "Weak",
             Self::Namespace(_) => "namespace",
         }
@@ -289,6 +297,7 @@ impl Clone for Value {
                 inclusive: *inclusive,
             },
             Self::Function(v) => Self::Function(v.clone()),
+            Self::FunctionInstance(v) => Self::FunctionInstance(v.clone()),
             Self::Closure(v) => Self::Closure(v.clone()),
             Self::Weak(v) => Self::Weak(v.clone()),
             Self::Namespace(v) => Self::Namespace(v.clone()),
@@ -412,6 +421,7 @@ fn format_inner(
             Ok(())
         }
         Value::Function(name) => write!(f, "<fn {name}>"),
+        Value::FunctionInstance(value) => write!(f, "<fn {}>", value.name),
         Value::Closure(_) => f.write_str("<closure>"),
         Value::Weak(_) => f.write_str("<weak>"),
         Value::Namespace(n) => write!(f, "<namespace {n}>"),
@@ -569,6 +579,19 @@ fn equal_inner(a: &Value, b: &Value, depth: usize, seen: &mut EqualitySeen) -> b
             },
         ) => a == x && b == y && c == z,
         (Value::Function(a), Value::Function(b)) => a == b,
+        (Value::Function(a), Value::FunctionInstance(b))
+        | (Value::FunctionInstance(b), Value::Function(a)) => {
+            *a == b.name && b.receiver.is_none() && b.types.is_empty()
+        }
+        (Value::FunctionInstance(a), Value::FunctionInstance(b)) => {
+            a.name == b.name
+                && a.types == b.types
+                && match (&a.receiver, &b.receiver) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => values_equal(&a.value, &b.value, depth + 1),
+                    _ => false,
+                }
+        }
         (Value::Closure(a), Value::Closure(b)) => Rc::ptr_eq(a, b),
         (Value::Weak(a), Value::Weak(b)) => a == b,
         _ => false,
@@ -897,6 +920,7 @@ struct Runtime<'a> {
     block_depth: usize,
     type_depth: std::cell::Cell<usize>,
 }
+#[derive(Clone)]
 struct CallArg {
     value: Value,
     place: Option<Place>,
@@ -1336,23 +1360,48 @@ impl<'a> Runtime<'a> {
                     .unwrap_or(Type::Infer),
             )),
             Value::Weak(weak) => Type::Named("Weak".into(), vec![weak.target_type.clone()]),
-            Value::Closure(closure) => {
-                let mut types: Vec<Type> = closure
-                    .params
-                    .iter()
-                    .map(|p| Self::substitute(&p.ty, &closure.types, 0))
-                    .collect();
-                types.push(Self::substitute(&closure.return_type, &closure.types, 0));
-                Type::Named(
-                    if closure.throws {
-                        "__closureThrows"
-                    } else {
-                        "__closure"
-                    }
-                    .into(),
-                    types,
+            Value::Function(name) => {
+                if let Some(function) = self.functions.get(name) {
+                    let unknown = function
+                        .generics
+                        .iter()
+                        .map(|g| (g.name.clone(), Type::Infer))
+                        .collect();
+                    Type::Function(
+                        FunctionType::from_function(function)
+                            .map_types(|t| Self::substitute(t, &unknown, 0)),
+                    )
+                } else {
+                    Type::Infer
+                }
+            }
+            Value::FunctionInstance(instance) => {
+                let unknown = self
+                    .functions
+                    .get(&instance.name)
+                    .map(|function| {
+                        function
+                            .generics
+                            .iter()
+                            .filter(|g| !instance.types.contains_key(&g.name))
+                            .map(|g| (g.name.clone(), Type::Infer))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Type::Function(
+                    instance
+                        .signature
+                        .map_types(|t| Self::substitute(t, &unknown, 0)),
                 )
             }
+            Value::Closure(closure) => Type::Function(
+                FunctionType::from_parts(
+                    &closure.params,
+                    closure.return_type.clone(),
+                    closure.throws,
+                )
+                .map_types(|t| Self::substitute(t, &closure.types, 0)),
+            ),
             Value::Struct { name, fields } => {
                 let mut types = BTreeMap::new();
                 if let Some(def) = self.structs.get(name) {
@@ -1392,6 +1441,9 @@ impl<'a> Runtime<'a> {
                 args.iter().map(Self::normalize_type).collect(),
             ),
             Type::Nullable(t) => Type::Nullable(Box::new(Self::normalize_type(t))),
+            Type::Slice(t) => Type::Slice(Box::new(Self::normalize_type(t))),
+            Type::Array(t, n) => Type::Array(Box::new(Self::normalize_type(t)), *n),
+            Type::Function(f) => Type::Function(f.map_types(Self::normalize_type)),
             _ => ty.clone(),
         }
     }
@@ -1423,6 +1475,9 @@ impl<'a> Runtime<'a> {
             Type::Nullable(t) => Type::Nullable(Box::new(Self::substitute(t, types, depth + 1))),
             Type::Slice(t) => Type::Slice(Box::new(Self::substitute(t, types, depth + 1))),
             Type::Array(t, n) => Type::Array(Box::new(Self::substitute(t, types, depth + 1)), *n),
+            Type::Function(f) => {
+                Type::Function(f.map_types(|t| Self::substitute(t, types, depth + 1)))
+            }
             _ => ty.clone(),
         }
     }
@@ -1447,6 +1502,12 @@ impl<'a> Runtime<'a> {
                 for (arg, value) in args.iter().zip(values) {
                     Self::infer_types(arg, value, names, types);
                 }
+            }
+            (Type::Function(a), Type::Function(b)) if a.params.len() == b.params.len() => {
+                for (a, b) in a.params.iter().zip(&b.params) {
+                    Self::infer_types(&a.ty, &b.ty, names, types);
+                }
+                Self::infer_types(&a.return_type, &b.return_type, names, types);
             }
             (Type::Nullable(a), Type::Nullable(b))
             | (Type::Slice(a), Type::Slice(b))
@@ -1686,7 +1747,19 @@ impl<'a> Runtime<'a> {
             let (value, _) = self.receiver(e, env)?;
             Ok(value)
         } else {
-            self.eval(e, env)
+            let value = self.eval(e, env)?;
+            if let Some(ty) = ty {
+                let ty = self.resolve_type(ty);
+                let inner = if let Type::Nullable(inner) = &ty {
+                    &**inner
+                } else {
+                    &ty
+                };
+                if matches!(inner, Type::Function(_)) && self.concrete_type(inner) {
+                    return self.coerce(value, &ty, e.span);
+                }
+            }
+            Ok(value)
         }
     }
     fn eval(&mut self, e: &Expr, env: &Rc<Environment>) -> Eval<Value> {
@@ -1841,17 +1914,56 @@ impl<'a> Runtime<'a> {
                 args,
             } => self.call(callee, type_args, args, env, e.span),
             Field { base, name } => {
-                let v = self.eval(base, env)?;
-                match v {
-                    Value::Struct { mut fields, .. } => fields
-                        .remove(name)
-                        .ok_or_else(|| self.error(format!("unknown field `{name}`"), e.span)),
-                    Value::Namespace(n) => self.path(&[n, name.clone()], env, e.span),
-                    _ => Err(self.error(
-                        "field access requires a struct; method values are not implemented",
-                        e.span,
-                    )),
+                let (value, place) = self.receiver(base, env)?;
+                if let Value::Namespace(namespace) = &value {
+                    return self.path(&[namespace.clone(), name.clone()], env, e.span);
                 }
+                if matches!(value, Value::Null) {
+                    return Err(self.error("field access on null", e.span));
+                }
+                if let Value::Struct { fields, .. } = &value {
+                    if let Some(field) = fields.get(name) {
+                        return Ok(field.clone());
+                    }
+                }
+                let key = format!("{}::{name}", value.type_name());
+                if let Some(function) = self.functions.get(&key) {
+                    // Like anonymous captures, method values cannot extend ref parameter views.
+                    if let Some(root) = Self::expression_root(base) {
+                        if env.lookup(root).is_some_and(|b| b.borrowed) {
+                            return Err(self.error(
+                                "ref parameter views must not escape into a method value",
+                                e.span,
+                            ));
+                        }
+                    }
+                    let receiver_type = place
+                        .as_ref()
+                        .and_then(|p| p.ty.clone())
+                        .unwrap_or_else(|| self.value_type(&value));
+                    let names = function.generics.iter().map(|g| g.name.clone()).collect();
+                    let mut types = BTreeMap::new();
+                    if let Some(first) = function.params.first() {
+                        Self::infer_types(&first.ty, &receiver_type, &names, &mut types);
+                    }
+                    types.insert("Self".into(), receiver_type);
+                    let mut signature = FunctionType::from_function(function)
+                        .map_types(|t| Self::substitute(t, &types, 0));
+                    if function.params.first().is_some_and(|p| p.name == "this") {
+                        signature.params.remove(0);
+                    }
+                    return Ok(Value::FunctionInstance(Rc::new(NamedFunctionValue {
+                        name: key,
+                        types,
+                        signature,
+                        receiver: Some(CallArg {
+                            value,
+                            place,
+                            mutable: true,
+                        }),
+                    })));
+                }
+                Err(self.error(format!("unknown field or method `{name}`"), e.span))
             }
             Index { base, index } => {
                 // A range creates a view of the actual backing rather than a value
@@ -2092,6 +2204,38 @@ impl<'a> Runtime<'a> {
             .and_then(|e| e.variants.iter().find(|v| v.name == n))
             .map(|v| (en.into(), n.into(), v.payload.len()))
     }
+    fn expression_root(e: &Expr) -> Option<&str> {
+        match &e.kind {
+            ExprKind::Path(p) if p.len() == 1 => Some(&p[0]),
+            ExprKind::Field { base, .. } | ExprKind::Index { base, .. } => {
+                Self::expression_root(base)
+            }
+            _ => None,
+        }
+    }
+    fn callable_params(&self, value: &Value, span: Span) -> Vec<Parameter> {
+        match value {
+            Value::Function(name) => self
+                .functions
+                .get(name)
+                .map(|f| f.params.clone())
+                .unwrap_or_default(),
+            Value::FunctionInstance(f) => f
+                .signature
+                .params
+                .iter()
+                .enumerate()
+                .map(|(i, p)| Parameter {
+                    name: format!("arg{i}"),
+                    ty: p.ty.clone(),
+                    mutable: p.mutable,
+                    span,
+                })
+                .collect(),
+            Value::Closure(c) => c.params.clone(),
+            _ => vec![],
+        }
+    }
     fn arguments(&mut self, args: &[Argument], env: &Rc<Environment>) -> Eval<Vec<CallArg>> {
         self.arguments_expected(args, env, &[])
     }
@@ -2138,14 +2282,7 @@ impl<'a> Runtime<'a> {
             if let Value::Namespace(n) = receiver {
                 let path = format!("{n}::{name}");
                 let value = self.path(&[path], env, callee.span)?;
-                let params = match &value {
-                    Value::Function(name) => self
-                        .functions
-                        .get(name)
-                        .map(|f| f.params.clone())
-                        .unwrap_or_default(),
-                    _ => vec![],
-                };
+                let params = self.callable_params(&value, span);
                 let args = self.arguments_expected(args, env, &params)?;
                 return self.call_value_typed(value, args, type_args, span);
             }
@@ -2173,14 +2310,7 @@ impl<'a> Runtime<'a> {
                 && let Some(value) = fields.get(name)
             {
                 let value = value.clone();
-                let params = match &value {
-                    Value::Function(name) => self
-                        .functions
-                        .get(name)
-                        .map(|f| f.params.clone())
-                        .unwrap_or_default(),
-                    _ => vec![],
-                };
+                let params = self.callable_params(&value, span);
                 let args = self.arguments_expected(args, env, &params)?;
                 return self.call_value_typed(value, args, type_args, span);
             }
@@ -2188,15 +2318,7 @@ impl<'a> Runtime<'a> {
             return self.collection_method(receiver, place, name, args, span);
         }
         let value = self.eval(callee, env)?;
-        let params = match &value {
-            Value::Function(name) => self
-                .functions
-                .get(name)
-                .map(|f| f.params.clone())
-                .unwrap_or_default(),
-            Value::Closure(c) => c.params.clone(),
-            _ => vec![],
-        };
+        let params = self.callable_params(&value, span);
         let args = self.arguments_expected(args, env, &params)?;
         self.call_value_typed(value, args, type_args, span)
     }
@@ -2235,6 +2357,31 @@ impl<'a> Runtime<'a> {
                 self.arity(&args, 0, span)?;
                 self.no_mut(&args, span)?;
                 Ok(value)
+            }
+            Value::FunctionInstance(instance) => {
+                let function = self
+                    .functions
+                    .get(&instance.name)
+                    .cloned()
+                    .ok_or_else(|| self.error("named callable function is missing", span))?;
+                if !type_args.is_empty() {
+                    return Err(
+                        self.error("function value does not accept generic arguments", span)
+                    );
+                }
+                let mut arguments = Vec::new();
+                if let Some(receiver) = &instance.receiver {
+                    arguments.push(receiver.clone());
+                }
+                arguments.extend(args);
+                self.invoke_typed(
+                    &function,
+                    arguments,
+                    None,
+                    &[],
+                    instance.types.clone(),
+                    span,
+                )
             }
             Value::Closure(c) => {
                 let f = Function {
@@ -2297,7 +2444,14 @@ impl<'a> Runtime<'a> {
         }
         let names = f.generics.iter().map(|g| g.name.clone()).collect();
         for (param, arg) in f.params.iter().zip(&args) {
-            let actual_type = if param.name == "this" {
+            let actual_type = if arg.mutable && param.name != "this" {
+                arg.place
+                    .as_ref()
+                    .and_then(|p| p.ty.as_ref())
+                    .map(|ty| self.resolve_type(ty))
+                    .filter(|ty| !matches!(ty, Type::Infer))
+                    .unwrap_or_else(|| self.value_type(&arg.value))
+            } else if param.name == "this" {
                 arg.place
                     .as_ref()
                     .and_then(|p| p.ty.as_ref())
@@ -2845,6 +2999,195 @@ impl<'a> Runtime<'a> {
         }
         Ok(())
     }
+    fn concrete_type(&self, ty: &Type) -> bool {
+        match ty {
+            Type::Infer => false,
+            Type::Named(n, args) => {
+                (self.structs.contains_key(n)
+                    || self.enums.contains_key(n)
+                    || self.interfaces.contains_key(n)
+                    || matches!(
+                        n.as_str(),
+                        "int"
+                            | "int8"
+                            | "int16"
+                            | "int32"
+                            | "int64"
+                            | "uint8"
+                            | "uint16"
+                            | "uint32"
+                            | "uint64"
+                            | "float"
+                            | "float32"
+                            | "float64"
+                            | "bool"
+                            | "char"
+                            | "string"
+                            | "List"
+                            | "Weak"
+                            | "Error"
+                    ))
+                    && args.iter().all(|t| self.concrete_type(t))
+            }
+            Type::Nullable(t) | Type::Array(t, _) | Type::Slice(t) => self.concrete_type(t),
+            Type::Function(f) => {
+                f.params.iter().all(|p| self.concrete_type(&p.ty))
+                    && self.concrete_type(&f.return_type)
+            }
+            _ => true,
+        }
+    }
+    fn callable_return_compatible(expected: &Type, actual: &Type) -> bool {
+        match (expected, actual) {
+            (Type::Infer, _) | (_, Type::Infer) => true,
+            (Type::Nullable(e), Type::Nullable(a)) => Self::callable_return_compatible(e, a),
+            (Type::Nullable(e), a) => Self::callable_return_compatible(e, a),
+            (Type::Function(e), Type::Function(a)) => Self::callable_signature_compatible(e, a),
+            _ => Self::same_storage_type(expected, actual),
+        }
+    }
+    fn callable_signature_compatible(expected: &FunctionType, actual: &FunctionType) -> bool {
+        expected.params.len() == actual.params.len()
+            && expected.params.iter().zip(&actual.params).all(|(e, a)| {
+                e.mutable == a.mutable
+                    && (matches!(e.ty, Type::Infer)
+                        || matches!(a.ty, Type::Infer)
+                        || Self::same_storage_type(&e.ty, &a.ty))
+            })
+            && Self::callable_return_compatible(&expected.return_type, &actual.return_type)
+            && (expected.throws || !actual.throws)
+    }
+    fn coerce_callable(&self, value: Value, expected: &FunctionType, span: Span) -> Eval<Value> {
+        match value {
+            Value::Function(name) => {
+                let function = self
+                    .functions
+                    .get(&name)
+                    .ok_or_else(|| self.error("expected a declared callable", span))?;
+                self.instantiate_named(function, None, BTreeMap::new(), expected, span)
+            }
+            Value::FunctionInstance(instance) => {
+                let function = self
+                    .functions
+                    .get(&instance.name)
+                    .ok_or_else(|| self.error("named callable is missing", span))?;
+                if function.generics.iter().all(|g| {
+                    instance
+                        .types
+                        .get(&g.name)
+                        .is_some_and(|t| self.concrete_type(t))
+                }) && !Self::callable_signature_compatible(expected, &instance.signature)
+                {
+                    return Err(self.error("callable type mismatch", span));
+                }
+                self.instantiate_named(
+                    function,
+                    instance.receiver.clone(),
+                    instance.types.clone(),
+                    expected,
+                    span,
+                )
+            }
+            Value::Closure(closure) => {
+                if closure.params.len() != expected.params.len() {
+                    return Err(self.error("callable parameter count mismatch", span));
+                }
+                let mut params = closure.params.clone();
+                for (p, hint) in params.iter_mut().zip(&expected.params) {
+                    if p.mutable != hint.mutable {
+                        return Err(self.error("callable ref mode mismatch", span));
+                    }
+                    p.ty = Self::substitute(&p.ty, &closure.types, 0);
+                    if p.ty == Type::Infer {
+                        p.ty = hint.ty.clone();
+                    }
+                }
+                let mut ret = Self::substitute(&closure.return_type, &closure.types, 0);
+                if ret == Type::Infer {
+                    ret = (*expected.return_type).clone();
+                }
+                let signature = FunctionType::from_parts(&params, ret.clone(), closure.throws);
+                if !Self::callable_signature_compatible(expected, &signature) {
+                    return Err(self.error("callable type mismatch", span));
+                }
+                if params == closure.params && ret == closure.return_type {
+                    return Ok(Value::Closure(closure));
+                }
+                Ok(Value::Closure(Rc::new(ClosureValue {
+                    params,
+                    return_type: ret,
+                    throws: closure.throws,
+                    types: closure.types.clone(),
+                    body: closure.body.clone(),
+                    environment: closure.environment.clone(),
+                })))
+            }
+            _ => Err(self.error("expected a callable value", span)),
+        }
+    }
+    fn instantiate_named(
+        &self,
+        function: &Function,
+        receiver: Option<CallArg>,
+        mut types: BTreeMap<String, Type>,
+        expected: &FunctionType,
+        span: Span,
+    ) -> Eval<Value> {
+        let skip = usize::from(receiver.is_some());
+        if function.params.len() - skip != expected.params.len() {
+            return Err(self.error("callable parameter count mismatch", span));
+        }
+        let names = function
+            .generics
+            .iter()
+            .filter(|g| !types.contains_key(&g.name))
+            .map(|g| g.name.clone())
+            .collect();
+        for (param, hint) in function.params[skip..].iter().zip(&expected.params) {
+            Self::infer_types(&param.ty, &hint.ty, &names, &mut types);
+        }
+        // Parameters constrain identity first; covariant return context must not overwrite them.
+        let names = function
+            .generics
+            .iter()
+            .filter(|g| !types.contains_key(&g.name))
+            .map(|g| g.name.clone())
+            .collect();
+        Self::infer_types(
+            &function.return_type,
+            &expected.return_type,
+            &names,
+            &mut types,
+        );
+        if function
+            .generics
+            .iter()
+            .any(|g| !types.get(&g.name).is_some_and(|t| self.concrete_type(t)))
+        {
+            return Err(self.error(
+                "generic function value requires a concrete function type context",
+                span,
+            ));
+        }
+        let mut signature =
+            FunctionType::from_function(function).map_types(|t| Self::substitute(t, &types, 0));
+        if skip > 0 {
+            signature.params.remove(0);
+        }
+        if !Self::callable_signature_compatible(expected, &signature) {
+            return Err(self.error("callable type mismatch", span));
+        }
+        // Keep a declared context (including nullable return and effects) without losing monomorphization.
+        if self.concrete_type(&Type::Function(expected.clone())) {
+            signature = expected.clone();
+        }
+        Ok(Value::FunctionInstance(Rc::new(NamedFunctionValue {
+            name: function.name.clone(),
+            types,
+            signature,
+            receiver,
+        })))
+    }
     fn coerce(&self, value: Value, ty: &Type, span: Span) -> Eval<Value> {
         let depth = self.type_depth.get();
         if depth >= 32 || self.nesting_units() + depth >= 48 {
@@ -2859,6 +3202,7 @@ impl<'a> Runtime<'a> {
     fn coerce_inner(&self, value: Value, ty: &Type, span: Span) -> Eval<Value> {
         match ty {
             Type::Infer => Ok(value),
+            Type::Function(signature) => self.coerce_callable(value, signature, span),
             Type::Nullable(element) => {
                 if matches!(value, Value::Null) {
                     Ok(value)
@@ -2946,11 +3290,6 @@ impl<'a> Runtime<'a> {
                             span,
                         ))
                     }
-                }
-                "__closure" | "__throws_closure" | "__closureThrows"
-                    if matches!(value, Value::Closure(_) | Value::Function(_)) =>
-                {
-                    Ok(value)
                 }
                 _ if self.interfaces.contains_key(name) => {
                     if args.len() != self.interfaces[name].generics.len() {
@@ -3052,6 +3391,7 @@ impl<'a> Runtime<'a> {
                 Type::Array(t, n) => Type::Array(Box::new(normalized(t)), *n),
                 Type::Slice(t) => Type::Slice(Box::new(normalized(t))),
                 Type::Nullable(t) => Type::Nullable(Box::new(normalized(t))),
+                Type::Function(f) => Type::Function(f.map_types(normalized)),
                 other => other.clone(),
             }
         }
@@ -3092,6 +3432,9 @@ impl<'a> Runtime<'a> {
                         .zip(bb)
                         .all(|(a, b)| Self::weak_type_compatible(a, b))
             }
+            (Type::Function(actual), Type::Function(expected)) => {
+                Self::callable_signature_compatible(expected, actual)
+            }
             (Type::Nullable(a), Type::Nullable(b)) | (Type::Slice(a), Type::Slice(b)) => {
                 Self::weak_type_compatible(a, b)
             }
@@ -3109,6 +3452,23 @@ impl<'a> Runtime<'a> {
                     .map(|(a, b)| Self::refine_weak_type(a, b))
                     .collect(),
             ),
+            (Type::Function(a), Type::Function(b)) => Type::Function(FunctionType {
+                params: a
+                    .params
+                    .iter()
+                    .zip(&b.params)
+                    .map(|(a, b)| FunctionParameter {
+                        ty: Self::refine_weak_type(&a.ty, &b.ty),
+                        mutable: a.mutable,
+                    })
+                    .collect(),
+                return_type: if matches!(*b.return_type, Type::Infer) {
+                    a.return_type.clone()
+                } else {
+                    b.return_type.clone()
+                },
+                throws: b.throws,
+            }),
             (Type::Nullable(a), Type::Nullable(b)) => {
                 Type::Nullable(Box::new(Self::refine_weak_type(a, b)))
             }
@@ -3288,13 +3648,36 @@ impl<'a> Runtime<'a> {
             }
             "map" | "filter" => {
                 self.arity(&args, 1, span)?;
-                let callback = args.into_iter().next().unwrap().value;
-                if !matches!(callback, Value::Function(_) | Value::Closure(_)) {
+                let mut callback = args.into_iter().next().unwrap().value;
+                if !matches!(
+                    callback,
+                    Value::Function(_) | Value::FunctionInstance(_) | Value::Closure(_)
+                ) {
                     return Err(self.error("map/filter require a function callback", span));
                 }
                 let values = v
                     .elements()
                     .ok_or_else(|| self.error("map/filter require a List, Array, or View", span))?;
+                if let Some(element) =
+                    self.element_type(place.as_ref().and_then(|p| p.ty.as_ref()), &v)
+                {
+                    callback = self.coerce_callable(
+                        callback,
+                        &FunctionType {
+                            params: vec![FunctionParameter {
+                                ty: element,
+                                mutable: false,
+                            }],
+                            return_type: Box::new(if name == "filter" {
+                                Type::named("bool")
+                            } else {
+                                Type::Infer
+                            }),
+                            throws: true,
+                        },
+                        span,
+                    )?;
+                }
                 let mut result = Vec::new();
                 for value in values {
                     self.tick(span)?;

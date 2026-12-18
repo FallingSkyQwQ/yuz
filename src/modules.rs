@@ -712,6 +712,12 @@ impl<'a> Rewriter<'a> {
             Type::Array(element, _) | Type::Slice(element) | Type::Nullable(element) => {
                 self.ty(element, span)?
             }
+            Type::Function(signature) => {
+                for param in &mut signature.params {
+                    self.ty(&mut param.ty, span)?;
+                }
+                self.ty(&mut signature.return_type, span)?;
+            }
             Type::Unit | Type::Infer => {}
         }
         Ok(())

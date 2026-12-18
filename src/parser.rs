@@ -183,12 +183,44 @@ impl Parser {
         self.nested(Self::ty_inner)
     }
     fn ty_inner(&mut self) -> Result<Type> {
-        let mut ty = if self.eat(&K::LParen).is_some() {
-            self.expect(
-                &K::RParen,
-                "')' for unit type; tuple types are not supported",
-            )?;
-            Type::Unit
+        let mut ty = if self.eat(&K::Func).is_some() {
+            self.expect(&K::LParen, "'(' after func type")?;
+            let mut params = Vec::new();
+            if !self.at(&K::RParen) {
+                loop {
+                    let mutable = self.eat(&K::Ref).is_some();
+                    params.push(FunctionParameter {
+                        ty: self.ty()?,
+                        mutable,
+                    });
+                    if self.eat(&K::Comma).is_none() || self.at(&K::RParen) {
+                        break;
+                    }
+                }
+            }
+            self.expect(&K::RParen, "')' after function type parameters")?;
+            let return_type = if self.type_start() {
+                self.ty()?
+            } else {
+                Type::Unit
+            };
+            let throws = self.eat(&K::Throws).is_some();
+            Type::Function(FunctionType {
+                params,
+                return_type: Box::new(return_type),
+                throws,
+            })
+        } else if self.eat(&K::LParen).is_some() {
+            if self.eat(&K::RParen).is_some() {
+                Type::Unit
+            } else {
+                let inner = self.ty()?;
+                self.expect(
+                    &K::RParen,
+                    "')' after grouped type; tuple types are not supported",
+                )?;
+                inner
+            }
         } else {
             let name = self.path()?.join("::");
             if name == "_" {
@@ -233,7 +265,7 @@ impl Parser {
         Ok(ty)
     }
     fn type_start(&self) -> bool {
-        matches!(self.current().kind, K::Ident(_) | K::LParen)
+        matches!(self.current().kind, K::Ident(_) | K::LParen | K::Func)
     }
     fn parameters(&mut self, closure: bool) -> Result<Vec<Parameter>> {
         let mut params = Vec::new();

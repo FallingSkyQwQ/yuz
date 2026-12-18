@@ -264,7 +264,9 @@ fn generic_identity_struct_fields_and_contextual_map_filter() {
     "#);
     rejects(
         "func main(){const xs=[1].filter(x=>1);}",
-        "must return bool",
+        // The callable context now validates its declared bool return before
+        // the collection receives a callback result.
+        "expected bool",
     );
 }
 
