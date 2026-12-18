@@ -214,7 +214,10 @@ fn importing_a_dependency_preserves_its_source_diagnostics() {
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains(&format!("{}:2:", lib.join("src/index.yuz").display())),
+        stderr.contains(&format!(
+            "{}:2:",
+            lib.join("src/index.yuz").canonicalize().unwrap().display()
+        )),
         "{stderr}"
     );
 }
