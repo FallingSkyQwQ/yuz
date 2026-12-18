@@ -1,0 +1,611 @@
+use ast::{BinaryOp as B, Span, UnaryOp};
+use vm::ir::*;
+use yuz::{ast, vm};
+
+use yuz::jit::emit as emitter;
+
+fn function(
+    params: Vec<ValueType>,
+    registers: Vec<ValueType>,
+    ret: ValueType,
+    ops: Vec<Op>,
+) -> Function {
+    let preserve = (0..params.len() as Register).collect();
+    Function {
+        name: "untrusted.name\n@not_a_symbol".into(),
+        params: params
+            .into_iter()
+            .map(|ty| Parameter { ty, mutable: false })
+            .collect(),
+        registers,
+        return_type: ret,
+        preserve,
+        span: Span::default(),
+        code: ops
+            .into_iter()
+            .map(|op| Instruction {
+                op,
+                span: Span::new(1, 2),
+            })
+            .collect(),
+    }
+}
+fn unit_function() -> Function {
+    function(
+        vec![],
+        vec![ValueType::Unit],
+        ValueType::Unit,
+        vec![
+            Op::Constant {
+                dst: 0,
+                value: Constant::Unit,
+            },
+            Op::Return { src: 0 },
+        ],
+    )
+}
+fn module(functions: Vec<Function>) -> Module {
+    Module {
+        version: FORMAT_VERSION,
+        entry: 0,
+        functions,
+    }
+}
+fn int(bits: u8, signed: bool) -> ValueType {
+    ValueType::Int { bits, signed }
+}
+fn kernel(ir: &str, id: usize) -> &str {
+    ir.split(&format!("define i32 @yuz_kernel_{id}("))
+        .nth(1)
+        .unwrap()
+        .split("}\n")
+        .next()
+        .unwrap()
+}
+fn conversion(source: ValueType, target: ValueType) -> Function {
+    function(
+        vec![source.clone()],
+        vec![source, target.clone()],
+        target,
+        vec![Op::Cast { dst: 1, src: 0 }, Op::Return { src: 1 }],
+    )
+}
+
+#[test]
+fn scalar_abi_charges_every_pc_and_guards_wrapping_division_and_loops() {
+    let mut functions = vec![unit_function()];
+    for bits in [8, 16, 32, 64] {
+        for signed in [true, false] {
+            let t = int(bits, signed);
+            functions.push(function(
+                vec![t.clone(), t.clone()],
+                vec![
+                    t.clone(),
+                    t.clone(),
+                    t.clone(),
+                    t.clone(),
+                    t.clone(),
+                    ValueType::Bool,
+                    ValueType::Unit,
+                    t.clone(),
+                    t.clone(),
+                ],
+                t,
+                vec![
+                    Op::Binary {
+                        dst: 2,
+                        op: B::Div,
+                        left: 0,
+                        right: 1,
+                    },
+                    Op::Binary {
+                        dst: 3,
+                        op: B::Rem,
+                        left: 0,
+                        right: 1,
+                    },
+                    Op::Binary {
+                        dst: 4,
+                        op: B::Shr,
+                        left: 0,
+                        right: 1,
+                    },
+                    Op::Constant {
+                        dst: 7,
+                        value: Constant::Int(0),
+                    },
+                    Op::Constant {
+                        dst: 8,
+                        value: Constant::Int(1),
+                    },
+                    Op::Binary {
+                        dst: 5,
+                        op: B::Lt,
+                        left: 7,
+                        right: 1,
+                    },
+                    Op::Branch {
+                        condition: 5,
+                        if_true: 7,
+                        if_false: 11,
+                    },
+                    Op::Binary {
+                        dst: 7,
+                        op: B::Add,
+                        left: 7,
+                        right: 8,
+                    },
+                    Op::Drop { src: 6 },
+                    Op::Jump { target: 5 },
+                    Op::Constant {
+                        dst: 6,
+                        value: Constant::Unit,
+                    },
+                    Op::Builtin {
+                        dst: 2,
+                        builtin: Builtin::Abs,
+                        args: vec![2],
+                    },
+                    Op::Return { src: 2 },
+                ],
+            ));
+        }
+    }
+    let m = module(functions);
+    let emission = emitter::emit(&m).unwrap();
+    assert_eq!(emission.functions, (0..9).collect::<Vec<_>>());
+    assert!(!emission.ir.contains("untrusted") && !emission.ir.contains("not_a_symbol"));
+    assert!(
+        emission
+            .ir
+            .contains("ptr noalias readonly %args, ptr noalias %out, ptr noalias %budget")
+    );
+    for (id, f) in m.functions.iter().enumerate() {
+        let body = kernel(&emission.ir, id);
+        assert_eq!(
+            body.matches("load i64, ptr %budget, align 8").count(),
+            f.code.len()
+        );
+        assert_eq!(body.matches("sub i64 %budget_").count(), f.code.len());
+        assert_eq!(body.matches("ret i32 1").count(), f.code.len());
+        for pc in 0..f.code.len() {
+            assert!(body.contains(&format!("bb{pc}:")));
+        }
+        assert!(body.contains("ret i32 0"));
+        if id == 0 {
+            continue;
+        }
+        let ValueType::Int { bits, signed } = f.params[0].ty else {
+            panic!()
+        };
+        assert!(body.contains("error0:\n  store i64 0, ptr %out, align 8\n  ret i32 2"));
+        assert!(body.contains("error1:\n  store i64 1, ptr %out, align 8\n  ret i32 2"));
+        assert!(body.contains("store i8 0, ptr %r6"));
+        assert!(body.contains("br label %bb5") && body.contains("label %bb7, label %bb11"));
+        assert!(body.contains(&format!(", {}", bits - 1)));
+        if signed {
+            let divisor = body.find("select i1").unwrap();
+            let division = body.find(&format!("sdiv i{bits}")).unwrap();
+            assert!(
+                divisor < division,
+                "safe divisor substitution precedes division"
+            );
+            assert!(body.contains(&format!(", i{bits} 1, i{bits} %v")));
+            assert!(body.contains(&format!(", {}", 1u64 << (bits - 1))));
+            assert!(
+                body.contains(&format!("srem i{bits}")) && body.contains(&format!("ashr i{bits}"))
+            );
+        } else {
+            assert!(
+                body.contains(&format!("udiv i{bits}")) && body.contains(&format!("urem i{bits}"))
+            );
+            assert!(body.contains(&format!("lshr i{bits}")));
+        }
+    }
+    for forbidden in [
+        " nsw ",
+        " nuw ",
+        " fast ",
+        " exact ",
+        "@untrusted",
+        "@yuz_kernel_9",
+    ] {
+        assert!(!emission.ir.contains(forbidden), "unexpected {forbidden}");
+    }
+}
+
+#[test]
+fn float_widths_bit_abi_casts_and_intrinsics_preserve_numeric_contracts() {
+    let f32ty = ValueType::Float { bits: 32 };
+    let f64ty = ValueType::float();
+    let mut functions = vec![
+        unit_function(),
+        conversion(int(64, false), f32ty.clone()),
+        conversion(f64ty.clone(), int(8, true)),
+        conversion(f32ty.clone(), int(64, false)),
+        conversion(int(8, true), f64ty.clone()),
+        conversion(int(8, false), int(64, false)),
+        conversion(int(8, true), int(64, true)),
+        conversion(int(64, false), int(8, false)),
+        conversion(f64ty.clone(), f32ty.clone()),
+        conversion(f32ty.clone(), f64ty.clone()),
+    ];
+    functions.push(function(
+        vec![f32ty.clone(), f32ty.clone()],
+        vec![
+            f32ty.clone(),
+            f32ty.clone(),
+            f32ty,
+            ValueType::Bool,
+            ValueType::Bool,
+            f64ty,
+        ],
+        ValueType::float(),
+        vec![
+            Op::Binary {
+                dst: 2,
+                op: B::Add,
+                left: 0,
+                right: 1,
+            },
+            Op::Binary {
+                dst: 2,
+                op: B::Sub,
+                left: 2,
+                right: 1,
+            },
+            Op::Binary {
+                dst: 2,
+                op: B::Mul,
+                left: 2,
+                right: 1,
+            },
+            Op::Binary {
+                dst: 2,
+                op: B::Div,
+                left: 2,
+                right: 1,
+            },
+            Op::Binary {
+                dst: 3,
+                op: B::Eq,
+                left: 0,
+                right: 1,
+            },
+            Op::Binary {
+                dst: 4,
+                op: B::Ne,
+                left: 0,
+                right: 1,
+            },
+            Op::Unary {
+                dst: 2,
+                op: UnaryOp::Neg,
+                src: 2,
+            },
+            Op::Builtin {
+                dst: 2,
+                builtin: Builtin::Abs,
+                args: vec![2],
+            },
+            Op::Builtin {
+                dst: 5,
+                builtin: Builtin::Sqrt,
+                args: vec![2],
+            },
+            Op::Drop { src: 2 },
+            Op::Return { src: 5 },
+        ],
+    ));
+    functions.push(function(
+        vec![ValueType::Bool, ValueType::Unit],
+        vec![ValueType::Bool, ValueType::Unit, ValueType::Bool],
+        ValueType::Bool,
+        vec![
+            Op::Unary {
+                dst: 2,
+                op: UnaryOp::Not,
+                src: 0,
+            },
+            Op::Return { src: 2 },
+        ],
+    ));
+    functions.push(function(
+        vec![],
+        vec![ValueType::float(), ValueType::Float { bits: 32 }],
+        ValueType::float(),
+        vec![
+            Op::Constant {
+                dst: 0,
+                value: Constant::Float(f64::from_bits(0x7ff8_0000_0000_1234)),
+            },
+            Op::Constant {
+                dst: 1,
+                value: Constant::Float(f64::INFINITY),
+            },
+            Op::Return { src: 0 },
+        ],
+    ));
+    // Check both widths and both nonzero/zero numerators with +/-zero divisors.
+    // Native execution is parent-owned; the public emitter must guard both
+    // signs of zero, report the failing PC, and emit nonzero fdiv without fast math.
+    let first_zero_div = functions.len();
+    for bits in [32, 64] {
+        for (numerator, denominator) in [(1.0, 0.0), (0.0, -0.0)] {
+            let t = ValueType::Float { bits };
+            functions.push(function(
+                vec![],
+                vec![t.clone(), t.clone(), t.clone()],
+                t,
+                vec![
+                    Op::Constant {
+                        dst: 0,
+                        value: Constant::Float(numerator),
+                    },
+                    Op::Constant {
+                        dst: 1,
+                        value: Constant::Float(denominator),
+                    },
+                    Op::Binary {
+                        dst: 2,
+                        op: B::Div,
+                        left: 0,
+                        right: 1,
+                    },
+                    Op::Return { src: 2 },
+                ],
+            ));
+        }
+    }
+    let emission = emitter::emit(&module(functions)).unwrap();
+    for id in first_zero_div..first_zero_div + 4 {
+        assert!(emission.functions.contains(&(id as FunctionId)));
+        let body = kernel(&emission.ir, id);
+        assert!(body.contains("fdiv "));
+        let t = if id < first_zero_div + 2 {
+            "float"
+        } else {
+            "double"
+        };
+        assert!(body.contains(&format!("fcmp oeq {t}")) && body.contains(", 0.000000e+00"));
+        assert!(body.contains("error2:\n  store i64 2, ptr %out, align 8\n  ret i32 2"));
+        assert!(
+            body.find("math2:").unwrap() < body.find("fdiv ").unwrap(),
+            "normal floating division follows the guarded error branch"
+        );
+        assert!(!body.contains(" fast "));
+    }
+    let direct = kernel(&emission.ir, 1);
+    assert!(direct.contains("uitofp i64") && direct.contains(" to float"));
+    assert!(
+        !direct.contains("double"),
+        "u64 -> f32 must not double-round through f64"
+    );
+    assert!(
+        direct.contains("bitcast float")
+            && direct.contains(" to i32")
+            && direct.contains("zext i32")
+    );
+    let narrow = kernel(&emission.ir, 2);
+    assert!(
+        narrow.contains("@llvm.fptosi.sat.i64.f64")
+            && narrow.contains("trunc i64")
+            && narrow.contains(" to i8")
+    );
+    assert!(kernel(&emission.ir, 3).contains("@llvm.fptoui.sat.i64.f32"));
+    assert!(kernel(&emission.ir, 4).contains("sitofp i8"));
+    assert!(kernel(&emission.ir, 5).contains("zext i8"));
+    assert!(kernel(&emission.ir, 6).contains("sext i8"));
+    assert!(kernel(&emission.ir, 7).contains("trunc i64"));
+    assert!(kernel(&emission.ir, 8).contains("fptrunc double"));
+    assert!(kernel(&emission.ir, 9).contains("fpext float"));
+    let math = kernel(&emission.ir, 10);
+    for operation in [
+        "fadd float",
+        "fsub float",
+        "fmul float",
+        "fdiv float",
+        "fcmp oeq float",
+        "fcmp une float",
+        "fneg float",
+        "@llvm.fabs.f32",
+        "@llvm.sqrt.f64",
+        "fpext float",
+    ] {
+        assert!(math.contains(operation), "missing {operation}");
+    }
+    assert!(math.contains("error3:\n  store i64 3, ptr %out, align 8\n  ret i32 2"));
+    assert!(math.contains("fcmp oeq float") && math.contains(", 0.000000e+00"));
+    assert!(!math.contains("frem ") && !math.contains(" fast "));
+    assert!(math.contains("store float 0.000000e+00, ptr %r2"));
+    let boolean = kernel(&emission.ir, 11);
+    assert!(boolean.contains("trunc i64") && boolean.contains(" to i1"));
+    assert!(boolean.contains("%r1 = alloca i8") && boolean.contains("store i8 0, ptr %r1"));
+    assert!(boolean.contains("xor i1") && boolean.contains("zext i1"));
+    let constants = kernel(&emission.ir, 12);
+    assert!(constants.contains(&format!(
+        "bitcast i64 {} to double",
+        0x7ff8_0000_0000_1234u64
+    )));
+    assert!(constants.contains(&format!("bitcast i32 {} to float", f32::INFINITY.to_bits())));
+    for declaration in [
+        "declare i64 @llvm.fptosi.sat.i64.f64(double)",
+        "declare i64 @llvm.fptoui.sat.i64.f32(float)",
+        "declare float @llvm.fabs.f32(float)",
+        "declare double @llvm.sqrt.f64(double)",
+    ] {
+        assert_eq!(emission.ir.matches(declaration).count(), 1);
+    }
+}
+
+#[test]
+fn eligibility_never_emits_heap_calls_or_effects_and_limits_text_after_verifying() {
+    let mut functions = vec![unit_function()];
+    functions.push(function(
+        vec![],
+        vec![ValueType::Unit],
+        ValueType::Unit,
+        vec![
+            Op::Call {
+                dst: 0,
+                function: 0,
+                args: vec![],
+            },
+            Op::Return { src: 0 },
+        ],
+    ));
+    functions.push(function(
+        vec![],
+        vec![ValueType::String],
+        ValueType::String,
+        vec![
+            Op::Constant {
+                dst: 0,
+                value: Constant::String("heap".into()),
+            },
+            Op::Return { src: 0 },
+        ],
+    ));
+    functions.push(function(
+        vec![],
+        vec![ValueType::Unit],
+        ValueType::Unit,
+        vec![
+            Op::Constant {
+                dst: 0,
+                value: Constant::Unit,
+            },
+            Op::Builtin {
+                dst: 0,
+                builtin: Builtin::Println,
+                args: vec![0],
+            },
+            Op::Return { src: 0 },
+        ],
+    ));
+    functions.push(function(
+        vec![],
+        vec![ValueType::Bool, ValueType::Unit],
+        ValueType::Unit,
+        vec![
+            Op::Constant {
+                dst: 0,
+                value: Constant::Bool(true),
+            },
+            Op::Builtin {
+                dst: 1,
+                builtin: Builtin::Assert,
+                args: vec![0],
+            },
+            Op::Return { src: 1 },
+        ],
+    ));
+    functions.push(function(
+        vec![],
+        vec![
+            ValueType::int(),
+            ValueType::Array {
+                element: Box::new(ValueType::int()),
+                len: 1,
+            },
+            ValueType::int(),
+        ],
+        ValueType::int(),
+        vec![
+            Op::Constant {
+                dst: 0,
+                value: Constant::Int(0),
+            },
+            Op::Array {
+                dst: 1,
+                values: vec![0],
+            },
+            Op::Index {
+                dst: 2,
+                base: 1,
+                index: 0,
+            },
+            Op::Return { src: 2 },
+        ],
+    ));
+    let mut unreachable_call = unit_function();
+    unreachable_call.code.push(Instruction {
+        op: Op::Call {
+            dst: 0,
+            function: 0,
+            args: vec![],
+        },
+        span: Span::default(),
+    });
+    functions.push(unreachable_call);
+    for bits in [32, 64] {
+        for unreachable in [false, true] {
+            let t = ValueType::Float { bits };
+            let rem = Op::Binary {
+                dst: 2,
+                op: B::Rem,
+                left: 0,
+                right: 1,
+            };
+            let ops = if unreachable {
+                vec![Op::Return { src: 0 }, rem]
+            } else {
+                vec![rem, Op::Return { src: 2 }]
+            };
+            functions.push(function(
+                vec![t.clone(), t.clone()],
+                vec![t.clone(), t.clone(), t.clone()],
+                t,
+                ops,
+            ));
+        }
+    }
+    let mut m = module(functions);
+    let emission = emitter::emit(&m).unwrap();
+    assert_eq!(emission.functions, vec![0]);
+    assert_eq!(emission.ir.matches("define i32").count(), 1);
+    assert!(!emission.ir.contains("heap") && !emission.ir.contains("call "));
+    assert!(
+        !emission.ir.contains("frem ") && !emission.ir.contains("fmod"),
+        "float remainder functions must be left for dispatcher VM fallback"
+    );
+    m.functions[2].code[0].op = Op::Drop { src: u32::MAX };
+    let diagnostic = emitter::emit(&m).unwrap_err();
+    assert!(
+        diagnostic.message.contains("verification"),
+        "invalid ineligible code must still reject"
+    );
+    let mut invalid = module(vec![unit_function()]);
+    invalid.version += 1;
+    assert!(
+        emitter::emit(&invalid)
+            .unwrap_err()
+            .message
+            .contains("version")
+    );
+    let only_effects = module(vec![m.functions[3].clone()]);
+    assert_eq!(
+        emitter::emit(&only_effects).unwrap(),
+        emitter::Emission {
+            ir: String::new(),
+            functions: vec![]
+        }
+    );
+    let mut huge = unit_function();
+    huge.code = vec![
+        Instruction {
+            op: Op::Constant {
+                dst: 0,
+                value: Constant::Unit
+            },
+            span: Span::default()
+        };
+        100_000
+    ];
+    huge.code.push(Instruction {
+        op: Op::Return { src: 0 },
+        span: Span::default(),
+    });
+    let diagnostic = emitter::emit(&module(vec![huge])).unwrap_err();
+    assert!(diagnostic.message.contains("32 MiB"));
+}

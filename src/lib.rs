@@ -13,3 +13,5 @@ pub fn compile(source: &str) -> Result<ast::Program, ast::Diagnostic> {
 }
 
 pub mod vm;
+
+pub mod jit;

@@ -22,6 +22,7 @@ enum Engine {
     Auto,
     Reference,
     Vm,
+    Jit,
 }
 impl Engine {
     fn parse(value: &str) -> Result<Self, String> {
@@ -29,7 +30,10 @@ impl Engine {
             "auto" => Ok(Self::Auto),
             "reference" => Ok(Self::Reference),
             "vm" => Ok(Self::Vm),
-            _ => Err(format!("unknown engine `{value}`; use auto/reference/vm")),
+            "jit" => Ok(Self::Jit),
+            _ => Err(format!(
+                "unknown engine `{value}`; use auto/reference/vm/jit"
+            )),
         }
     }
 }
@@ -147,8 +151,20 @@ fn run(package: &Package, function: Option<&str>, engine: Engine) -> Result<(), 
         };
         match lowered {
             Ok(module) => {
-                let execution = yuz::vm::execute::execute(&module)
-                    .map_err(|e| e.render(&package.source_name, &package.source))?;
+                let execution = if engine == Engine::Jit {
+                    #[cfg(feature = "llvm-jit")]
+                    {
+                        yuz::jit::native::execute(&module)
+                            .map_err(|e| e.render(&package.source_name, &package.source))?
+                    }
+                    #[cfg(not(feature = "llvm-jit"))]
+                    {
+                        return Err("JIT requires --features llvm-jit".into());
+                    }
+                } else {
+                    yuz::vm::execute::execute(&module)
+                        .map_err(|e| e.render(&package.source_name, &package.source))?
+                };
                 print!("{}", execution.stdout);
                 return Ok(());
             }
@@ -317,6 +333,6 @@ fn build(args: &[String]) -> Result<(), String> {
 }
 fn help() {
     println!(
-        "yuz run [file] [--engine auto|reference|vm]\nyuz check [file]\nyuz test [file]\nyuz build [file] [-o path]\nyuz build [file] --standalone --experimental-interpreter-only [-o path]"
+        "yuz run [file] [--engine auto|reference|vm|jit]\nyuz check [file]\nyuz test [file]\nyuz build [file] [-o path]\nyuz build [file] --standalone --experimental-interpreter-only [-o path]"
     );
 }

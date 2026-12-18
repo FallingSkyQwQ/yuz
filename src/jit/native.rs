@@ -1,0 +1,347 @@
+use super::emit;
+use crate::ast::{Diagnostic, Span};
+use crate::vm::{
+    execute::{self, Execution, NativeDispatcher, Options, Value},
+    ir::{FunctionId, Module, ValueType},
+};
+use libloading::Library;
+use std::{
+    collections::BTreeMap,
+    ffi::{CStr, CString, c_char, c_int, c_uint, c_void},
+    path::{Path, PathBuf},
+    ptr,
+};
+type Handle = *mut c_void;
+// LLVM callbacks have process lifetime; do not unload their library early.
+static APIS: std::sync::OnceLock<std::sync::Mutex<BTreeMap<PathBuf, std::sync::Arc<Api>>>> =
+    std::sync::OnceLock::new();
+fn shared_api(path: &Path) -> Result<std::sync::Arc<Api>, Diagnostic> {
+    let path = path.canonicalize().map_err(|e| error(e.to_string()))?;
+    let mut apis = APIS
+        .get_or_init(|| std::sync::Mutex::new(BTreeMap::new()))
+        .lock()
+        .map_err(|_| error("library cache lock poisoned"))?;
+    if let Some(api) = apis.get(&path) {
+        return Ok(api.clone());
+    }
+    let api = std::sync::Arc::new(Api::load(&path)?);
+    apis.insert(path, api.clone());
+    Ok(api)
+}
+static TARGET_INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+type Kernel = unsafe extern "C" fn(*const u64, *mut u64, *mut u64) -> u32;
+fn error(message: impl Into<String>) -> Diagnostic {
+    Diagnostic::new(format!("LLVM: {}", message.into()), Span::default())
+}
+macro_rules! api {
+    ($($field:ident : $ty:ty = $symbol:literal),+ $(,)?)=>{
+        struct Api{$($field:$ty,)+ _library:Library}
+        impl Api {
+            fn load(path:&Path)->Result<Self,Diagnostic>{
+                let path=path.canonicalize().map_err(|e|error(format!("{}: {e}",path.display())))?;
+                #[cfg(windows)]
+                let library=unsafe{libloading::os::windows::Library::load_with_flags(&path,0x100|0x800)}.map(Library::from).map_err(|e|error(e.to_string()))?;
+                #[cfg(not(windows))]
+                let library=unsafe{Library::new(&path)}.map_err(|e|error(e.to_string()))?;
+                Ok(Self{$($field:unsafe{library.get::<$ty>($symbol)}.map(|s|*s).map_err(|e|error(e.to_string()))?,)+_library:library})
+            }
+            fn check(&self,e:Handle)->Result<(),Diagnostic>{if e.is_null(){return Ok(());}let p=unsafe{(self.get_error)(e)};let text=if p.is_null(){"unknown error".into()}else{unsafe{CStr::from_ptr(p)}.to_string_lossy().into_owned()};if !p.is_null(){unsafe{(self.dispose_error)(p)}}Err(error(text))}
+            fn message(&self,p:*mut c_char)->String{if p.is_null(){return "unknown IR error".into();}let text=unsafe{CStr::from_ptr(p)}.to_string_lossy().into_owned();unsafe{(self.dispose_message)(p)}text}
+        }
+    }
+}
+api! {
+    target_info:unsafe extern "C" fn()=b"LLVMInitializeX86TargetInfo\0",
+    target:unsafe extern "C" fn()=b"LLVMInitializeX86Target\0",
+    target_mc:unsafe extern "C" fn()=b"LLVMInitializeX86TargetMC\0",
+    asm_printer:unsafe extern "C" fn()=b"LLVMInitializeX86AsmPrinter\0",
+    asm_parser:unsafe extern "C" fn()=b"LLVMInitializeX86AsmParser\0",
+    create_jit:unsafe extern "C" fn(*mut Handle,Handle)->Handle=b"LLVMOrcCreateLLJIT\0",
+    dispose_jit:unsafe extern "C" fn(Handle)->Handle=b"LLVMOrcDisposeLLJIT\0",
+    dylib:unsafe extern "C" fn(Handle)->Handle=b"LLVMOrcLLJITGetMainJITDylib\0",
+    triple:unsafe extern "C" fn(Handle)->*const c_char=b"LLVMOrcLLJITGetTripleString\0",
+    layout:unsafe extern "C" fn(Handle)->*const c_char=b"LLVMOrcLLJITGetDataLayoutStr\0",
+    add:unsafe extern "C" fn(Handle,Handle,Handle)->Handle=b"LLVMOrcLLJITAddLLVMIRModule\0",
+    lookup:unsafe extern "C" fn(Handle,*mut u64,*const c_char)->Handle=b"LLVMOrcLLJITLookup\0",
+    context:unsafe extern "C" fn()->Handle=b"LLVMContextCreate\0",
+    dispose_context:unsafe extern "C" fn(Handle)=b"LLVMContextDispose\0",
+    thread_context:unsafe extern "C" fn(Handle)->Handle=b"LLVMOrcCreateNewThreadSafeContextFromLLVMContext\0",
+    dispose_thread_context:unsafe extern "C" fn(Handle)=b"LLVMOrcDisposeThreadSafeContext\0",
+    thread_module:unsafe extern "C" fn(Handle,Handle)->Handle=b"LLVMOrcCreateNewThreadSafeModule\0",
+    buffer:unsafe extern "C" fn(*const c_char,usize,*const c_char)->Handle=b"LLVMCreateMemoryBufferWithMemoryRangeCopy\0",
+    parse:unsafe extern "C" fn(Handle,Handle,*mut Handle,*mut *mut c_char)->c_int=b"LLVMParseIRInContext\0",
+    dispose_module:unsafe extern "C" fn(Handle)=b"LLVMDisposeModule\0",
+    set_target:unsafe extern "C" fn(Handle,*const c_char)=b"LLVMSetTarget\0",
+    set_layout:unsafe extern "C" fn(Handle,*const c_char)=b"LLVMSetDataLayout\0",
+    verify:unsafe extern "C" fn(Handle,c_uint,*mut *mut c_char)->c_int=b"LLVMVerifyModule\0",
+    options:unsafe extern "C" fn()->Handle=b"LLVMCreatePassBuilderOptions\0",
+    dispose_options:unsafe extern "C" fn(Handle)=b"LLVMDisposePassBuilderOptions\0",
+    passes:unsafe extern "C" fn(Handle,*const c_char,Handle,Handle)->Handle=b"LLVMRunPasses\0",
+    get_error:unsafe extern "C" fn(Handle)->*mut c_char=b"LLVMGetErrorMessage\0",
+    dispose_error:unsafe extern "C" fn(*mut c_char)=b"LLVMDisposeErrorMessage\0",
+    dispose_message:unsafe extern "C" fn(*mut c_char)=b"LLVMDisposeMessage\0"
+}
+struct IrOwner<'a> {
+    api: &'a Api,
+    context: Handle,
+    thread_context: Handle,
+    module: Handle,
+    options: Handle,
+}
+impl Drop for IrOwner<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.options.is_null() {
+                (self.api.dispose_options)(self.options);
+            }
+            if !self.module.is_null() {
+                (self.api.dispose_module)(self.module);
+            }
+            if !self.thread_context.is_null() {
+                (self.api.dispose_thread_context)(self.thread_context);
+            }
+            if !self.context.is_null() {
+                (self.api.dispose_context)(self.context);
+            }
+        }
+    }
+}
+pub struct Dispatcher<'m> {
+    module: &'m Module,
+    api: std::sync::Arc<Api>,
+    jit: Handle,
+    kernels: BTreeMap<FunctionId, Kernel>,
+    pub native_calls: u64,
+}
+impl Drop for Dispatcher<'_> {
+    fn drop(&mut self) {
+        if !self.jit.is_null() {
+            let result = unsafe { (self.api.dispose_jit)(self.jit) };
+            let _ = self.api.check(result);
+        }
+    }
+}
+impl<'m> Dispatcher<'m> {
+    pub fn new(module: &'m Module, path: &Path) -> Result<Self, Diagnostic> {
+        if !cfg!(target_arch = "x86_64") {
+            return Err(error("only x64 is supported"));
+        }
+        let emitted = emit::emit(module)?;
+        if emitted.functions.is_empty() {
+            return Err(error("no eligible scalar functions"));
+        }
+        let api = shared_api(path)?;
+        {
+            let _guard = TARGET_INIT
+                .lock()
+                .map_err(|_| error("target initialization lock poisoned"))?;
+            unsafe {
+                (api.target_info)();
+                (api.target)();
+                (api.target_mc)();
+                (api.asm_printer)();
+                (api.asm_parser)();
+            }
+        }
+        let mut jit = ptr::null_mut();
+        api.check(unsafe { (api.create_jit)(&mut jit, ptr::null_mut()) })?;
+        if jit.is_null() {
+            return Err(error("LLJIT returned a null instance"));
+        }
+        let mut dispatcher = Self {
+            module,
+            api,
+            jit,
+            kernels: BTreeMap::new(),
+            native_calls: 0,
+        };
+        {
+            let api = &dispatcher.api;
+            let mut owner = IrOwner {
+                api,
+                context: unsafe { (api.context)() },
+                thread_context: ptr::null_mut(),
+                module: ptr::null_mut(),
+                options: ptr::null_mut(),
+            };
+            let buffer = unsafe {
+                (api.buffer)(
+                    emitted.ir.as_ptr().cast(),
+                    emitted.ir.len(),
+                    c"yuz".as_ptr(),
+                )
+            };
+            let mut message = ptr::null_mut();
+            if unsafe { (api.parse)(owner.context, buffer, &mut owner.module, &mut message) } != 0 {
+                return Err(error(api.message(message)));
+            }
+            unsafe {
+                (api.set_target)(owner.module, (api.triple)(jit));
+                (api.set_layout)(owner.module, (api.layout)(jit));
+            }
+            if unsafe { (api.verify)(owner.module, 2, &mut message) } != 0 {
+                return Err(error(api.message(message)));
+            }
+            if !message.is_null() {
+                unsafe { (api.dispose_message)(message) };
+                message = ptr::null_mut();
+            }
+            owner.options = unsafe { (api.options)() };
+            api.check(unsafe {
+                (api.passes)(
+                    owner.module,
+                    c"default<O2>".as_ptr(),
+                    ptr::null_mut(),
+                    owner.options,
+                )
+            })?;
+            if unsafe { (api.verify)(owner.module, 2, &mut message) } != 0 {
+                return Err(error(api.message(message)));
+            }
+            if !message.is_null() {
+                unsafe { (api.dispose_message)(message) };
+            }
+            owner.thread_context = unsafe { (api.thread_context)(owner.context) };
+            owner.context = ptr::null_mut();
+            let thread_module = unsafe { (api.thread_module)(owner.module, owner.thread_context) };
+            owner.module = ptr::null_mut();
+            api.check(unsafe { (api.add)(jit, (api.dylib)(jit), thread_module) })?;
+            for id in emitted.functions {
+                let symbol = CString::new(format!("yuz_kernel_{id}")).unwrap();
+                let mut address = 0;
+                api.check(unsafe { (api.lookup)(jit, &mut address, symbol.as_ptr()) })?;
+                if address == 0 {
+                    return Err(error("kernel address is null"));
+                }
+                let kernel = unsafe {
+                    std::mem::transmute::<usize, Kernel>(
+                        usize::try_from(address)
+                            .map_err(|_| error("kernel address exceeds pointer width"))?,
+                    )
+                };
+                dispatcher.kernels.insert(id, kernel);
+            }
+        }
+        Ok(dispatcher)
+    }
+}
+fn encode(value: &Value) -> Result<u64, Diagnostic> {
+    Ok(match value {
+        Value::Unit => 0,
+        Value::Bool(v) => u64::from(*v),
+        Value::Int { value, .. } => *value,
+        Value::Float32(v) => u64::from(v.to_bits()),
+        Value::Float64(v) => v.to_bits(),
+        _ => return Err(error("native arguments must be scalar")),
+    })
+}
+fn decode(bits: u64, ty: &ValueType) -> Result<Value, Diagnostic> {
+    Ok(match ty {
+        ValueType::Unit => Value::Unit,
+        ValueType::Bool => Value::Bool(bits != 0),
+        ValueType::Int {
+            bits: width,
+            signed,
+        } => Value::Int {
+            value: if *width == 64 {
+                bits
+            } else {
+                bits & ((1u64 << width) - 1)
+            },
+            bits: *width,
+            signed: *signed,
+        },
+        ValueType::Float { bits: 32 } => Value::Float32(f32::from_bits(bits as u32)),
+        ValueType::Float { bits: 64 } => Value::Float64(f64::from_bits(bits)),
+        _ => return Err(error("native result must be scalar")),
+    })
+}
+impl NativeDispatcher for Dispatcher<'_> {
+    fn call(
+        &mut self,
+        module: &Module,
+        function: FunctionId,
+        args: &[Value],
+        remaining_steps: &mut u64,
+    ) -> Result<Option<Value>, Diagnostic> {
+        if !std::ptr::eq(module, self.module) {
+            return Err(error("dispatcher belongs to a different module"));
+        }
+        let Some(kernel) = self.kernels.get(&function).copied() else {
+            return Ok(None);
+        };
+        let f = module
+            .functions
+            .get(function as usize)
+            .ok_or_else(|| error("function ID out of bounds"))?;
+        if args.len() != f.params.len() {
+            return Err(error("native argument count mismatch"));
+        }
+        for (value, param) in args.iter().zip(&f.params) {
+            let valid = match (value, &param.ty) {
+                (Value::Unit, ValueType::Unit)
+                | (Value::Bool(_), ValueType::Bool)
+                | (Value::Float32(_), ValueType::Float { bits: 32 })
+                | (Value::Float64(_), ValueType::Float { bits: 64 }) => true,
+                (
+                    Value::Int {
+                        value,
+                        bits,
+                        signed,
+                    },
+                    ValueType::Int { bits: b, signed: s },
+                ) => bits == b && signed == s && (*bits == 64 || *value < (1u64 << bits)),
+                _ => false,
+            };
+            if !valid {
+                return Err(error("native argument type mismatch"));
+            }
+        }
+        let arguments: Vec<u64> = args.iter().map(encode).collect::<Result<_, _>>()?;
+        let mut out = 0;
+        self.native_calls += 1;
+        let status = unsafe { kernel(arguments.as_ptr(), &mut out, remaining_steps) };
+        match status {
+            0 => Ok(Some(decode(out, &f.return_type)?)),
+            1 => Err(Diagnostic::new("LLVM: instruction limit exceeded", f.span)),
+            2 => {
+                let span = f.code.get(out as usize).map(|i| i.span).unwrap_or(f.span);
+                Err(Diagnostic::new("LLVM: division by zero", span))
+            }
+            _ => Err(error(format!("unexpected kernel status {status}"))),
+        }
+    }
+}
+pub struct RunReport {
+    pub execution: Execution,
+    pub native_calls: u64,
+    pub compiled_functions: usize,
+}
+pub fn library_path() -> Result<PathBuf, Diagnostic> {
+    std::env::var_os("YUZ_LLVM_LIBRARY")
+        .map(PathBuf::from)
+        .ok_or_else(|| error("set YUZ_LLVM_LIBRARY to the LLVM shared library"))
+}
+pub fn execute(module: &Module) -> Result<Execution, Diagnostic> {
+    Ok(execute_report(module, &Options::default())?.execution)
+}
+pub fn execute_report(module: &Module, options: &Options) -> Result<RunReport, Diagnostic> {
+    crate::vm::verify::verify(module)?;
+    let mut dispatcher = Dispatcher::new(module, &library_path()?)?;
+    let compiled_functions = dispatcher.kernels.len();
+    let mut budget = options.instruction_limit;
+    let execution = if let Some(value) = dispatcher.call(module, module.entry, &[], &mut budget)? {
+        Execution {
+            stdout: String::new(),
+            value,
+            steps: options.instruction_limit - budget,
+        }
+    } else {
+        execute::execute_with_native(module, options, &mut dispatcher)?
+    };
+    Ok(RunReport {
+        execution,
+        native_calls: dispatcher.native_calls,
+        compiled_functions,
+    })
+}
