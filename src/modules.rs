@@ -2,6 +2,7 @@
 //! No source concatenation, global imports, or AST changes are involved.
 use crate::ast::*;
 use crate::parser;
+use crate::sources::SourceMap;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -19,6 +20,20 @@ pub fn load(
     src_root: &Path,
     package_name: &str,
 ) -> Result<Program> {
+    load_project(source, source_name, src_root, package_name).map(|loaded| loaded.program)
+}
+
+pub struct LoadedProject {
+    pub program: Program,
+    pub sources: SourceMap,
+}
+/// Load a linked program together with every file used for diagnostics.
+pub fn load_project(
+    source: &str,
+    source_name: &str,
+    src_root: &Path,
+    package_name: &str,
+) -> Result<LoadedProject> {
     if !identifier(package_name) || package_name == "std" {
         return Err(format!(
             "{source_name}: error: invalid or reserved package name {package_name:?}"
@@ -36,7 +51,10 @@ pub fn load(
             root.display()
         ));
     }
-    let program = parser::parse(source).map_err(|e| e.render(source_name, source))?;
+    let mut sources = SourceMap::default();
+    let mut program = parser::parse(source).map_err(|e| e.render(source_name, source))?;
+    let source_id = sources.add(source_name.into(), source.into())?;
+    crate::sources::assign(&mut program, source_id);
     let module = Module::new(vec![], source_name.into(), source.into(), program)?;
     let mut loader = Loader {
         root,
@@ -46,6 +64,7 @@ pub fn load(
         states: BTreeMap::new(),
         stack: vec![],
         std_imports: BTreeMap::new(),
+        sources,
     };
     // An import of the actual entry file must not silently duplicate root globals.
     if let Ok(file) = Path::new(source_name).canonicalize() {
@@ -130,13 +149,23 @@ struct Loader {
     states: BTreeMap<ModuleId, State>,
     stack: Vec<ModuleId>,
     std_imports: BTreeMap<Vec<String>, UseDecl>,
+    sources: SourceMap,
 }
 impl Loader {
     fn flat(&self, id: &[String], name: &str) -> String {
         if id.is_empty() {
             name.into()
         } else {
-            format!("{}__{}__{name}", self.package, id.join("__"))
+            // '$' is not a source identifier character; length-prefix every
+            // segment so root names and different module paths cannot collide.
+            let mut flat = String::from("$yuz$");
+            for segment in std::iter::once(self.package.as_str())
+                .chain(id.iter().map(String::as_str))
+                .chain(std::iter::once(name))
+            {
+                flat.push_str(&format!("{}:{segment}", segment.len()));
+            }
+            flat
         }
     }
     fn label(&self, id: &[String]) -> String {
@@ -272,7 +301,10 @@ impl Loader {
             let source = std::fs::read_to_string(&file).map_err(|e| {
                 caller.error(span, format!("cannot read UTF-8 module {source_name}: {e}"))
             })?;
-            let program = parser::parse(&source).map_err(|e| e.render(&source_name, &source))?;
+            let mut program =
+                parser::parse(&source).map_err(|e| e.render(&source_name, &source))?;
+            let source_id = self.sources.add(source_name.clone(), source.clone())?;
+            crate::sources::assign(&mut program, source_id);
             let module = Module::new(located.id.clone(), source_name, source, program)?;
             self.files.insert(file, located.id.clone());
             self.modules.insert(located.id.clone(), module);
@@ -417,7 +449,7 @@ impl Loader {
             suffix: located.suffix.len() - 1,
         })
     }
-    fn finish(self) -> Result<Program> {
+    fn finish(self) -> Result<LoadedProject> {
         let mut names = BTreeSet::new();
         let mut items = Vec::new();
         for module in self.modules.values() {
@@ -444,7 +476,10 @@ impl Loader {
             imports.push(Item::Use(u));
         }
         imports.extend(items);
-        Ok(Program { items: imports })
+        Ok(LoadedProject {
+            program: Program { items: imports },
+            sources: self.sources,
+        })
     }
 }
 struct Resolved {

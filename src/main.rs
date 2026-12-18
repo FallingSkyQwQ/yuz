@@ -154,8 +154,7 @@ fn run(package: &Package, function: Option<&str>, engine: Engine) -> Result<(), 
                 let execution = if engine == Engine::Jit {
                     #[cfg(feature = "llvm-jit")]
                     {
-                        yuz::jit::native::execute(&module)
-                            .map_err(|e| e.render(&package.source_name, &package.source))?
+                        yuz::jit::native::execute(&module).map_err(|e| package.render(&e))?
                     }
                     #[cfg(not(feature = "llvm-jit"))]
                     {
@@ -172,21 +171,19 @@ fn run(package: &Package, function: Option<&str>, engine: Engine) -> Result<(), 
                                     yuz::jit::native::TieringPolicy::default(),
                                     &PathBuf::from(path),
                                 )
-                                .map_err(|e| e.render(&package.source_name, &package.source))?
+                                .map_err(|e| package.render(&e))?
                                 .execution
                             } else {
                                 yuz::vm::execute::execute(&module)
-                                    .map_err(|e| e.render(&package.source_name, &package.source))?
+                                    .map_err(|e| package.render(&e))?
                             }
                         } else {
-                            yuz::vm::execute::execute(&module)
-                                .map_err(|e| e.render(&package.source_name, &package.source))?
+                            yuz::vm::execute::execute(&module).map_err(|e| package.render(&e))?
                         }
                     }
                     #[cfg(not(feature = "llvm-jit"))]
                     {
-                        yuz::vm::execute::execute(&module)
-                            .map_err(|e| e.render(&package.source_name, &package.source))?
+                        yuz::vm::execute::execute(&module).map_err(|e| package.render(&e))?
                     }
                 };
                 print!("{}", execution.stdout);
@@ -194,9 +191,7 @@ fn run(package: &Package, function: Option<&str>, engine: Engine) -> Result<(), 
             }
             Err(yuz::vm::ir::LowerError::Unsupported(_)) if engine == Engine::Auto => {}
             Err(error) => {
-                return Err(error
-                    .diagnostic()
-                    .render(&package.source_name, &package.source));
+                return Err(package.render(error.diagnostic()));
             }
         }
     }
@@ -208,7 +203,7 @@ fn run(package: &Package, function: Option<&str>, engine: Engine) -> Result<(), 
         ),
         None => yuz::runtime::execute_with_resources(&package.program, &package.resources),
     }
-    .map_err(|e| e.render(&package.source_name, &package.source))?;
+    .map_err(|e| package.render(&e))?;
     print!("{}", execution.stdout);
     if let yuz::runtime::Value::Variant {
         enum_name,
@@ -261,13 +256,14 @@ fn load(input: Option<&str>) -> Result<Package, String> {
             .to_path_buf()
     };
     let package_name = manifest.package.name.as_deref().unwrap_or("app");
-    let program = yuz::modules::load(
+    let loaded = yuz::modules::load_project(
         &source,
         &entry.display().to_string(),
         &source_root,
         package_name,
     )?;
-    yuz::check::check(&program).map_err(|e| e.render(&entry.display().to_string(), &source))?;
+    let program = loaded.program;
+    yuz::check::check(&program).map_err(|e| loaded.sources.render(&e))?;
     let root = current.canonicalize().map_err(|e| e.to_string())?;
     let mut resources = BTreeMap::new();
     for (key, path) in manifest.resources {
@@ -287,12 +283,9 @@ fn load(input: Option<&str>) -> Result<Package, String> {
         let bytes = std::fs::read(&file).map_err(|e| e.to_string())?;
         resources.insert(key, bytes);
     }
-    Ok(Package::new(
-        program,
-        entry.display().to_string(),
-        source,
-        resources,
-    ))
+    let mut package = Package::new(program, entry.display().to_string(), source, resources);
+    package.sources = loaded.sources;
+    Ok(package)
 }
 fn build(args: &[String]) -> Result<(), String> {
     let (mut standalone, mut experimental, mut release, mut input, mut output) =
@@ -334,7 +327,7 @@ fn build(args: &[String]) -> Result<(), String> {
             package.bytecode = Some(module);
         }
         Err(yuz::vm::ir::LowerError::Unsupported(_)) => {}
-        Err(e) => return Err(e.diagnostic().render(&package.source_name, &package.source)),
+        Err(e) => return Err(package.render(e.diagnostic())),
     }
     let default = if standalone {
         if cfg!(windows) {

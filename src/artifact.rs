@@ -19,6 +19,8 @@ pub struct Package {
     pub bytecode: Option<crate::vm::ir::Module>,
     pub source_name: String,
     pub source: String,
+    #[serde(default)]
+    pub sources: crate::sources::SourceMap,
     pub resources: BTreeMap<String, Vec<u8>>,
 }
 impl Package {
@@ -35,7 +37,15 @@ impl Package {
             bytecode: None,
             source_name,
             source,
+            sources: crate::sources::SourceMap::default(),
             resources,
+        }
+    }
+    pub fn render(&self, diagnostic: &Diagnostic) -> String {
+        if self.sources.is_empty() {
+            diagnostic.render(&self.source_name, &self.source)
+        } else {
+            self.sources.render(diagnostic)
         }
     }
     pub fn validate(&self) -> Result<(), String> {
@@ -46,8 +56,7 @@ impl Package {
             }
             _ => return Err("package format changed; rebuild from source".into()),
         }
-        crate::check::check(&self.program)
-            .map_err(|e| e.render(&self.source_name, &self.source))?;
+        crate::check::check(&self.program).map_err(|e| self.render(&e))?;
         Ok(())
     }
 }

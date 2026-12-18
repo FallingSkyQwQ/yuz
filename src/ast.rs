@@ -4,10 +4,16 @@ use serde::{Deserialize, Serialize};
 pub struct Span {
     pub start: usize,
     pub end: usize,
+    #[serde(default)]
+    pub source: crate::sources::SourceId,
 }
 impl Span {
     pub fn new(start: usize, end: usize) -> Self {
-        Self { start, end }
+        Self {
+            start,
+            end,
+            source: 0,
+        }
     }
 }
 
