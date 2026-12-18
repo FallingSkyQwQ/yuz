@@ -123,10 +123,23 @@ impl Drop for Dispatcher<'_> {
 }
 impl<'m> Dispatcher<'m> {
     pub fn new(module: &'m Module, path: &Path) -> Result<Self, Diagnostic> {
+        Self::with_emission(module, path, emit::emit(module)?)
+    }
+    pub fn new_function(
+        module: &'m Module,
+        function: FunctionId,
+        path: &Path,
+    ) -> Result<Self, Diagnostic> {
+        Self::with_emission(module, path, emit::emit_functions(module, &[function])?)
+    }
+    fn with_emission(
+        module: &'m Module,
+        path: &Path,
+        emitted: emit::Emission,
+    ) -> Result<Self, Diagnostic> {
         if !cfg!(target_arch = "x86_64") {
             return Err(error("only x64 is supported"));
         }
-        let emitted = emit::emit(module)?;
         if emitted.functions.is_empty() {
             return Err(error("no eligible scalar functions"));
         }
@@ -343,5 +356,124 @@ pub fn execute_report(module: &Module, options: &Options) -> Result<RunReport, D
         execution,
         native_calls: dispatcher.native_calls,
         compiled_functions,
+    })
+}
+
+#[derive(Clone, Copy)]
+pub struct TieringPolicy {
+    pub hot_threshold: u64,
+    pub max_compiled_functions: usize,
+}
+impl Default for TieringPolicy {
+    fn default() -> Self {
+        Self {
+            hot_threshold: 64,
+            max_compiled_functions: 128,
+        }
+    }
+}
+pub struct TieredReport {
+    pub execution: Execution,
+    pub native_calls: u64,
+    pub compiled_functions: usize,
+    pub vm_calls: u64,
+    pub compilation_failures: usize,
+    pub last_compile_error: Option<Diagnostic>,
+}
+pub struct TieredDispatcher<'m> {
+    module: &'m Module,
+    path: PathBuf,
+    policy: TieringPolicy,
+    eligible: Vec<bool>,
+    counts: Vec<u64>,
+    compiled: BTreeMap<FunctionId, Dispatcher<'m>>,
+    disabled: bool,
+    pub native_calls: u64,
+    pub vm_calls: u64,
+    pub compilation_failures: usize,
+    pub last_compile_error: Option<Diagnostic>,
+}
+impl<'m> TieredDispatcher<'m> {
+    pub fn new(module: &'m Module, path: &Path, policy: TieringPolicy) -> Result<Self, Diagnostic> {
+        if policy.hot_threshold == 0 {
+            return Err(error("hot threshold must be positive"));
+        }
+        let mut eligible = vec![false; module.functions.len()];
+        for id in emit::eligible_functions(module)? {
+            eligible[id as usize] = true;
+        }
+        Ok(Self {
+            module,
+            path: path.to_path_buf(),
+            policy,
+            eligible,
+            counts: vec![0; module.functions.len()],
+            compiled: BTreeMap::new(),
+            disabled: false,
+            native_calls: 0,
+            vm_calls: 0,
+            compilation_failures: 0,
+            last_compile_error: None,
+        })
+    }
+}
+impl NativeDispatcher for TieredDispatcher<'_> {
+    fn call(
+        &mut self,
+        module: &Module,
+        function: FunctionId,
+        args: &[Value],
+        remaining: &mut u64,
+    ) -> Result<Option<Value>, Diagnostic> {
+        if !std::ptr::eq(module, self.module) {
+            return Err(error("dispatcher belongs to a different module"));
+        }
+        let count = self
+            .counts
+            .get_mut(function as usize)
+            .ok_or_else(|| error("function ID out of bounds"))?;
+        *count = count.saturating_add(1);
+        if let Some(compiled) = self.compiled.get_mut(&function) {
+            self.native_calls += 1;
+            return compiled.call(module, function, args, remaining);
+        }
+        if !self.disabled
+            && self.eligible[function as usize]
+            && *count >= self.policy.hot_threshold
+            && self.compiled.len() < self.policy.max_compiled_functions
+        {
+            match Dispatcher::new_function(self.module, function, &self.path) {
+                Ok(mut compiled) => {
+                    self.native_calls += 1;
+                    let result = compiled.call(module, function, args, remaining);
+                    self.compiled.insert(function, compiled);
+                    return result;
+                }
+                Err(e) => {
+                    self.disabled = true;
+                    self.compilation_failures += 1;
+                    self.last_compile_error = Some(e);
+                }
+            }
+        }
+        self.vm_calls += 1;
+        Ok(None)
+    }
+}
+pub fn execute_tiered(
+    module: &Module,
+    options: &Options,
+    policy: TieringPolicy,
+    path: &Path,
+) -> Result<TieredReport, Diagnostic> {
+    let mut dispatcher = TieredDispatcher::new(module, path, policy)?;
+    let execution = execute::execute_with_native(module, options, &mut dispatcher)?;
+    Ok(TieredReport {
+        execution,
+        native_calls: dispatcher.native_calls,
+        compiled_functions: dispatcher.compiled.len(),
+        vm_calls: dispatcher.vm_calls,
+        compilation_failures: dispatcher.compilation_failures,
+        last_compile_error: dispatcher.last_compile_error,
     })
 }

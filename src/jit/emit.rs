@@ -105,15 +105,37 @@ fn ty(ty: &ValueType) -> String {
 /// no kernel symbol: the parent's dispatcher may decline them with None.
 /// Kernel ABI: u64 argument/value bit slots, u64 remaining budget, i32 status
 /// (0 success, 1 exhausted, 2 division by zero). On error out contains the PC.
-pub fn emit(module: &Module) -> Result<Emission, Diagnostic> {
+pub fn eligible_functions(module: &Module) -> Result<Vec<FunctionId>, Diagnostic> {
     verify::verify(module)?;
-    let functions: Vec<_> = module
+    Ok(module
         .functions
         .iter()
         .enumerate()
         .filter(|(_, f)| eligible(f))
         .map(|(id, _)| id as FunctionId)
-        .collect();
+        .collect())
+}
+pub fn emit(module: &Module) -> Result<Emission, Diagnostic> {
+    render(module, eligible_functions(module)?)
+}
+pub fn emit_functions(module: &Module, selected: &[FunctionId]) -> Result<Emission, Diagnostic> {
+    let eligible = eligible_functions(module)?;
+    let selected: BTreeSet<FunctionId> = selected.iter().copied().collect();
+    if selected
+        .iter()
+        .any(|id| *id as usize >= module.functions.len())
+    {
+        return Err(error("function ID out of bounds", Span::default()));
+    }
+    render(
+        module,
+        eligible
+            .into_iter()
+            .filter(|id| selected.contains(id))
+            .collect(),
+    )
+}
+fn render(module: &Module, functions: Vec<FunctionId>) -> Result<Emission, Diagnostic> {
     let mut text = Text {
         ir: String::new(),
         span: Span::default(),

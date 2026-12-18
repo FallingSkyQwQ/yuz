@@ -162,8 +162,32 @@ fn run(package: &Package, function: Option<&str>, engine: Engine) -> Result<(), 
                         return Err("JIT requires --features llvm-jit".into());
                     }
                 } else {
-                    yuz::vm::execute::execute(&module)
-                        .map_err(|e| e.render(&package.source_name, &package.source))?
+                    #[cfg(feature = "llvm-jit")]
+                    {
+                        if engine == Engine::Auto {
+                            if let Some(path) = std::env::var_os("YUZ_LLVM_LIBRARY") {
+                                yuz::jit::native::execute_tiered(
+                                    &module,
+                                    &yuz::vm::execute::Options::default(),
+                                    yuz::jit::native::TieringPolicy::default(),
+                                    &PathBuf::from(path),
+                                )
+                                .map_err(|e| e.render(&package.source_name, &package.source))?
+                                .execution
+                            } else {
+                                yuz::vm::execute::execute(&module)
+                                    .map_err(|e| e.render(&package.source_name, &package.source))?
+                            }
+                        } else {
+                            yuz::vm::execute::execute(&module)
+                                .map_err(|e| e.render(&package.source_name, &package.source))?
+                        }
+                    }
+                    #[cfg(not(feature = "llvm-jit"))]
+                    {
+                        yuz::vm::execute::execute(&module)
+                            .map_err(|e| e.render(&package.source_name, &package.source))?
+                    }
                 };
                 print!("{}", execution.stdout);
                 return Ok(());
