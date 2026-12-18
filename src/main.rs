@@ -39,12 +39,14 @@ impl Engine {
         }
     }
 }
-fn execution_args(args: &[String]) -> Result<(Option<&str>, Engine), String> {
+fn execution_args(args: &[String]) -> Result<(Option<&str>, Engine, bool), String> {
     let mut input = None;
     let mut engine = Engine::Auto;
+    let mut statistics = false;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
+            "--stats" => statistics = true,
             "--engine" => {
                 index += 1;
                 engine = Engine::parse(args.get(index).ok_or("missing engine")?)?;
@@ -58,7 +60,7 @@ fn execution_args(args: &[String]) -> Result<(Option<&str>, Engine), String> {
         }
         index += 1;
     }
-    Ok((input, engine))
+    Ok((input, engine, statistics))
 }
 fn main() {
     if let Err(message) = entry() {
@@ -69,7 +71,12 @@ fn main() {
 fn entry() -> Result<(), String> {
     let executable = std::env::current_exe().map_err(|e| e.to_string())?;
     if let Some(package) = artifact::read_embedded(&executable)? {
-        return run(&package, None, Engine::Auto);
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        let (input, engine, statistics) = execution_args(&args)?;
+        if input.is_some() {
+            return Err("embedded programs do not take an entry file".into());
+        }
+        return run(&package, None, engine, statistics);
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(command) = args.first().map(String::as_str) else {
@@ -86,10 +93,10 @@ fn entry() -> Result<(), String> {
             Ok(())
         }
         "run" | "check" | "test" => {
-            let (input, engine) = execution_args(&args[1..])?;
+            let (input, engine, statistics) = execution_args(&args[1..])?;
             let package = load(input)?;
             match command {
-                "run" => run(&package, None, engine),
+                "run" => run(&package, None, engine, statistics),
                 "check" => {
                     println!("checked {}", package.source_name);
                     Ok(())
@@ -116,7 +123,7 @@ fn entry() -> Result<(), String> {
                     }
                     let mut failures = 0;
                     for name in &names {
-                        match run(&package, Some(name), engine) {
+                        match run(&package, Some(name), engine, statistics) {
                             Ok(()) => println!("PASS {name}"),
                             Err(e) => {
                                 failures += 1;
@@ -139,8 +146,17 @@ fn entry() -> Result<(), String> {
         _ => Err(format!("unknown command `{command}`; use yuz --help")),
     }
 }
-fn run(package: &Package, function: Option<&str>, engine: Engine) -> Result<(), String> {
+fn run(
+    package: &Package,
+    function: Option<&str>,
+    engine: Engine,
+    statistics: bool,
+) -> Result<(), String> {
     let entry = function.unwrap_or("main");
+    let mut stats = yuz::execution::Statistics {
+        entry: entry.into(),
+        ..Default::default()
+    };
     if engine != Engine::Reference {
         let lowered = if function.is_none() {
             package
@@ -153,10 +169,20 @@ fn run(package: &Package, function: Option<&str>, engine: Engine) -> Result<(), 
         };
         match lowered {
             Ok(module) => {
+                stats.engine = "vm".into();
+                stats.lowered_functions = module.functions.len();
                 let execution = if engine == Engine::Jit {
                     #[cfg(feature = "llvm-jit")]
                     {
-                        yuz::jit::native::execute(&module).map_err(|e| package.render(&e))?
+                        let report = yuz::jit::native::execute_report(
+                            &module,
+                            &yuz::vm::execute::Options::default(),
+                        )
+                        .map_err(|e| package.render(&e))?;
+                        stats.engine = "jit".into();
+                        stats.native_calls = report.native_calls;
+                        stats.compiled_functions = report.compiled_functions;
+                        report.execution
                     }
                     #[cfg(not(feature = "llvm-jit"))]
                     {
@@ -167,14 +193,25 @@ fn run(package: &Package, function: Option<&str>, engine: Engine) -> Result<(), 
                     {
                         if engine == Engine::Auto {
                             if let Some(path) = std::env::var_os("YUZ_LLVM_LIBRARY") {
-                                yuz::jit::native::execute_tiered(
+                                let report = yuz::jit::native::execute_tiered(
                                     &module,
                                     &yuz::vm::execute::Options::default(),
                                     yuz::jit::native::TieringPolicy::default(),
                                     &PathBuf::from(path),
                                 )
-                                .map_err(|e| package.render(&e))?
-                                .execution
+                                .map_err(|e| package.render(&e))?;
+                                stats.engine = "tiered".into();
+                                stats.native_calls = report.native_calls;
+                                stats.vm_calls = report.vm_calls;
+                                stats.compiled_functions = report.compiled_functions;
+                                stats.compilation_failures = report.compilation_failures;
+                                if let Some(error) = report.last_compile_error {
+                                    eprintln!(
+                                        "JIT compilation disabled: {}",
+                                        package.render(&error)
+                                    );
+                                }
+                                report.execution
                             } else {
                                 yuz::vm::execute::execute(&module)
                                     .map_err(|e| package.render(&e))?
@@ -188,10 +225,15 @@ fn run(package: &Package, function: Option<&str>, engine: Engine) -> Result<(), 
                         yuz::vm::execute::execute(&module).map_err(|e| package.render(&e))?
                     }
                 };
+                stats.steps = execution.steps;
                 print!("{}", execution.stdout);
+                report_statistics(&stats, statistics)?;
                 return Ok(());
             }
-            Err(yuz::vm::ir::LowerError::Unsupported(_)) if engine == Engine::Auto => {}
+            Err(yuz::vm::ir::LowerError::Unsupported(error)) if engine == Engine::Auto => {
+                stats.reference_fallback = true;
+                stats.fallback_reason = Some(error.message);
+            }
             Err(error) => {
                 return Err(package.render(error.diagnostic()));
             }
@@ -206,7 +248,10 @@ fn run(package: &Package, function: Option<&str>, engine: Engine) -> Result<(), 
         None => yuz::runtime::execute_with_resources(&package.program, &package.resources),
     }
     .map_err(|e| package.render(&e))?;
+    stats.engine = "reference".into();
+    stats.steps = execution.steps;
     print!("{}", execution.stdout);
+    report_statistics(&stats, statistics)?;
     if let yuz::runtime::Value::Variant {
         enum_name,
         name,
@@ -224,6 +269,15 @@ fn run(package: &Package, function: Option<&str>, engine: Engine) -> Result<(), 
                     .join(", ")
             ));
         }
+    }
+    Ok(())
+}
+fn report_statistics(stats: &yuz::execution::Statistics, enabled: bool) -> Result<(), String> {
+    if enabled {
+        eprintln!(
+            "{}",
+            serde_json::to_string(stats).map_err(|e| e.to_string())?
+        );
     }
     Ok(())
 }
@@ -359,6 +413,6 @@ fn build(args: &[String]) -> Result<(), String> {
 }
 fn help() {
     println!(
-        "yuz run [file] [--engine auto|reference|vm|jit]\nyuz check [file]\nyuz test [file]\nyuz build [file] [-o path]\nyuz build [file] --standalone --experimental-interpreter-only [-o path]"
+        "yuz run [file] [--engine auto|reference|vm|jit] [--stats]\nyuz check [file]\nyuz test [file]\nyuz build [file] [-o path]\nyuz build [file] --standalone --experimental-interpreter-only [-o path]"
     );
 }

@@ -171,3 +171,38 @@ fn build_cannot_overwrite_any_linked_source_file() {
         );
     }
 }
+
+#[test]
+fn execution_statistics_identify_vm_and_reference_fallback_without_polluting_stdout() {
+    let d = dir();
+    std::fs::write(d.join("main.yuz"), "func main(){std.io.println(7);}").unwrap();
+    let output = tool(&d, &["run", "main.yuz", "--engine", "vm", "--stats"]);
+    ok(&output);
+    assert_eq!(output.stdout, b"7\n");
+    let stats: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(stats["engine"], "vm");
+    assert_eq!(stats["reference_fallback"], false);
+    assert_eq!(stats["native_calls"], 0);
+    assert!(stats["steps"].as_u64().unwrap() > 0);
+    std::fs::write(
+        d.join("main.yuz"),
+        "func main(){const values=[7];std.io.println(values[0]);}",
+    )
+    .unwrap();
+    let output = tool(&d, &["run", "main.yuz", "--stats"]);
+    ok(&output);
+    assert_eq!(output.stdout, b"7\n");
+    let stats: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(stats["engine"], "reference");
+    assert_eq!(stats["reference_fallback"], true);
+    assert!(
+        stats["fallback_reason"]
+            .as_str()
+            .unwrap()
+            .contains("supported")
+    );
+    let output = tool(&d, &["run", "main.yuz", "--engine", "reference", "--stats"]);
+    ok(&output);
+    let stats: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(stats["reference_fallback"], false);
+}
