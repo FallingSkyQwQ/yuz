@@ -6,7 +6,7 @@ use crate::vm::{
 };
 use libloading::Library;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::{CStr, CString, c_char, c_int, c_uint, c_void},
     path::{Path, PathBuf},
     ptr,
@@ -387,7 +387,7 @@ pub struct TieredDispatcher<'m> {
     eligible: Vec<bool>,
     counts: Vec<u64>,
     compiled: BTreeMap<FunctionId, Dispatcher<'m>>,
-    disabled: bool,
+    disabled: BTreeSet<FunctionId>,
     pub native_calls: u64,
     pub vm_calls: u64,
     pub compilation_failures: usize,
@@ -409,7 +409,7 @@ impl<'m> TieredDispatcher<'m> {
             eligible,
             counts: vec![0; module.functions.len()],
             compiled: BTreeMap::new(),
-            disabled: false,
+            disabled: BTreeSet::new(),
             native_calls: 0,
             vm_calls: 0,
             compilation_failures: 0,
@@ -437,7 +437,7 @@ impl NativeDispatcher for TieredDispatcher<'_> {
             self.native_calls += 1;
             return compiled.call(module, function, args, remaining);
         }
-        if !self.disabled
+        if !self.disabled.contains(&function)
             && self.eligible[function as usize]
             && *count >= self.policy.hot_threshold
             && self.compiled.len() < self.policy.max_compiled_functions
@@ -450,9 +450,13 @@ impl NativeDispatcher for TieredDispatcher<'_> {
                     return result;
                 }
                 Err(e) => {
-                    self.disabled = true;
+                    self.disabled.insert(function);
                     self.compilation_failures += 1;
-                    self.last_compile_error = Some(e);
+                    let declaration = &self.module.functions[function as usize];
+                    self.last_compile_error = Some(Diagnostic::new(
+                        format!("{}: {}", declaration.name, e.message),
+                        declaration.span,
+                    ));
                 }
             }
         }
