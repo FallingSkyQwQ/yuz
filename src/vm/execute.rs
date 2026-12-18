@@ -1,11 +1,176 @@
 use super::{ir::*, verify};
 use crate::ast::{BinaryOp, Diagnostic, Span, UnaryOp};
-use std::{cell::RefCell, fmt, mem::size_of, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    fmt,
+    mem::size_of,
+    ops::Deref,
+    rc::Rc,
+};
 
 const MAX_HEAP_BYTES: usize = 64 * 1024 * 1024;
 const MAX_LIVE_SLOTS: usize = 1_048_576;
 const MAX_FRAMES: usize = 65_536;
-type Storage = Rc<RefCell<Vec<Value>>>;
+type Storage = Rc<HeapStorage>;
+const RC_HEADER_BYTES: usize = 2 * size_of::<usize>();
+
+/// A shared counter only, not an allocation registry. Receipts keep it alive
+/// after execution, including while a returned Value or inspection alias lives.
+/// Reusing it across runs shares one live heap limit across those runs.
+#[derive(Clone, Debug, Default)]
+pub struct MemoryStats {
+    counters: Rc<MemoryCounters>,
+}
+#[derive(Debug, Default)]
+struct MemoryCounters {
+    live_bytes: Cell<usize>,
+    peak_live_bytes: Cell<usize>,
+    live_allocations: Cell<usize>,
+}
+impl MemoryStats {
+    pub fn live_bytes(&self) -> usize {
+        self.counters.live_bytes.get()
+    }
+    pub fn peak_live_bytes(&self) -> usize {
+        self.counters.peak_live_bytes.get()
+    }
+    pub fn live_allocations(&self) -> usize {
+        self.counters.live_allocations.get()
+    }
+}
+
+/// One ticket per backing allocation, embedded in its last-owner Rc payload.
+/// No cloned tickets, tracing, weak registry or work on element access.
+#[derive(Debug)]
+struct Receipt {
+    counters: Rc<MemoryCounters>,
+    bytes: usize,
+}
+impl Receipt {
+    fn reserve(stats: &MemoryStats, bytes: usize, span: Span) -> Result<Self, Diagnostic> {
+        let counters = &stats.counters;
+        let live = counters
+            .live_bytes
+            .get()
+            .checked_add(bytes)
+            .ok_or_else(|| error("allocation size overflow", span))?;
+        if live > MAX_HEAP_BYTES {
+            return Err(error("live heap allocation exceeds 64 MiB limit", span));
+        }
+        counters.live_bytes.set(live);
+        counters
+            .peak_live_bytes
+            .set(counters.peak_live_bytes.get().max(live));
+        counters
+            .live_allocations
+            .set(counters.live_allocations.get() + 1);
+        Ok(Self {
+            counters: Rc::clone(counters),
+            bytes,
+        })
+    }
+    // try_reserve_exact can provide more capacity than requested. Account for
+    // the actual buffer capacity before publishing it; failure drops both.
+    fn resize(&mut self, bytes: usize, span: Span) -> Result<(), Diagnostic> {
+        let live = self
+            .counters
+            .live_bytes
+            .get()
+            .checked_sub(self.bytes)
+            .and_then(|n| n.checked_add(bytes))
+            .ok_or_else(|| error("allocation size overflow", span))?;
+        if live > MAX_HEAP_BYTES {
+            return Err(error("live heap allocation exceeds 64 MiB limit", span));
+        }
+        self.counters.live_bytes.set(live);
+        self.counters
+            .peak_live_bytes
+            .set(self.counters.peak_live_bytes.get().max(live));
+        self.bytes = bytes;
+        Ok(())
+    }
+}
+impl Drop for Receipt {
+    fn drop(&mut self) {
+        self.counters
+            .live_bytes
+            .set(self.counters.live_bytes.get() - self.bytes);
+        self.counters
+            .live_allocations
+            .set(self.counters.live_allocations.get() - 1);
+    }
+}
+#[derive(Debug)]
+struct HeapStorage {
+    // Data drops before its receipt, including all nested element owners.
+    data: RefCell<Vec<Value>>,
+    _receipt: Receipt,
+}
+impl Deref for HeapStorage {
+    type Target = RefCell<Vec<Value>>;
+    fn deref(&self) -> &Self::Target {
+        &self.data
+    }
+}
+
+/// Immutable string backing. VM-created strings carry a live allocation
+/// receipt; externally constructed native strings remain native-owned.
+/// Deref preserves ordinary str inspection and Rc handles remain clonable.
+#[derive(Debug)]
+pub struct HeapString {
+    data: String,
+    _receipt: Option<Receipt>,
+}
+impl HeapString {
+    pub fn new(data: impl Into<String>) -> Self {
+        Self {
+            data: data.into(),
+            _receipt: None,
+        }
+    }
+}
+impl From<String> for HeapString {
+    fn from(data: String) -> Self {
+        Self::new(data)
+    }
+}
+impl From<&str> for HeapString {
+    fn from(data: &str) -> Self {
+        Self::new(data)
+    }
+}
+impl Deref for HeapString {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.data
+    }
+}
+impl AsRef<str> for HeapString {
+    fn as_ref(&self) -> &str {
+        &self.data
+    }
+}
+impl PartialEq for HeapString {
+    fn eq(&self, other: &Self) -> bool {
+        self.data == other.data
+    }
+}
+impl Eq for HeapString {}
+impl PartialOrd for HeapString {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for HeapString {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.data.cmp(&other.data)
+    }
+}
+impl fmt::Display for HeapString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.data)
+    }
+}
 
 /// Cloning a public value clones handles. Bytecode Copy/arguments/returns/index
 /// use a separate, bounded value-copy operation for arrays (slices alias).
@@ -22,7 +187,7 @@ pub enum Value {
     },
     Float32(f32),
     Float64(f64),
-    String(Rc<str>),
+    String(Rc<HeapString>),
     Array(ArrayValue),
     Slice(SliceValue),
 }
@@ -234,43 +399,56 @@ fn index(value: &Value, span: Span) -> Result<usize, Diagnostic> {
     usize::try_from(*value).map_err(|_| error("index exceeds platform range", span))
 }
 struct Budget {
-    allocated: usize,
+    stats: MemoryStats,
 }
 impl Budget {
-    fn charge(&mut self, bytes: usize, span: Span) -> Result<(), Diagnostic> {
-        self.allocated = self
-            .allocated
-            .checked_add(bytes)
-            .ok_or_else(|| error("allocation size overflow", span))?;
-        if self.allocated > MAX_HEAP_BYTES {
-            return Err(error(
-                "cumulative heap allocation exceeds 64 MiB limit",
-                span,
-            ));
-        }
-        Ok(())
-    }
-    fn values(&mut self, len: usize, span: Span) -> Result<Vec<Value>, Diagnostic> {
+    fn values(&mut self, len: usize, span: Span) -> Result<(Vec<Value>, Receipt), Diagnostic> {
         if len > verify::MAX_ELEMENTS {
             return Err(error("collection exceeds element limit", span));
         }
-        let bytes = len
-            .checked_mul(size_of::<Value>())
-            .and_then(|n| n.checked_add(64))
-            .ok_or_else(|| error("collection allocation overflow", span))?;
-        self.charge(bytes, span)?;
+        let allocation_bytes = |capacity: usize| {
+            capacity
+                .checked_mul(size_of::<Value>())
+                .and_then(|n| n.checked_add(size_of::<HeapStorage>() + RC_HEADER_BYTES))
+                .ok_or_else(|| error("collection allocation overflow", span))
+        };
+        let mut receipt = Receipt::reserve(&self.stats, allocation_bytes(len)?, span)?;
         let mut values = Vec::new();
         values
             .try_reserve_exact(len)
             .map_err(|_| error("collection allocation failed", span))?;
-        Ok(values)
+        receipt.resize(allocation_bytes(values.capacity())?, span)?;
+        Ok((values, receipt))
     }
-    fn string(&mut self, value: &str, span: Span) -> Result<Value, Diagnostic> {
-        if value.len() > verify::MAX_STRING_BYTES {
+    // Build directly into the final String buffer (no second Rc<str> copy).
+    fn string_parts(&mut self, parts: &[&str], span: Span) -> Result<Value, Diagnostic> {
+        let len = parts
+            .iter()
+            .try_fold(0usize, |n, part| n.checked_add(part.len()))
+            .ok_or_else(|| error("string size overflow", span))?;
+        if len > verify::MAX_STRING_BYTES {
             return Err(error("string exceeds 16 MiB limit", span));
         }
-        self.charge(value.len().saturating_add(32), span)?;
-        Ok(Value::String(Rc::from(value)))
+        let allocation_bytes = |capacity: usize| {
+            capacity
+                .checked_add(size_of::<HeapString>() + RC_HEADER_BYTES)
+                .ok_or_else(|| error("string allocation overflow", span))
+        };
+        let mut receipt = Receipt::reserve(&self.stats, allocation_bytes(len)?, span)?;
+        let mut data = String::new();
+        data.try_reserve_exact(len)
+            .map_err(|_| error("string allocation failed", span))?;
+        receipt.resize(allocation_bytes(data.capacity())?, span)?;
+        for part in parts {
+            data.push_str(part);
+        }
+        Ok(Value::String(Rc::new(HeapString {
+            data,
+            _receipt: Some(receipt),
+        })))
+    }
+    fn string(&mut self, value: &str, span: Span) -> Result<Value, Diagnostic> {
+        self.string_parts(&[value], span)
     }
     fn copy(&mut self, value: &Value, span: Span) -> Result<Value, Diagnostic> {
         if let Value::Array(a) = value {
@@ -278,12 +456,15 @@ impl Budget {
                 .storage
                 .try_borrow()
                 .map_err(|_| error("array backing is borrowed", span))?;
-            let mut values = self.values(data.len(), span)?;
+            let (mut values, receipt) = self.values(data.len(), span)?;
             for v in data.iter() {
                 values.push(self.copy(v, span)?);
             }
             Ok(Value::Array(ArrayValue {
-                storage: Rc::new(RefCell::new(values)),
+                storage: Rc::new(HeapStorage {
+                    data: RefCell::new(values),
+                    _receipt: receipt,
+                }),
             }))
         } else {
             Ok(value.clone())
@@ -354,7 +535,7 @@ pub fn execute(module: &Module) -> Result<Execution, Diagnostic> {
 }
 /// Verifies the whole module first; no fallback can replay earlier effects.
 pub fn execute_with_options(module: &Module, options: &Options) -> Result<Execution, Diagnostic> {
-    execute_inner(module, options, None)
+    execute_inner(module, options, None, MemoryStats::default())
 }
 /// Offers verified Call operations (not entry) to a native implementation.
 /// Invalid native results/budgets and native errors abort without VM replay.
@@ -363,12 +544,32 @@ pub fn execute_with_native(
     options: &Options,
     dispatcher: &mut dyn NativeDispatcher,
 ) -> Result<Execution, Diagnostic> {
-    execute_inner(module, options, Some(dispatcher))
+    execute_inner(module, options, Some(dispatcher), MemoryStats::default())
+}
+/// Separate observability API: Options and Execution remain unchanged.
+/// Counters include VM array/string payloads, their actual buffer capacities and
+/// Rc headers, not module constants, register/frame vectors, stdout, allocator
+/// metadata or trusted native-owned allocations. Errors release partial work.
+pub fn execute_with_memory_stats(
+    module: &Module,
+    options: &Options,
+    stats: &MemoryStats,
+) -> Result<Execution, Diagnostic> {
+    execute_inner(module, options, None, stats.clone())
+}
+pub fn execute_with_native_and_memory_stats(
+    module: &Module,
+    options: &Options,
+    dispatcher: &mut dyn NativeDispatcher,
+    stats: &MemoryStats,
+) -> Result<Execution, Diagnostic> {
+    execute_inner(module, options, Some(dispatcher), stats.clone())
 }
 fn execute_inner(
     module: &Module,
     options: &Options,
     mut dispatcher: Option<&mut dyn NativeDispatcher>,
+    stats: MemoryStats,
 ) -> Result<Execution, Diagnostic> {
     verify::verify(module)?;
     let entry = module.entry as usize;
@@ -384,7 +585,7 @@ fn execute_inner(
         span,
     )?];
     let mut live_slots = module.functions[entry].registers.len();
-    let mut budget = Budget { allocated: 0 };
+    let mut budget = Budget { stats };
     let (mut stdout, mut steps) = (String::new(), 0u64);
     loop {
         let frame = frames
@@ -408,8 +609,8 @@ fn execute_inner(
                     .get_mut(*src as usize)
                     .ok_or_else(|| error("register out of bounds", span))?;
                 // Clearing an empty slot is harmless. Rc handles are released
-                // now, not retained until frame teardown; allocation charges
-                // remain cumulative and register capacity is unchanged.
+                // now; the last backing owner refunds its live receipt.
+                // Register capacity and counted instruction semantics are unchanged.
                 *slot = None;
             }
             Op::Constant { dst, value } => {
@@ -563,14 +764,17 @@ fn execute_inner(
                 }
             }
             Op::Array { dst, values } => {
-                let mut data = budget.values(values.len(), span)?;
+                let (mut data, receipt) = budget.values(values.len(), span)?;
                 for r in values {
                     data.push(budget.copy(frame.get(*r, span)?, span)?);
                 }
                 frame.set(
                     *dst,
                     Value::Array(ArrayValue {
-                        storage: Rc::new(RefCell::new(data)),
+                        storage: Rc::new(HeapStorage {
+                            data: RefCell::new(data),
+                            _receipt: receipt,
+                        }),
                     }),
                     span,
                 )?;
@@ -973,23 +1177,7 @@ fn binary(
             _ => return Err(error("invalid bool operator", span)),
         }),
         (Value::String(a), Value::String(b)) => Ok(match op {
-            Add => {
-                let len = a
-                    .len()
-                    .checked_add(b.len())
-                    .ok_or_else(|| error("string size overflow", span))?;
-                if len > verify::MAX_STRING_BYTES {
-                    return Err(error("string exceeds 16 MiB limit", span));
-                }
-                // Account for both the construction buffer and final immutable storage.
-                budget.charge(len.saturating_mul(2).saturating_add(32), span)?;
-                let mut text = String::new();
-                text.try_reserve_exact(len)
-                    .map_err(|_| error("string allocation failed", span))?;
-                text.push_str(a);
-                text.push_str(b);
-                Value::String(Rc::from(text))
-            }
+            Add => budget.string_parts(&[a, b], span)?,
             Lt => Value::Bool(a < b),
             Le => Value::Bool(a <= b),
             Gt => Value::Bool(a > b),

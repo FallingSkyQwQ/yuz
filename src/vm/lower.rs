@@ -207,7 +207,14 @@ struct Local {
     mutable: bool,
 }
 #[derive(Default)]
+struct Scope {
+    locals: BTreeMap<String, Local>,
+    // Includes hidden iterator snapshots as well as named bindings.
+    owned: Vec<Register>,
+}
+#[derive(Default)]
 struct Loop {
+    scope_depth: usize,
     breaks: Vec<usize>,
     continues: Vec<usize>,
     reachable_break: bool,
@@ -216,7 +223,7 @@ struct Builder<'a, 'b> {
     cx: &'b mut Context<'a>,
     registers: Vec<ValueType>,
     code: Vec<Instruction>,
-    scopes: Vec<BTreeMap<String, Local>>,
+    scopes: Vec<Scope>,
     loops: Vec<Loop>,
     ret: ValueType,
     preserve: BTreeSet<Register>,
@@ -242,7 +249,10 @@ impl<'a, 'b> Builder<'a, 'b> {
             cx,
             registers: sig.params,
             code: Vec::new(),
-            scopes: vec![scope],
+            scopes: vec![Scope {
+                owned: scope.values().map(|local| local.reg).collect(),
+                locals: scope,
+            }],
             loops: Vec::new(),
             ret: sig.ret,
             preserve: (0..f.params.len() as Register).collect(),
@@ -253,6 +263,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         if self.ret == ValueType::Unit {
             // Also gives every exit jump a real instruction target.
             let src = self.constant(ValueType::Unit, Constant::Unit, f.span)?;
+            self.release_scopes(0, Some(src), f.span);
             self.emit(Op::Return { src }, f.span);
         } else if falls {
             return Err(LowerError::invalid(
@@ -339,18 +350,20 @@ impl<'a, 'b> Builder<'a, 'b> {
         self.scopes
             .iter()
             .rev()
-            .find_map(|scope| scope.get(name))
+            .find_map(|scope| scope.locals.get(name))
             .cloned()
     }
     fn bind(&mut self, name: &str, reg: Register, mutable: bool, span: Span) -> Result<()> {
         let scope = self.scopes.last_mut().expect("function scope");
-        if scope.contains_key(name) {
+        if scope.locals.contains_key(name) {
             return Err(LowerError::invalid(
                 format!("duplicate local `{name}`"),
                 span,
             ));
         }
-        scope.insert(name.to_owned(), Local { reg, mutable });
+        scope.locals.insert(name.to_owned(), Local { reg, mutable });
+        scope.owned.push(reg);
+        self.preserve.insert(reg);
         Ok(())
     }
     fn coerce(
@@ -899,22 +912,37 @@ impl<'a, 'b> Builder<'a, 'b> {
         );
         Ok(dst)
     }
+    fn release_scopes(&mut self, depth: usize, keep: Option<Register>, span: Span) {
+        let mut registers: Vec<_> = self.scopes[depth..]
+            .iter()
+            .flat_map(|scope| scope.owned.iter().copied())
+            .filter(|&reg| {
+                Some(reg) != keep
+                    && matches!(
+                        self.ty(reg),
+                        ValueType::String | ValueType::Array { .. } | ValueType::Slice { .. }
+                    )
+            })
+            .collect();
+        // Register allocation order is binding creation order. Release innermost
+        // and newest owners first, independent of BTreeMap name ordering.
+        registers.sort_unstable_by(|a, b| b.cmp(a));
+        registers.dedup();
+        for src in registers {
+            self.emit(Op::Drop { src }, span);
+        }
+    }
     fn block(&mut self, body: &[Stmt], active: bool) -> Result<bool> {
-        self.scopes.push(BTreeMap::new());
+        self.scopes.push(Scope::default());
         let mut falls = true;
         for stmt in body {
             let next = self.stmt(stmt, active && falls)?;
             falls &= next;
         }
-        let locals = self.scopes.pop().unwrap();
-        for local in locals.values() {
-            if matches!(
-                self.ty(local.reg),
-                ValueType::String | ValueType::Array { .. } | ValueType::Slice { .. }
-            ) {
-                self.emit(Op::Drop { src: local.reg }, Span::default());
-            }
+        if falls {
+            self.release_scopes(self.scopes.len() - 1, None, Span::default());
         }
+        self.scopes.pop();
         Ok(falls)
     }
     fn stmt(&mut self, s: &Stmt, active: bool) -> Result<bool> {
@@ -950,6 +978,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                     let src = self.constant(ValueType::Unit, Constant::Unit, span)?;
                     self.coerce(src, Some(&ty), span)?
                 };
+                self.release_scopes(0, Some(src), span);
                 self.emit(Op::Return { src }, span);
                 return Ok(false);
             }
@@ -977,7 +1006,10 @@ impl<'a, 'b> Builder<'a, 'b> {
                 let c = self.expr(condition, Some(&ValueType::Bool))?;
                 let branch = self.branch(c, span);
                 let yes = self.pc();
-                self.loops.push(Loop::default());
+                self.loops.push(Loop {
+                    scope_depth: self.scopes.len(),
+                    ..Loop::default()
+                });
                 self.block(body, active)?;
                 self.emit(Op::Jump { target: start }, span);
                 let end = self.pc();
@@ -986,7 +1018,10 @@ impl<'a, 'b> Builder<'a, 'b> {
             }
             StmtKind::Loop(body) => {
                 let start = self.pc();
-                self.loops.push(Loop::default());
+                self.loops.push(Loop {
+                    scope_depth: self.scopes.len(),
+                    ..Loop::default()
+                });
                 self.block(body, active)?;
                 self.emit(Op::Jump { target: start }, span);
                 let end = self.pc();
@@ -1004,6 +1039,8 @@ impl<'a, 'b> Builder<'a, 'b> {
                 if self.loops.is_empty() {
                     return Err(LowerError::invalid("break/continue outside a loop", span));
                 }
+                let depth = self.loops.last().unwrap().scope_depth;
+                self.release_scopes(depth, None, span);
                 let jump = self.jump(span);
                 let frame = self.loops.last_mut().unwrap();
                 if matches!(s.kind, StmtKind::Break) {
@@ -1143,7 +1180,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         active: bool,
         span: Span,
     ) -> Result<()> {
-        self.scopes.push(BTreeMap::new());
+        self.scopes.push(Scope::default());
         if let ExprKind::Range {
             start,
             end,
@@ -1178,7 +1215,10 @@ impl<'a, 'b> Builder<'a, 'b> {
             )?;
             let branch = self.branch(cmp, span);
             let yes = self.pc();
-            self.loops.push(Loop::default());
+            self.loops.push(Loop {
+                scope_depth: self.scopes.len(),
+                ..Loop::default()
+            });
             self.block(body, active)?;
             let next = self.pc();
             // Inclusive i64::MAX must stop without a wrapping increment.
@@ -1221,6 +1261,10 @@ impl<'a, 'b> Builder<'a, 'b> {
                     ));
                 }
             };
+            // The snapshot belongs to the iterator scope, including zero-trip
+            // loops, break exits and early returns. It survives body continues.
+            self.scopes.last_mut().unwrap().owned.push(base);
+            self.preserve.insert(base);
             // expr(path) Copy'd the array, including its value elements.
             let len = self.len(base, span)?;
             let counter = self.constant(ValueType::int(), Constant::Int(0), span)?;
@@ -1239,7 +1283,10 @@ impl<'a, 'b> Builder<'a, 'b> {
                 },
                 span,
             );
-            self.loops.push(Loop::default());
+            self.loops.push(Loop {
+                scope_depth: self.scopes.len(),
+                ..Loop::default()
+            });
             self.block(body, active)?;
             let next = self.pc();
             let added = self.binary(BinaryOp::Add, counter, one, span)?;
@@ -1255,6 +1302,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             self.patch_branch(branch, yes, exit);
             self.finish_loop(next, exit);
         }
+        self.release_scopes(self.scopes.len() - 1, None, span);
         self.scopes.pop();
         Ok(())
     }
