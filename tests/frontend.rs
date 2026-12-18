@@ -347,3 +347,86 @@ fn lexer_spans_literals_and_nesting_bounds() {
         );
     }
 }
+
+#[test]
+fn colon_slices_reuse_range_ast_and_preserve_indices() {
+    for (source, has_start, has_end, inclusive) in [
+        ("xs[a:b]", true, true, false),
+        ("xs[:b]", false, true, false),
+        ("xs[a:]", true, false, false),
+        ("xs[:]", false, false, false),
+        ("xs[a..b]", true, true, false),
+        ("xs[..b]", false, true, false),
+        ("xs[a..]", true, false, false),
+        ("xs[..]", false, false, false),
+        ("xs[a..=b]", true, true, true),
+    ] {
+        let ExprKind::Index { base, index } = expression(source).kind else {
+            panic!("expected index: {source}");
+        };
+        assert!(matches!(base.kind, ExprKind::Path(p) if p == ["xs"]));
+        let ExprKind::Range {
+            start,
+            end,
+            inclusive: actual,
+        } = index.kind
+        else {
+            panic!("expected range: {source}");
+        };
+        assert_eq!(start.is_some(), has_start, "{source}");
+        assert_eq!(end.is_some(), has_end, "{source}");
+        assert_eq!(actual, inclusive, "{source}");
+        if let Some(start) = start {
+            assert!(matches!(start.kind, ExprKind::Path(p) if p == ["a"]));
+        }
+        if let Some(end) = end {
+            assert!(matches!(end.kind, ExprKind::Path(p) if p == ["b"]));
+        }
+    }
+    for source in ["xs[0]", "xs[a]", "xs[a + 1]", "xs[indices[0]]"] {
+        assert!(matches!(expression(source).kind,
+            ExprKind::Index { index, .. } if !matches!(index.kind, ExprKind::Range { .. })));
+    }
+    let ExprKind::Index { index, .. } = expression("xs[a + 1:limits[0]]").kind else {
+        panic!();
+    };
+    assert!(
+        matches!(index.kind, ExprKind::Range { start: Some(start), end: Some(end), .. }
+        if matches!(start.kind, ExprKind::Binary { .. }) && matches!(end.kind, ExprKind::Index { .. }))
+    );
+    assert!(matches!(expression("xs[:][0]").kind,
+        ExprKind::Index { base, index } if matches!(base.kind, ExprKind::Index { .. })
+        && matches!(index.kind, ExprKind::Int(0))));
+    assert!(matches!(expression("xs[Point { x: 1 }.x:limit]").kind,
+        ExprKind::Index { index, .. } if matches!(index.kind, ExprKind::Range { .. })));
+}
+
+#[test]
+fn colon_slices_reject_steps_and_mixed_range_syntax() {
+    for source in [
+        "xs[a:b:c]",
+        "xs[: : ]",
+        "xs[: :c]",
+        "xs[a: :c]",
+        "xs[:b:]",
+        "xs[a:b:]",
+    ] {
+        let error = parse(&format!("func main() {{ const value = {source}; }}")).unwrap_err();
+        assert!(error.message.contains("slice step"), "{source}: {error}");
+    }
+    for source in [
+        "xs[a..b:c]",
+        "xs[a:b..c]",
+        "xs[]",
+        "a:b",
+        "[a:b]",
+        "xs[::]",
+        "xs[::c]",
+        "xs[a::c]",
+    ] {
+        assert!(
+            parse(&format!("func main() {{ const value = {source}; }}")).is_err(),
+            "{source}"
+        );
+    }
+}

@@ -96,6 +96,55 @@ fn integer(t: &Type) -> bool {
 fn numeric(t: &Type) -> bool {
     integer(t) || matches!(name(&norm(t)), "f32" | "f64")
 }
+// Nullable annotations give literals a concrete value type, not nullable operands.
+fn non_nullable(mut ty: &Type) -> &Type {
+    while let Type::Nullable(inner) = ty {
+        ty = inner;
+    }
+    ty
+}
+fn known_type(ty: &Type) -> bool {
+    match ty {
+        Type::Infer => false,
+        Type::Named(_, args) => args.iter().all(known_type),
+        Type::Slice(inner) | Type::Array(inner, _) | Type::Nullable(inner) => known_type(inner),
+        _ => true,
+    }
+}
+// A nested literal made only of empty collections cannot supply an element type.
+fn needs_element_context(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Array(values) | ExprKind::Vec(values) => values.iter().all(needs_element_context),
+        _ => false,
+    }
+}
+fn numeric_literal_expr(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Int(_) | ExprKind::Float(_) => true,
+        ExprKind::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => numeric_literal_expr(expr),
+        ExprKind::Binary { op, left, right }
+            if matches!(
+                op,
+                BinaryOp::Add
+                    | BinaryOp::Sub
+                    | BinaryOp::Mul
+                    | BinaryOp::Div
+                    | BinaryOp::Rem
+                    | BinaryOp::BitAnd
+                    | BinaryOp::BitOr
+                    | BinaryOp::BitXor
+                    | BinaryOp::Shl
+                    | BinaryOp::Shr
+            ) =>
+        {
+            numeric_literal_expr(left) && numeric_literal_expr(right)
+        }
+        _ => false,
+    }
+}
 fn element(t: &Type) -> Option<Type> {
     match t {
         Type::Slice(t) | Type::Array(t, _) => Some(*t.clone()),
@@ -884,7 +933,7 @@ impl Checker<'_> {
     fn expr(&mut self, e: &Expr, expected: Option<&Type>) -> Result<Type> {
         let t = match &e.kind {
             ExprKind::Int(value) => {
-                if let Some(t) = expected.filter(|t| integer(t)) {
+                if let Some(t) = expected.map(non_nullable).filter(|t| integer(t)) {
                     if !literal_fits(*value, t) {
                         return Err(err(
                             format!("integer literal does not fit {}", name(t)),
@@ -897,7 +946,8 @@ impl Checker<'_> {
                 }
             }
             ExprKind::Float(_) => expected
-                .filter(|t| matches!(name(t), "f32" | "f64" | "float"))
+                .map(non_nullable)
+                .filter(|t| matches!(name(&norm(t)), "f32" | "f64"))
                 .cloned()
                 .unwrap_or_else(|| Type::named("float")),
             ExprKind::Bool(_) => Type::named("bool"),
@@ -931,9 +981,28 @@ impl Checker<'_> {
                 }
             }
             ExprKind::Array(values) | ExprKind::Vec(values) => {
-                let hint = expected.and_then(element);
+                let hint = expected
+                    .map(non_nullable)
+                    .and_then(element)
+                    .filter(known_type);
                 let mut ty = hint.unwrap_or(Type::Infer);
-                for v in values {
+                let inferred_at =
+                    if ty == Type::Infer {
+                        // A nonempty sibling can give preceding empty literals a real context.
+                        let index = values.iter().position(|v| !needs_element_context(v))
+                        .ok_or_else(|| err(
+                            "empty collection literal requires a known element type context",
+                            e.span,
+                        ))?;
+                        ty = self.expr(&values[index], None)?;
+                        Some(index)
+                    } else {
+                        None
+                    };
+                for (index, v) in values.iter().enumerate() {
+                    if inferred_at == Some(index) {
+                        continue;
+                    }
                     let actual = self.expr(v, if ty == Type::Infer { None } else { Some(&ty) })?;
                     if ty == Type::Infer {
                         ty = actual.clone();
@@ -972,8 +1041,10 @@ impl Checker<'_> {
             }
             ExprKind::Unary { op, expr } => {
                 if *op == UnaryOp::Neg
-                    && let (ExprKind::Int(v), Some(t)) =
-                        (&expr.kind, expected.filter(|t| integer(t)))
+                    && let (ExprKind::Int(v), Some(t)) = (
+                        &expr.kind,
+                        expected.map(non_nullable).filter(|t| integer(t)),
+                    )
                 {
                     if let Some(negative) = v.checked_neg()
                         && literal_fits(negative, t)
@@ -997,6 +1068,17 @@ impl Checker<'_> {
                 t
             }
             ExprKind::Binary { op, left, right } => {
+                // A typed right operand also supplies context to a literal-only left expression.
+                // Do not reorder logical operands: their refinements are intentionally left-to-right.
+                if numeric_literal_expr(left)
+                    && !numeric_literal_expr(right)
+                    && !expected.is_some_and(|t| numeric(non_nullable(t)))
+                    && !matches!(op, BinaryOp::And | BinaryOp::Or)
+                {
+                    let rt = self.expr(right, None)?;
+                    let lt = self.expr(left, Some(&rt))?;
+                    return self.binary(*op, &lt, &rt, e.span);
+                }
                 let lt = self.expr(left, expected)?;
                 if matches!(op, BinaryOp::And | BinaryOp::Or) {
                     self.refinements
@@ -1507,15 +1589,19 @@ impl Checker<'_> {
             if a.mutable {
                 self.place(&a.value)?;
             }
-            let ty = subst(&p.ty, &bindings);
+            // An unbound callee generic is an inference hole, not a usable element context.
+            // Keep real caller generics supplied through type arguments or earlier arguments.
+            let mut hint_bindings = bindings.clone();
+            for g in &f.generics {
+                hint_bindings.entry(g.name.clone()).or_insert(Type::Infer);
+            }
+            let hint = subst(&p.ty, &hint_bindings);
             let actual = self.expr(
                 &a.value,
-                if self.generics.contains(name(&ty))
-                    || f.generics.iter().any(|g| g.name == name(&ty))
-                {
+                if hint == Type::Infer {
                     None
                 } else {
-                    Some(&ty)
+                    Some(&hint)
                 },
             )?;
             if let Type::Named(n, as_) = &p.ty

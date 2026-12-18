@@ -770,7 +770,7 @@ impl Parser {
                     continue;
                 }
                 if self.eat(&K::LBracket).is_some() {
-                    let index = self.expression()?;
+                    let index = self.index_or_slice()?;
                     let end = self
                         .expect(&K::RBracket, "']' after index or slice range")?
                         .span
@@ -858,6 +858,48 @@ impl Parser {
             comparison_chain = Self::comparison(op);
         }
         Ok(left)
+    }
+    fn index_or_slice(&mut self) -> Result<Expr> {
+        let start_pos = self.current().span.start;
+        let start = if self.at(&K::Colon) {
+            None
+        } else {
+            Some(Box::new(self.expression()?))
+        };
+        if self.eat(&K::Colon).is_none() {
+            return Ok(*start.unwrap());
+        }
+        if start
+            .as_ref()
+            .is_some_and(|e| matches!(e.kind, ExprKind::Range { .. }))
+        {
+            return Err(self.error("cannot mix ':' and '..' slice syntax"));
+        }
+        if self.at(&K::Colon) {
+            return Err(self.error("slice step syntax is not supported; use one ':'"));
+        }
+        let end = if self.at(&K::RBracket) {
+            None
+        } else {
+            Some(Box::new(self.expression()?))
+        };
+        if self.at(&K::Colon) {
+            return Err(self.error("slice step syntax is not supported; use one ':'"));
+        }
+        if end
+            .as_ref()
+            .is_some_and(|e| matches!(e.kind, ExprKind::Range { .. }))
+        {
+            return Err(self.error("cannot mix ':' and '..' slice syntax"));
+        }
+        Ok(Expr {
+            kind: ExprKind::Range {
+                start,
+                end,
+                inclusive: false,
+            },
+            span: Span::new(start_pos, self.end()),
+        })
     }
     fn comparison(op: BinaryOp) -> bool {
         matches!(
