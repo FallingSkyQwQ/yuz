@@ -17,8 +17,7 @@ fn typed_numeric_loops_calls_and_casts() {
 }
 #[test]
 fn unsupported_is_distinct_from_invalid() {
-    let p =
-        yuz::compile("func f() throws{throw Error(\"x\");}func main() throws{try f();}").unwrap();
+    let p = yuz::compile("func main(){const f=func() int{return 1;};f();}").unwrap();
     assert!(matches!(
         lower::lower(&p, "main"),
         Err(LowerError::Unsupported(_))

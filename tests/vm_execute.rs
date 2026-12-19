@@ -515,7 +515,7 @@ fn arrays_copy_slices_alias_and_replacement_keeps_old_backing() {
 }
 
 #[test]
-fn calls_use_explicit_frames_and_honor_both_limits() {
+fn calls_use_explicit_frames_and_honor_call_depth_limits() {
     let mut m = module(function(
         vec![ValueType::int(), ValueType::int()],
         ValueType::int(),
@@ -578,34 +578,15 @@ fn calls_use_explicit_frames_and_honor_both_limits() {
     let d = execute::execute_with_options(
         &m,
         &Options {
-            instruction_limit: 100_000,
             call_depth_limit: 16,
         },
     )
     .unwrap_err();
     assert!(d.message.contains("call depth limit"));
-    let endless = module(function(
-        vec![],
-        ValueType::Unit,
-        vec![Op::Jump { target: 0 }],
-    ));
-    assert!(
-        execute::execute_with_options(
-            &endless,
-            &Options {
-                instruction_limit: 7,
-                call_depth_limit: 4
-            }
-        )
-        .unwrap_err()
-        .message
-        .contains("instruction limit")
-    );
     assert!(
         execute::execute_with_options(
             &m,
             &Options {
-                instruction_limit: 100,
                 call_depth_limit: 0
             }
         )
@@ -758,12 +739,13 @@ fn builtin_types_strings_bool_branches_and_runtime_errors() {
 }
 
 #[test]
-fn native_call_hook_validates_results_budget_and_never_replays_errors() {
+fn native_call_hook_counts_steps_saturatingly_validates_results_and_never_replays_errors() {
     use yuz::vm::execute::NativeDispatcher;
     struct Native {
         mode: u8,
         calls: usize,
-        seen_remaining: u64,
+        seen_executed_steps: u64,
+        vm_entries: usize,
     }
     impl NativeDispatcher for Native {
         fn call(
@@ -771,30 +753,28 @@ fn native_call_hook_validates_results_budget_and_never_replays_errors() {
             module: &Module,
             function: FunctionId,
             args: &[Value],
-            remaining_steps: &mut u64,
+            executed_steps: &mut u64,
         ) -> Result<Option<Value>, yuz::ast::Diagnostic> {
             self.calls += 1;
-            self.seen_remaining = *remaining_steps;
+            self.seen_executed_steps = *executed_steps;
+            assert_eq!(*executed_steps, 0, "each callee starts a fresh observation");
             assert_eq!(function, 1); // entry itself is never offered
             assert_eq!(module.functions[function as usize].params.len(), 1);
             assert_eq!(args[0].as_int(), Some(41));
             match self.mode {
                 1 => return Ok(None),
                 3 => {
-                    *remaining_steps += 1;
+                    *executed_steps = 1;
                     return Ok(None);
                 }
-                4 => return Err(yuz::ast::Diagnostic::new("native failed", Span::new(8, 9))),
-                5 => *remaining_steps = 0,
-                6 => {
-                    *remaining_steps -= 1;
-                    return Ok(None);
+                4 => {
+                    *executed_steps = 2;
+                    return Err(yuz::ast::Diagnostic::new("native failed", Span::new(8, 9)));
                 }
-                _ => {
-                    *remaining_steps = remaining_steps.checked_sub(3).ok_or_else(|| {
-                        yuz::ast::Diagnostic::new("native budget exhausted", Span::default())
-                    })?
-                }
+                5 => *executed_steps = u64::MAX,
+                6 => *executed_steps = u64::MAX - 1,
+                7 => *executed_steps = 0,
+                _ => *executed_steps = 3,
             }
             Ok(Some(if self.mode == 2 {
                 Value::Bool(true)
@@ -805,6 +785,9 @@ fn native_call_hook_validates_results_budget_and_never_replays_errors() {
                     signed: true,
                 }
             }))
+        }
+        fn on_vm_entry(&mut self, _: &Module, _: FunctionId) {
+            self.vm_entries += 1;
         }
     }
     let mut m = module(function(
@@ -847,19 +830,22 @@ fn native_call_hook_validates_results_budget_and_never_replays_errors() {
     let baseline = run(&m);
     assert_eq!(baseline.steps, 7);
     let options = Options {
-        instruction_limit: 7,
         call_depth_limit: 1,
     };
     let mut native = Native {
         mode: 0,
         calls: 0,
-        seen_remaining: 0,
+        seen_executed_steps: 0,
+        vm_entries: 0,
     };
     assert_eq!(
         execute::execute_with_native(&m, &options, &mut native).unwrap(),
         baseline
     );
-    assert_eq!((native.calls, native.seen_remaining), (1, 5));
+    assert_eq!(
+        (native.calls, native.seen_executed_steps, native.vm_entries),
+        (1, 0, 0)
+    );
     assert!(
         execute::execute_with_options(&m, &options)
             .unwrap_err()
@@ -867,7 +853,6 @@ fn native_call_hook_validates_results_budget_and_never_replays_errors() {
             .contains("call depth limit")
     );
     let options = Options {
-        instruction_limit: 16,
         call_depth_limit: 4,
     };
     native.mode = 1;
@@ -875,33 +860,80 @@ fn native_call_hook_validates_results_budget_and_never_replays_errors() {
         execute::execute_with_native(&m, &options, &mut native).unwrap(),
         baseline
     );
-    native.mode = 6;
+    assert_eq!(native.vm_entries, 1);
+    native.mode = 3;
     assert_eq!(
         execute::execute_with_native(&m, &options, &mut native)
             .unwrap()
             .steps,
         baseline.steps + 1
     );
-    for (mode, message) in [
-        (2, "return type"),
-        (3, "increased instruction budget"),
-        (5, "instruction limit"),
-    ] {
+    assert_eq!(native.vm_entries, 2);
+    native.mode = 7;
+    assert_eq!(
+        execute::execute_with_native(&m, &options, &mut native)
+            .unwrap()
+            .steps,
+        baseline.steps - 3
+    );
+    for mode in [5, 6] {
         native.mode = mode;
-        native.calls = 0;
-        assert!(
-            execute::execute_with_native(&m, &options, &mut native)
-                .unwrap_err()
-                .message
-                .contains(message)
+        let result = execute::execute_with_native(&m, &options, &mut native).unwrap();
+        assert_eq!(result.steps, u64::MAX);
+        assert_eq!(result.value, baseline.value);
+        assert_eq!(
+            result.stdout, baseline.stdout,
+            "VM continues after saturation"
         );
-        assert_eq!(native.calls, 1);
     }
+    let mut two_calls = m.clone();
+    two_calls.functions[0].code.insert(
+        2,
+        ins(Op::Call {
+            dst: 1,
+            function: 1,
+            args: vec![0],
+        }),
+    );
+    native.mode = 5;
+    native.calls = 0;
+    let result = execute::execute_with_native(&two_calls, &options, &mut native).unwrap();
+    assert_eq!(result.steps, u64::MAX);
+    assert_eq!(result.stdout, baseline.stdout);
+    assert_eq!(native.calls, 2);
+    native.mode = 2;
+    native.calls = 0;
+    native.vm_entries = 0;
+    assert!(
+        execute::execute_with_native(&m, &options, &mut native)
+            .unwrap_err()
+            .message
+            .contains("return type")
+    );
+    assert_eq!((native.calls, native.vm_entries), (1, 0));
     native.mode = 4;
     native.calls = 0;
     assert_eq!(
         execute::execute_with_native(&m, &options, &mut native).unwrap_err(),
         yuz::ast::Diagnostic::new("native failed", Span::new(8, 9))
     );
-    assert_eq!(native.calls, 1);
+    assert_eq!((native.calls, native.vm_entries), (1, 0));
+}
+
+#[test]
+fn complete_vm_program_returns_after_more_than_ten_million_steps() {
+    // Compile and lower a full finite program, then run only the real VM.
+    // No native mock or reference-runtime instruction counter is involved.
+    let program = yuz::compile(
+        "func main() int{var total=0;for var i=0;i<1500000;i+=1{total+=1;}return total;}",
+    )
+    .unwrap();
+    let module = yuz::vm::lower::lower(&program, "main").unwrap();
+    let result = execute::execute(&module).unwrap();
+    assert_eq!(result.value.as_int(), Some(1_500_000));
+    assert!(
+        result.steps > 10_000_000,
+        "actual VM steps: {}",
+        result.steps
+    );
 }

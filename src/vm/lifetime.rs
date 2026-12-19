@@ -49,7 +49,7 @@ pub fn optimize(module: &mut Module) -> Result<(), Diagnostic> {
     let mut total_code: usize = module.functions.iter().map(|f| f.code.len()).sum();
     let mut replacements = Vec::with_capacity(module.functions.len());
     for f in &module.functions {
-        replacements.push(optimize_function(f, &mut work, &mut total_code)?);
+        replacements.push(optimize_function(module, f, &mut work, &mut total_code)?);
     }
     if replacements.iter().all(Option::is_none) {
         return Ok(());
@@ -72,6 +72,7 @@ pub fn optimize(module: &mut Module) -> Result<(), Diagnostic> {
 }
 
 fn optimize_function(
+    module: &Module,
     f: &Function,
     work: &mut usize,
     total_code: &mut usize,
@@ -91,6 +92,7 @@ fn optimize_function(
     if registers.is_empty() {
         return Ok(None);
     }
+    let flow = super::control::analyze(module, f)?;
     let count = f.code.len();
     let words = registers.len().div_ceil(64);
     let matrix = count
@@ -106,7 +108,7 @@ fn optimize_function(
     live.resize(matrix, 0u64);
     let mut predecessors = vec![Vec::new(); count];
     for pc in 0..count {
-        for next in verify::successors(f, pc).into_iter().flatten() {
+        for next in flow.edges[pc].iter().map(|e| e.target) {
             // Only unreachable falloff may exist in verified input.
             if next < count {
                 predecessors[next].push(pc);
@@ -120,7 +122,7 @@ fn optimize_function(
     let mut bits = vec![0u64; words];
     while let Some(pc) = queue.pop_front() {
         queued[pc] = false;
-        live_out(f, pc, &live, &mut bits, work)?;
+        live_out(f, &flow, pc, &live, &mut bits, work)?;
         if let Some(dst) = verify::destination(&f.code[pc].op) {
             clear(&mut bits, tracked[dst as usize]);
         }
@@ -157,7 +159,16 @@ fn optimize_function(
         // An existing Drop has no reads/destination and needs no optimization.
         if matches!(
             instruction.op,
-            Op::Jump { .. }
+            Op::ScopeEnter { .. }
+                | Op::ScopeExit
+                | Op::HandlerEnter { .. }
+                | Op::HandlerExit
+                | Op::Defer { .. }
+                | Op::CleanupEnd
+                | Op::Transfer { .. }
+                | Op::Throw { .. }
+                | Op::Panic { .. }
+                | Op::Jump { .. }
                 | Op::Branch { .. }
                 | Op::Return { .. }
                 | Op::Trap { .. }
@@ -165,7 +176,7 @@ fn optimize_function(
         ) {
             continue;
         }
-        live_out(f, pc, &live, &mut bits, work)?;
+        live_out(f, &flow, pc, &live, &mut bits, work)?;
         candidates.fill(0);
         let mut operands = 0;
         verify::reads(&instruction.op, |r| {
@@ -213,7 +224,12 @@ fn optimize_function(
     }
     for instruction in &mut output {
         match &mut instruction.op {
-            Op::Jump { target } => *target = targets[*target as usize],
+            Op::Jump { target } | Op::Transfer { target } => *target = targets[*target as usize],
+            Op::ScopeEnter { end, .. } | Op::Defer { end, .. } => *end = targets[*end as usize],
+            Op::HandlerEnter { end, target, .. } => {
+                *end = targets[*end as usize];
+                *target = targets[*target as usize];
+            }
             Op::Branch {
                 if_true, if_false, ..
             } => {
@@ -228,6 +244,7 @@ fn optimize_function(
 
 fn live_out(
     f: &Function,
+    flow: &super::control::Flow,
     pc: usize,
     live: &[u64],
     bits: &mut [u64],
@@ -236,7 +253,7 @@ fn live_out(
     bits.fill(0);
     let words = bits.len();
     charge(work, words, f.code[pc].span)?;
-    for next in verify::successors(f, pc).into_iter().flatten() {
+    for next in flow.edges[pc].iter().map(|e| e.target) {
         if next < f.code.len() {
             charge(work, words, f.code[pc].span)?;
             for (out, input) in bits.iter_mut().zip(&live[next * words..(next + 1) * words]) {

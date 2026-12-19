@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 pub type Register = u32;
 pub type FunctionId = u32;
-pub const FORMAT_VERSION: u32 = 2;
+pub const FORMAT_VERSION: u32 = 3;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ValueType {
     Unit,
@@ -14,6 +14,7 @@ pub enum ValueType {
     Int { bits: u8, signed: bool },
     Float { bits: u8 },
     String,
+    Error,
     List { element: Box<ValueType> },
     Array { element: Box<ValueType>, len: usize },
     Slice { element: Box<ValueType> },
@@ -41,7 +42,11 @@ impl ValueType {
     pub fn is_reference(&self) -> bool {
         matches!(
             self.payload(),
-            Self::String | Self::List { .. } | Self::Array { .. } | Self::Slice { .. }
+            Self::String
+                | Self::Error
+                | Self::List { .. }
+                | Self::Array { .. }
+                | Self::Slice { .. }
         )
     }
     pub fn element(&self) -> Option<&Self> {
@@ -71,6 +76,49 @@ pub struct Parameter {
 pub use crate::stdlib::Builtin;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Op {
+    /// Effect marker: a fallible function stays on the managed VM ABI.
+    Throws,
+    Panic {
+        src: Register,
+    },
+    ErrorNew {
+        dst: Register,
+        message: Register,
+    },
+    ErrorMessage {
+        dst: Register,
+        src: Register,
+    },
+    Throw {
+        src: Register,
+    },
+    ReadText {
+        dst: Register,
+        key: Register,
+        resource: bool,
+    },
+    /// Paired lexical region; owners are released only after its defers.
+    ScopeEnter {
+        end: u32,
+        owned: Vec<Register>,
+    },
+    ScopeExit,
+    HandlerEnter {
+        end: u32,
+        target: u32,
+        error: Register,
+    },
+    HandlerExit,
+    /// Inline compiled body is skipped at registration, entered during unwind.
+    Defer {
+        end: u32,
+        captures: Vec<Register>,
+    },
+    CleanupEnd,
+    /// Outward control transfer, with cleanup before resuming at target.
+    Transfer {
+        target: u32,
+    },
     Drop {
         src: Register,
     },

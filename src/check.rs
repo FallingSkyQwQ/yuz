@@ -978,6 +978,11 @@ impl Checker<'_> {
         Ok(())
     }
     fn field_type(&self, t: &Type, field: &str, span: Span) -> Result<Type> {
+        if matches!(t, Type::Named(n, args) if n == "Error" && args.is_empty())
+            && field == "message"
+        {
+            return Ok(Type::named("string"));
+        }
         let d = self
             .structs
             .get(name(t))
@@ -2387,6 +2392,9 @@ impl Checker<'_> {
         }
         if !type_args.is_empty() && crate::stdlib::is_standard_callable(&canonical) {
             return Err(err("builtin does not accept generic arguments", span));
+        }
+        if crate::stdlib::is_standard_callable(&canonical) && args.iter().any(|arg| arg.mutable) {
+            return Err(err("builtin does not accept ref arguments", span));
         }
         if let Some(builtin) = crate::stdlib::Builtin::from_name(&canonical) {
             return self.standard_builtin(builtin, args, span);

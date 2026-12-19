@@ -1,0 +1,39 @@
+use std.io;
+
+func leaf(value int) int {
+    return value + 1;
+}
+
+func saved() int {
+    var value = 1;
+    defer { value = 2; }
+    return value;
+}
+
+func fail() int throws {
+    var state = "entered";
+    defer { io.println(state); }
+    state = "callee cleanup";
+    throw Error("failed");
+}
+
+func main() {
+    defer { io.println("done"); }
+    try {
+        io.println(fail());
+    } catch error {
+        io.println(error.message());
+    }
+    var state = 1;
+    {
+        defer { io.println(state); }
+        state = 2;
+    }
+    assert_eq(saved(), 1);
+    var total = 0;
+    for var index = 0; index < 128; index += 1 {
+        total += leaf(index);
+    }
+    assert_eq(total, 8256);
+    io.println(total);
+}

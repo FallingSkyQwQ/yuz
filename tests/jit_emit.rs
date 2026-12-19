@@ -72,7 +72,7 @@ fn conversion(source: ValueType, target: ValueType) -> Function {
 }
 
 #[test]
-fn scalar_abi_charges_every_pc_and_guards_wrapping_division_and_loops() {
+fn scalar_abi_counts_every_pc_saturatingly_and_guards_wrapping_division_and_loops() {
     let mut functions = vec![unit_function()];
     for bits in [8, 16, 32, 64] {
         for signed in [true, false] {
@@ -158,18 +158,39 @@ fn scalar_abi_charges_every_pc_and_guards_wrapping_division_and_loops() {
     assert!(
         emission
             .ir
-            .contains("ptr noalias readonly %args, ptr noalias %out, ptr noalias %budget")
+            .contains("ptr noalias readonly %args, ptr noalias %out, ptr noalias %steps")
     );
     for (id, f) in m.functions.iter().enumerate() {
         let body = kernel(&emission.ir, id);
         assert_eq!(
-            body.matches("load i64, ptr %budget, align 8").count(),
+            body.matches("load i64, ptr %steps, align 8").count(),
             f.code.len()
         );
-        assert_eq!(body.matches("sub i64 %budget_").count(), f.code.len());
-        assert_eq!(body.matches("ret i32 1").count(), f.code.len());
+        assert_eq!(body.matches(" = add i64 %steps_").count(), f.code.len());
+        assert_eq!(body.matches(" = select i1 %full_").count(), f.code.len());
+        assert!(!body.contains("ret i32 1"));
+        for forbidden in [
+            "%budget",
+            "%empty_",
+            "%remaining_",
+            "limit",
+            "sub i64 %steps_",
+        ] {
+            assert!(!body.contains(forbidden), "unexpected {forbidden}");
+        }
         for pc in 0..f.code.len() {
-            assert!(body.contains(&format!("bb{pc}:")));
+            assert!(body.contains(&format!(
+                "bb{pc}:
+  %steps_{pc} = load i64, ptr %steps, align 8
+  %full_{pc} = icmp eq i64 %steps_{pc}, -1
+  %incremented_{pc} = add i64 %steps_{pc}, 1
+  %counted_{pc} = select i1 %full_{pc}, i64 -1, i64 %incremented_{pc}
+  store i64 %counted_{pc}, ptr %steps, align 8"
+            )));
+            assert!(
+                !body.contains(&format!("op{pc}:")),
+                "counting does not gate PC execution"
+            );
         }
         assert!(body.contains("ret i32 0"));
         if id == 0 {
@@ -600,12 +621,19 @@ fn eligibility_never_emits_heap_calls_or_effects_and_limits_text_after_verifying
             },
             span: Span::default()
         };
-        100_000
+        150_000
     ];
     huge.code.push(Instruction {
         op: Op::Return { src: 0 },
         span: Span::default(),
     });
-    let diagnostic = emitter::emit(&module(vec![huge])).unwrap_err();
+    // Counting has fewer blocks than the old kernel, but IR remains size-bounded.
+    let diagnostic = match emitter::emit(&module(vec![huge])) {
+        Err(diagnostic) => diagnostic,
+        Ok(emission) => panic!(
+            "expected IR size rejection, emitted {} bytes",
+            emission.ir.len()
+        ),
+    };
     assert!(diagnostic.message.contains("32 MiB"));
 }

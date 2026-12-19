@@ -740,19 +740,9 @@ fn closure_free_variables(params: &[Parameter], body: &[Stmt]) -> BTreeSet<Strin
             }
             CaptureWork::Block(body, names) => {
                 work.push(CaptureWork::Exit);
-                // The interpreter runs deferred bodies after this block's
-                // declarations, in LIFO order, against the completed scope.
-                work.extend(
-                    body.iter()
-                        .filter(|s| matches!(&s.kind, StmtKind::Defer(_)))
-                        .map(CaptureWork::Stmt),
-                );
-                work.extend(
-                    body.iter()
-                        .rev()
-                        .filter(|s| !matches!(&s.kind, StmtKind::Defer(_)))
-                        .map(CaptureWork::Stmt),
-                );
+                // Deferred free names bind at registration, not after later
+                // declarations; mutable capture cells remain shared and late-read.
+                work.extend(body.iter().rev().map(CaptureWork::Stmt));
                 work.push(CaptureWork::Enter(names));
             }
             CaptureWork::Expr(expr) => {
@@ -1769,6 +1759,15 @@ impl<'a> Runtime<'a> {
         }
     }
     // Read types only: supplying RHS literal context must not execute or reorder it.
+    fn error_property_type(&self, base: &Expr, env: &Rc<Environment>) -> bool {
+        let Some(mut ty) = self.operand_hint(base, env) else {
+            return false;
+        };
+        while let Type::Nullable(inner) = ty {
+            ty = *inner;
+        }
+        matches!(ty, Type::Named(n, args) if n == "Error" && args.is_empty())
+    }
     fn operand_hint(&self, e: &Expr, env: &Rc<Environment>) -> Option<Type> {
         match &e.kind {
             ExprKind::Int(_) => Some(Type::named("int64")),
@@ -2156,6 +2155,9 @@ impl<'a> Runtime<'a> {
                 if matches!(value, Value::Null) {
                     return Err(self.error("field access on null", e.span));
                 }
+                if name == "message" && self.error_property_type(base, env) {
+                    return self.thrown_message(&value, e.span).map(Value::String);
+                }
                 if let Value::Struct { fields, .. } = &value {
                     if let Some(field) = fields.get(name) {
                         return Ok(field.clone());
@@ -2235,6 +2237,9 @@ impl<'a> Runtime<'a> {
                 let value = self.eval(base, env)?;
                 if matches!(value, Value::Null) {
                     return Ok(Value::Null);
+                }
+                if name == "message" && self.error_property_type(base, env) {
+                    return self.thrown_message(&value, e.span).map(Value::String);
                 }
                 self.field_value(value, name, e.span)
             }
@@ -2961,14 +2966,23 @@ impl<'a> Runtime<'a> {
         for s in body {
             if let StmtKind::Defer(body) = &s.kind {
                 self.tick(s.span)?;
-                defers.push((body, s.span));
+                let captured = Environment::new(None);
+                {
+                    let mut bindings = captured.bindings.borrow_mut();
+                    for name in closure_free_variables(&[], body) {
+                        if let Some(binding) = env.lookup(&name) {
+                            bindings.insert(name, binding);
+                        }
+                    }
+                }
+                defers.push((body, s.span, captured));
             } else if let Err(signal) = self.statement(s, &env) {
                 result = Err(signal);
                 break;
             }
         }
-        for (body, span) in defers.into_iter().rev() {
-            match self.block(body, &env) {
+        for (body, span, captured) in defers.into_iter().rev() {
+            match self.block(body, &captured) {
                 Ok(()) => {}
                 Err(Signal::Return(_) | Signal::Break(_) | Signal::Continue(_)) => {
                     result = Err(self.error("defer body cannot return, break, or continue", span))

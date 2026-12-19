@@ -441,42 +441,87 @@ fn nullable_reference_temporaries_and_lexical_bindings_release_before_next_call(
     assert!(stats.peak_live_bytes() > 0);
 }
 #[test]
-fn nullable_pop_get_old_backing_and_array_copies_release_on_every_budget_exit() {
+fn nullable_pop_get_old_backing_and_array_copies_release_on_every_diagnostic_stage() {
     let module = nullable_module(
-        r#"func main(){
-        const values List[Array[string?,2]?]=[Array[string?,2]([null,"payload"])];
-        const old=values[:];const copied=values.clone();
-        const read=values.get(0)??null;
-        const popped=values.pop()??null;assert(values.get(0)==null);
-        const array=popped??Array[string?,2]([null,null]);array[1]="changed";
-        values.push(Array[string?,2](["new",null]));
-        const retained=old.get(0)??null;const snapshot=read??Array[string?,2]([null,null]);
+        r#"func checkpoint(stage int){}func main(){
+        checkpoint(0);
+        const values List[Array[string?,2]?]=[Array[string?,2]([null,"payload"])];checkpoint(1);
+        const old=values[:];checkpoint(2);const copied=values.clone();checkpoint(3);
+        const read=values.get(0)??null;checkpoint(4);
+        const popped=values.pop()??null;checkpoint(5);assert(values.get(0)==null);
+        const array=popped??Array[string?,2]([null,null]);array[1]="changed";checkpoint(6);
+        values.push(Array[string?,2](["new",null]));checkpoint(7);
+        const retained=old.get(0)??null;const snapshot=read??Array[string?,2]([null,null]);checkpoint(8);
         const maybe Array[string?,2]?=Array[string?,2]([null,"borrowed"]);
-        if maybe!=null{const borrowed View[string?]=maybe;borrowed[1]="alias";assert_eq(maybe[1]??"","alias");}
-        assert_eq(snapshot[1]??"","payload");std.io.println(copied);
+        if maybe!=null{const borrowed View[string?]=maybe;borrowed[1]="alias";assert_eq(maybe[1]??"","alias");checkpoint(9);}
+        checkpoint(10);
+        assert_eq(snapshot[1]??"","payload");std.io.println(copied);checkpoint(11);
     }"#,
     );
     let stats = MemoryStats::default();
     let result = run(&module, &stats);
-    let steps = result.steps;
+    assert!(result.steps > 0);
     drop(result);
     assert_eq!((stats.live_bytes(), stats.live_allocations()), (0, 0));
-    for limit in 0..steps {
+    struct FailAt {
+        stage: i64,
+        calls: Vec<i64>,
+        vm_entries: usize,
+    }
+    impl NativeDispatcher for FailAt {
+        fn call(
+            &mut self,
+            m: &Module,
+            f: FunctionId,
+            args: &[Value],
+            steps: &mut u64,
+        ) -> Result<Option<Value>, Diagnostic> {
+            assert_eq!(m.functions[f as usize].name, "checkpoint");
+            assert_eq!(*steps, 0);
+            *steps = 1;
+            let stage = args[0].as_int().unwrap();
+            self.calls.push(stage);
+            if stage == self.stage {
+                Err(Diagnostic::new(
+                    "nullable checkpoint failure",
+                    m.functions[f as usize].span,
+                ))
+            } else {
+                Ok(Some(Value::Unit))
+            }
+        }
+        fn on_vm_entry(&mut self, _: &Module, _: FunctionId) {
+            self.vm_entries += 1;
+        }
+    }
+    for stage in 0..12 {
         let stats = MemoryStats::default();
-        let options = Options {
-            instruction_limit: limit,
-            ..Default::default()
+        let mut native = FailAt {
+            stage,
+            calls: vec![],
+            vm_entries: 0,
         };
-        let error = execute::execute_with_memory_stats(&module, &options, &stats).unwrap_err();
-        assert!(
-            error.message.contains("instruction limit"),
-            "limit={limit}: {error}"
+        let error = execute::execute_with_native_and_memory_stats(
+            &module,
+            &Options::default(),
+            &mut native,
+            &stats,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.message, "nullable checkpoint failure",
+            "stage={stage}"
         );
+        assert_eq!(native.calls, (0..=stage).collect::<Vec<_>>());
+        assert_eq!(native.vm_entries, 0, "native errors must not replay");
         assert_eq!(
             (stats.live_bytes(), stats.live_allocations()),
             (0, 0),
-            "limit={limit}"
+            "stage={stage}"
         );
+        if stage > 0 {
+            assert!(stats.peak_live_bytes() > 0);
+        }
     }
 }
 #[test]

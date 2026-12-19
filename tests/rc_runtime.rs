@@ -122,7 +122,7 @@ fn closures_capture_only_lexically_free_bindings_and_actual_ref_views() {
             assert_eq(local()(),9);
             const arm=func(){switch 9 {case x:return ()=>x;}};
             assert_eq(arm()(),9);
-            const deferred=func(){defer {assert_eq(x,9);}const x=9;};
+            const deferred=func(){const x=9;defer {assert_eq(x,9);}};
             deferred();
             return f;
         }
@@ -142,6 +142,10 @@ fn closures_capture_only_lexically_free_bindings_and_actual_ref_views() {
             assert_eq(w,weak(callback));assert(weak(()=>7).get()==null);
         }
     "#);
+    rejects(
+        "func f(ref x int){const c=func(){defer{assert_eq(x,9);}const x=9;};c();}func main(){var x=1;f(ref x);}",
+        "views must not escape",
+    );
     rejects(
         "func f(ref x int){const c=()=>x;}func main(){var x=1;f(ref x);}",
         "views must not escape",

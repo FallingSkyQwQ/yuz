@@ -103,8 +103,8 @@ fn ty(ty: &ValueType) -> String {
 
 /// Verify every function before eligibility selection. Skipped functions have
 /// no kernel symbol: the parent's dispatcher may decline them with None.
-/// Kernel ABI: u64 argument/value bit slots, u64 remaining budget, i32 status
-/// (0 success, 1 exhausted, 2 division by zero). On error out contains the PC.
+/// Kernel ABI: u64 argument/value bit slots, accumulated saturating u64 steps,
+/// i32 status (0 success, 2 division by zero). On error out contains the PC.
 pub fn eligible_functions(module: &Module) -> Result<Vec<FunctionId>, Diagnostic> {
     verify::verify(module)?;
     Ok(module
@@ -184,7 +184,7 @@ impl Kernel<'_> {
             .line(format_args!("  store {t} {value}, ptr %r{r}"))
     }
     fn emit(&mut self, id: FunctionId) -> Result<(), Diagnostic> {
-        self.text.line(format_args!("define i32 @yuz_kernel_{id}(ptr noalias readonly %args, ptr noalias %out, ptr noalias %budget) {{"))?;
+        self.text.line(format_args!("define i32 @yuz_kernel_{id}(ptr noalias readonly %args, ptr noalias %out, ptr noalias %steps) {{"))?;
         self.text.line(format_args!("entry:"))?;
         for (r, register) in self.f.registers.iter().enumerate() {
             self.text
@@ -220,20 +220,18 @@ impl Kernel<'_> {
             self.text.span = instruction.span;
             self.text.line(format_args!("bb{pc}:"))?;
             self.text.line(format_args!(
-                "  %budget_{pc} = load i64, ptr %budget, align 8"
+                "  %steps_{pc} = load i64, ptr %steps, align 8"
             ))?;
             self.text
-                .line(format_args!("  %empty_{pc} = icmp eq i64 %budget_{pc}, 0"))?;
-            self.text.line(format_args!(
-                "  br i1 %empty_{pc}, label %limit{pc}, label %op{pc}"
-            ))?;
-            self.text.line(format_args!("limit{pc}:"))?;
-            self.status(pc, 1)?;
-            self.text.line(format_args!("op{pc}:"))?;
+                .line(format_args!("  %full_{pc} = icmp eq i64 %steps_{pc}, -1"))?;
+            // Unflagged LLVM add wraps; select keeps MAX instead of the wrapped zero.
             self.text
-                .line(format_args!("  %remaining_{pc} = sub i64 %budget_{pc}, 1"))?;
+                .line(format_args!("  %incremented_{pc} = add i64 %steps_{pc}, 1"))?;
             self.text.line(format_args!(
-                "  store i64 %remaining_{pc}, ptr %budget, align 8"
+                "  %counted_{pc} = select i1 %full_{pc}, i64 -1, i64 %incremented_{pc}"
+            ))?;
+            self.text.line(format_args!(
+                "  store i64 %counted_{pc}, ptr %steps, align 8"
             ))?;
             self.instruction(pc, &instruction.op)?;
         }

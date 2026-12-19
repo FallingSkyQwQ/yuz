@@ -34,7 +34,7 @@ fn llvm_runs_native_scalar_kernels_with_vm_semantics() {
 }
 #[test]
 #[ignore = "requires YUZ_LLVM_LIBRARY"]
-fn llvm_errors_and_budget_are_terminal() {
+fn llvm_errors_are_terminal_and_finite_loops_complete_normally() {
     for source in [
         "func main() float{return 1.0/0.0;}",
         "func main() float32{return float32(1.0)/float32(-0.0);}",
@@ -60,18 +60,19 @@ fn llvm_errors_and_budget_are_terminal() {
             .message
             .contains("division by zero")
     );
-    let m = module("func spin(){loop{}}func main(){spin();}");
-    let options = Options {
-        instruction_limit: 128,
-        call_depth_limit: 16,
-    };
-    assert!(
-        native::execute_report(&m, &options)
-            .err()
-            .unwrap()
-            .message
-            .contains("instruction limit")
+    let m = module(
+        "func count(n int) int{var total=0;for i in 0..n{total+=1;}return total;}func main() int{return count(1000);}",
     );
+    let expected = execute::execute(&m).unwrap();
+    let actual = native::execute_report(
+        &m,
+        &Options {
+            call_depth_limit: 16,
+        },
+    )
+    .unwrap();
+    assert!(actual.execution.steps > 128);
+    assert_eq!(actual.execution, expected);
     let m = module("func main() int64{return int64(-9223372036854775808)/int64(-1);}");
     assert_eq!(native::execute(&m).unwrap().value.as_int(), Some(i64::MIN));
 }
@@ -156,4 +157,116 @@ fn llvm_preserves_full_unsigned_literal_magnitude_and_conversions() {
     assert_eq!(report.execution, expected);
     assert!(report.native_calls >= 5);
     assert!(report.compiled_functions >= 4);
+}
+
+#[test]
+#[ignore = "requires YUZ_LLVM_LIBRARY or llvm-static"]
+fn kernel_accumulates_steps_from_nonzero_and_saturates_without_hiding_errors() {
+    use yuz::vm::{
+        execute::{NativeDispatcher, Value},
+        ir::Op,
+    };
+    let m = module(
+        "func next(n int) int{return n+1;}func divide(n int) int{return 1/n;}func main() int{return next(41)+divide(1);}",
+    );
+    let mut dispatcher = native::Dispatcher::new(&m, &native::library_path().unwrap()).unwrap();
+    let next = m.functions.iter().position(|f| f.name == "next").unwrap();
+    // The lowering appends an unreachable nonunit sentinel after Return.
+    // Only the executed linear prefix contributes to the native step count.
+    let count = m.functions[next]
+        .code
+        .iter()
+        .position(|i| matches!(i.op, Op::Return { .. }))
+        .unwrap() as u64
+        + 1;
+    let arg = |value| Value::Int {
+        value,
+        bits: 64,
+        signed: true,
+    };
+    for initial in [0, 1_000, u64::MAX - 1, u64::MAX] {
+        let mut steps = initial;
+        let value = dispatcher
+            .call(&m, next as u32, &[arg(41)], &mut steps)
+            .unwrap()
+            .unwrap();
+        assert_eq!(value.as_int(), Some(42));
+        assert_eq!(steps, initial.saturating_add(count));
+    }
+    let divide = m.functions.iter().position(|f| f.name == "divide").unwrap();
+    let failure_pc = m.functions[divide]
+        .code
+        .iter()
+        .position(|i| {
+            matches!(
+                i.op,
+                Op::Binary {
+                    op: yuz::ast::BinaryOp::Div,
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    for initial in [0, u64::MAX] {
+        let mut steps = initial;
+        let error = dispatcher
+            .call(&m, divide as u32, &[arg(0)], &mut steps)
+            .unwrap_err();
+        assert!(error.message.contains("division by zero"));
+        assert_eq!(steps, initial.saturating_add(failure_pc as u64 + 1));
+    }
+    assert_eq!(dispatcher.native_calls, 6);
+    dispatcher.native_calls = u64::MAX;
+    let mut steps = u64::MAX;
+    assert_eq!(
+        dispatcher
+            .call(&m, next as u32, &[arg(41)], &mut steps)
+            .unwrap()
+            .unwrap()
+            .as_int(),
+        Some(42)
+    );
+    assert_eq!(dispatcher.native_calls, u64::MAX);
+    assert_eq!(steps, u64::MAX);
+}
+
+#[test]
+fn cold_and_managed_vm_calls_saturate_statistics_without_an_llvm_sdk() {
+    let m = module(
+        "func cold(n int) int{return n+1;}func managed(n int) int{defer{assert(n>0);}return n;}func main() int{return cold(managed(1));}",
+    );
+    let expected = execute::execute(&m).unwrap();
+    let mut dispatcher = native::TieredDispatcher::new(
+        &m,
+        std::path::Path::new("__missing_llvm_library__"),
+        native::TieringPolicy {
+            hot_threshold: 100,
+            max_compiled_functions: 8,
+        },
+    )
+    .unwrap();
+    dispatcher.vm_calls = u64::MAX;
+    let actual = execute::execute_with_native(&m, &Options::default(), &mut dispatcher).unwrap();
+    assert_eq!(actual, expected);
+    assert_eq!(dispatcher.vm_calls, u64::MAX);
+    assert_eq!(dispatcher.native_calls, 0);
+    assert_eq!(dispatcher.compilation_failures, 0);
+    assert!(dispatcher.last_compile_error.is_none());
+    let mut ordinary = native::TieredDispatcher::new(
+        &m,
+        std::path::Path::new("__missing_llvm_library__"),
+        native::TieringPolicy {
+            hot_threshold: 100,
+            max_compiled_functions: 8,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        execute::execute_with_native(&m, &Options::default(), &mut ordinary).unwrap(),
+        expected
+    );
+    assert_eq!(
+        ordinary.vm_calls, 2,
+        "managed calls and cold scalar calls both enter the VM"
+    );
 }

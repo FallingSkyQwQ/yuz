@@ -397,27 +397,68 @@ fn arm_bindings_release_on_normal_break_continue_and_return_edges() {
     assert_eq!((stats.live_bytes(), stats.live_allocations()), (0, 0));
 }
 #[test]
-fn budget_errors_clean_up_live_switch_and_arm_owners() {
+fn native_diagnostics_clean_up_live_switch_and_arm_owners_without_replay() {
     let (_, m) = checked(
-        r#"func main(){const list=["kept"];switch "arm"{case bound:loop{std.io.println(bound);list[0]=bound;}}}"#,
+        r#"func checkpoint(stage int){}func main(){checkpoint(0);const list=["kept"];checkpoint(1);switch "arm"{case bound:for i in 0..3{checkpoint(2);list[0]=bound;checkpoint(3);}}checkpoint(4);}"#,
     );
-    let mut saw_allocations = false;
-    for instruction_limit in 0..80 {
+    struct FailAt {
+        stage: i64,
+        calls: Vec<i64>,
+        vm_entries: usize,
+    }
+    impl NativeDispatcher for FailAt {
+        fn call(
+            &mut self,
+            m: &Module,
+            f: FunctionId,
+            args: &[Value],
+            steps: &mut u64,
+        ) -> Result<Option<Value>, Diagnostic> {
+            assert_eq!(m.functions[f as usize].name, "checkpoint");
+            assert_eq!(*steps, 0);
+            *steps = 1;
+            let stage = args[0].as_int().unwrap();
+            self.calls.push(stage);
+            if stage == self.stage {
+                Err(Diagnostic::new(
+                    "checkpoint failure",
+                    m.functions[f as usize].span,
+                ))
+            } else {
+                Ok(Some(Value::Unit))
+            }
+        }
+        fn on_vm_entry(&mut self, _: &Module, _: FunctionId) {
+            self.vm_entries += 1;
+        }
+    }
+    for stage in 0..5 {
         let stats = MemoryStats::default();
-        let options = Options {
-            instruction_limit,
-            ..Options::default()
+        let mut native = FailAt {
+            stage,
+            calls: vec![],
+            vm_entries: 0,
         };
-        let error = execute::execute_with_memory_stats(&m, &options, &stats).unwrap_err();
-        assert!(error.message.contains("instruction limit reached"));
-        saw_allocations |= stats.peak_live_bytes() > 0;
+        let error = execute::execute_with_native_and_memory_stats(
+            &m,
+            &Options::default(),
+            &mut native,
+            &stats,
+        )
+        .unwrap_err();
+        assert_eq!(error.message, "checkpoint failure");
+        assert_eq!(native.calls.last(), Some(&stage));
+        assert_eq!(native.calls.iter().filter(|&&n| n == stage).count(), 1);
+        assert_eq!(native.vm_entries, 0, "native error must not replay in VM");
         assert_eq!(
             (stats.live_bytes(), stats.live_allocations()),
             (0, 0),
-            "budget {instruction_limit}"
+            "stage {stage}"
         );
+        if stage > 0 {
+            assert!(stats.peak_live_bytes() > 0);
+        }
     }
-    assert!(saw_allocations);
 }
 #[test]
 fn trap_is_counted_register_free_terminal_and_roundtrips() {
@@ -436,14 +477,14 @@ fn trap_is_counted_register_free_terminal_and_roundtrips() {
         Diagnostic::new("terminal 猫", Span::new(10, 20))
     );
     let options = Options {
-        instruction_limit: 0,
+        call_depth_limit: 0,
         ..Options::default()
     };
     assert!(
         execute::execute_with_options(&decoded, &options)
             .unwrap_err()
             .message
-            .contains("instruction limit")
+            .contains("call depth limit")
     );
 }
 #[test]
@@ -618,7 +659,7 @@ fn cases_have_independent_scopes_and_bindings_do_not_escape() {
 #[test]
 fn heap_budget_errors_clean_up_live_switch_arm_and_partial_work() {
     let (_, m) = checked(
-        r#"func main(){switch "arm"{case bound:var text=bound;const held List[string]=[];for i in 0..21{text=text+text;}loop{held.push(text+"x");}}}"#,
+        r#"func main(){switch "arm"{case bound:var text=bound;const held List[string]=[];for i in 0..21{text=text+text;}for i in 0..32{held.push(text+"x");}}}"#,
     );
     let stats = MemoryStats::default();
     let error = execute::execute_with_memory_stats(&m, &Options::default(), &stats).unwrap_err();

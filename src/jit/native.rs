@@ -286,7 +286,7 @@ impl NativeDispatcher for Dispatcher<'_> {
         module: &Module,
         function: FunctionId,
         args: &[Value],
-        remaining_steps: &mut u64,
+        executed_steps: &mut u64,
     ) -> Result<Option<Value>, Diagnostic> {
         if !std::ptr::eq(module, self.module) {
             return Err(error("dispatcher belongs to a different module"));
@@ -323,11 +323,10 @@ impl NativeDispatcher for Dispatcher<'_> {
         }
         let arguments: Vec<u64> = args.iter().map(encode).collect::<Result<_, _>>()?;
         let mut out = 0;
-        self.native_calls += 1;
-        let status = unsafe { kernel(arguments.as_ptr(), &mut out, remaining_steps) };
+        self.native_calls = self.native_calls.saturating_add(1);
+        let status = unsafe { kernel(arguments.as_ptr(), &mut out, executed_steps) };
         match status {
             0 => Ok(Some(decode(out, &f.return_type)?)),
-            1 => Err(Diagnostic::new("LLVM: instruction limit exceeded", f.span)),
             2 => {
                 let span = f.code.get(out as usize).map(|i| i.span).unwrap_or(f.span);
                 Err(Diagnostic::new("LLVM: division by zero", span))
@@ -367,19 +366,27 @@ pub fn execute(module: &Module) -> Result<Execution, Diagnostic> {
     Ok(execute_report(module, &Options::default())?.execution)
 }
 pub fn execute_report(module: &Module, options: &Options) -> Result<RunReport, Diagnostic> {
+    execute_report_with_resources(module, options, &Default::default())
+}
+pub fn execute_report_with_resources(
+    module: &Module,
+    options: &Options,
+    resources: &BTreeMap<String, Vec<u8>>,
+) -> Result<RunReport, Diagnostic> {
     crate::vm::verify::verify(module)?;
     let mut dispatcher = Dispatcher::new(module, &library_path()?)?;
     let compiled_functions = dispatcher.kernels.len();
-    let mut budget = options.instruction_limit;
-    let execution = if let Some(value) = dispatcher.call(module, module.entry, &[], &mut budget)? {
-        Execution {
-            stdout: String::new(),
-            value,
-            steps: options.instruction_limit - budget,
-        }
-    } else {
-        execute::execute_with_native(module, options, &mut dispatcher)?
-    };
+    let mut executed_steps = 0;
+    let execution =
+        if let Some(value) = dispatcher.call(module, module.entry, &[], &mut executed_steps)? {
+            Execution {
+                stdout: String::new(),
+                value,
+                steps: executed_steps,
+            }
+        } else {
+            execute::execute_with_native_and_resources(module, options, &mut dispatcher, resources)?
+        };
     Ok(RunReport {
         execution,
         native_calls: dispatcher.native_calls,
@@ -451,7 +458,7 @@ impl NativeDispatcher for TieredDispatcher<'_> {
         module: &Module,
         function: FunctionId,
         args: &[Value],
-        remaining: &mut u64,
+        executed_steps: &mut u64,
     ) -> Result<Option<Value>, Diagnostic> {
         if !std::ptr::eq(module, self.module) {
             return Err(error("dispatcher belongs to a different module"));
@@ -462,8 +469,8 @@ impl NativeDispatcher for TieredDispatcher<'_> {
             .ok_or_else(|| error("function ID out of bounds"))?;
         *count = count.saturating_add(1);
         if let Some(compiled) = self.compiled.get_mut(&function) {
-            self.native_calls += 1;
-            return compiled.call(module, function, args, remaining);
+            self.native_calls = self.native_calls.saturating_add(1);
+            return compiled.call(module, function, args, executed_steps);
         }
         if !self.disabled.contains(&function)
             && self.eligible[function as usize]
@@ -472,14 +479,14 @@ impl NativeDispatcher for TieredDispatcher<'_> {
         {
             match Dispatcher::new_function(self.module, function, &self.path) {
                 Ok(mut compiled) => {
-                    self.native_calls += 1;
-                    let result = compiled.call(module, function, args, remaining);
+                    self.native_calls = self.native_calls.saturating_add(1);
+                    let result = compiled.call(module, function, args, executed_steps);
                     self.compiled.insert(function, compiled);
                     return result;
                 }
                 Err(e) => {
                     self.disabled.insert(function);
-                    self.compilation_failures += 1;
+                    self.compilation_failures = self.compilation_failures.saturating_add(1);
                     let declaration = &self.module.functions[function as usize];
                     self.last_compile_error = Some(Diagnostic::new(
                         format!("{}: {}", declaration.name, e.message),
@@ -488,8 +495,10 @@ impl NativeDispatcher for TieredDispatcher<'_> {
                 }
             }
         }
-        self.vm_calls += 1;
         Ok(None)
+    }
+    fn on_vm_entry(&mut self, _module: &Module, _function: FunctionId) {
+        self.vm_calls = self.vm_calls.saturating_add(1);
     }
 }
 pub fn execute_tiered(
@@ -498,8 +507,18 @@ pub fn execute_tiered(
     policy: TieringPolicy,
     path: &Path,
 ) -> Result<TieredReport, Diagnostic> {
+    execute_tiered_with_resources(module, options, policy, path, &Default::default())
+}
+pub fn execute_tiered_with_resources(
+    module: &Module,
+    options: &Options,
+    policy: TieringPolicy,
+    path: &Path,
+    resources: &BTreeMap<String, Vec<u8>>,
+) -> Result<TieredReport, Diagnostic> {
     let mut dispatcher = TieredDispatcher::new(module, path, policy)?;
-    let execution = execute::execute_with_native(module, options, &mut dispatcher)?;
+    let execution =
+        execute::execute_with_native_and_resources(module, options, &mut dispatcher, resources)?;
     Ok(TieredReport {
         execution,
         native_calls: dispatcher.native_calls,

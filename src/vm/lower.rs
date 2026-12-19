@@ -106,12 +106,6 @@ impl<'a> Context<'a> {
             .declarations
             .get(name)
             .ok_or_else(|| LowerError::invalid(format!("unknown function `{name}`"), span))?;
-        if declaration.throws {
-            return Err(LowerError::unsupported(
-                "fallible functions require the reference engine",
-                span,
-            ));
-        }
         if declaration
             .generics
             .iter()
@@ -164,6 +158,7 @@ fn source_type(ty: &ValueType) -> Type {
         ValueType::Bool => Type::named("bool"),
         ValueType::Char => Type::named("char"),
         ValueType::String => Type::named("string"),
+        ValueType::Error => Type::named("Error"),
         ValueType::Int { bits, signed } => {
             Type::named(format!("{}{bits}", if *signed { "int" } else { "uint" }))
         }
@@ -273,6 +268,7 @@ fn value_type(ty: &Type, span: Span) -> Result<ValueType> {
             "bool" => ValueType::Bool,
             "char" => ValueType::Char,
             "string" => ValueType::String,
+            "Error" => ValueType::Error,
             _ => {
                 return Err(LowerError::unsupported(
                     format!("type `{n}` is not supported by bytecode"),
@@ -301,6 +297,7 @@ struct Local {
 }
 #[derive(Default)]
 struct Scope {
+    entry: Option<usize>,
     locals: BTreeMap<String, Local>,
     // Includes hidden iterator snapshots as well as named bindings.
     owned: Vec<Register>,
@@ -313,6 +310,7 @@ struct Loop {
     reachable_break: bool,
 }
 struct Builder<'a, 'b> {
+    structured: bool,
     cx: &'b mut Context<'a>,
     registers: Vec<ValueType>,
     code: Vec<Instruction>,
@@ -331,7 +329,9 @@ impl<'a, 'b> Builder<'a, 'b> {
                     p.name.clone(),
                     Local {
                         reg: i as Register,
-                        mutable: false,
+                        // Ordinary parameters may reassign their own value.
+                        // Parameter.mutable describes ref mode, not this local.
+                        mutable: true,
                     },
                 )
                 .is_some()
@@ -340,10 +340,12 @@ impl<'a, 'b> Builder<'a, 'b> {
             }
         }
         Ok(Self {
+            structured: f.throws || control_body(&f.body),
             cx,
             registers: sig.params,
             code: Vec::new(),
             scopes: vec![Scope {
+                entry: None,
                 owned: scope.values().map(|local| local.reg).collect(),
                 locals: scope,
             }],
@@ -354,6 +356,9 @@ impl<'a, 'b> Builder<'a, 'b> {
         })
     }
     fn build(mut self, f: &ast::Function) -> Result<ir::Function> {
+        if f.throws {
+            self.emit(Op::Throws, f.span);
+        }
         let falls = self.block(&f.body, true)?;
         if self.ret == ValueType::Unit {
             // Also gives every exit jump a real instruction target.
@@ -392,6 +397,13 @@ impl<'a, 'b> Builder<'a, 'b> {
         let reg = u32::try_from(self.registers.len())
             .map_err(|_| LowerError::invalid("too many registers", span))?;
         self.registers.push(ty);
+        if self.structured {
+            self.scopes
+                .last_mut()
+                .expect("allocation scope")
+                .owned
+                .push(reg);
+        }
         Ok(reg)
     }
     fn ty(&self, reg: Register) -> &ValueType {
@@ -409,7 +421,11 @@ impl<'a, 'b> Builder<'a, 'b> {
         self.emit(Op::Jump { target: 0 }, span)
     }
     fn patch_jump(&mut self, at: usize, target: u32) {
-        self.code[at].op = Op::Jump { target };
+        self.code[at].op = if matches!(self.code[at].op, Op::Transfer { .. }) {
+            Op::Transfer { target }
+        } else {
+            Op::Jump { target }
+        };
     }
     fn branch(&mut self, condition: Register, span: Span) -> usize {
         self.emit(
@@ -449,13 +465,25 @@ impl<'a, 'b> Builder<'a, 'b> {
             .cloned()
     }
     fn bind(&mut self, name: &str, reg: Register, mutable: bool, span: Span) -> Result<()> {
-        let scope = self.scopes.last_mut().expect("function scope");
-        if scope.locals.contains_key(name) {
+        if self
+            .scopes
+            .last()
+            .expect("function scope")
+            .locals
+            .contains_key(name)
+        {
             return Err(LowerError::invalid(
                 format!("duplicate local `{name}`"),
                 span,
             ));
         }
+        // Catch bindings may be allocated before their handler; their lifetime
+        // belongs to the catch, not the surrounding scope. All other bindings
+        // already have the allocation's lexical owner in structured functions.
+        for scope in &mut self.scopes {
+            scope.owned.retain(|&r| r != reg);
+        }
+        let scope = self.scopes.last_mut().expect("function scope");
         scope.locals.insert(name.to_owned(), Local { reg, mutable });
         scope.owned.push(reg);
         self.preserve.insert(reg);
@@ -671,6 +699,14 @@ impl<'a, 'b> Builder<'a, 'b> {
                     self.operand_hint(left)
                 }
             }
+            ExprKind::Try(inner) => self.operand_hint(inner),
+            ExprKind::Field { name, .. } if name == "message" => Some(ValueType::String),
+            ExprKind::SafeField { name, .. } if name == "message" => {
+                Some(ValueType::Nullable(Box::new(ValueType::String)))
+            }
+            ExprKind::Struct { name, .. } if self.cx.canonical(name) == "Error" => {
+                Some(ValueType::Error)
+            }
             ExprKind::Index { base, .. } => self.operand_hint(base)?.element().cloned(),
             ExprKind::Call {
                 callee,
@@ -680,6 +716,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                 if let ExprKind::Field { base, name } = &callee.kind {
                     let ty = self.operand_hint(base);
                     match name.as_str() {
+                        "message" => return Some(ValueType::String),
                         "len" => return Some(ValueType::int()),
                         "clone" => return ty,
                         "push" => return Some(ValueType::Unit),
@@ -696,6 +733,13 @@ impl<'a, 'b> Builder<'a, 'b> {
                     }
                 }
                 let path = self.call_path(callee)?;
+                let canonical = self.cx.canonical(&path);
+                if canonical == "Error" {
+                    return Some(ValueType::Error);
+                }
+                if matches!(canonical.as_str(), "fs::readText" | "resource::readText") {
+                    return Some(ValueType::String);
+                }
                 if path.len() == 1
                     && let Ok(ty) = value_type(&Type::named(&path[0]), e.span)
                     && ty.is_numeric()
@@ -1070,14 +1114,76 @@ impl<'a, 'b> Builder<'a, 'b> {
                         span,
                     ));
                 }
-                self.call(callee, type_args, args, span)?
+                self.call(callee, type_args, args, span, expected)?
+            }
+            ExprKind::Struct { name, fields } if self.cx.canonical(name) == "Error" => {
+                if fields.len() != 1 || fields[0].0 != "message" {
+                    return Err(LowerError::invalid(
+                        "standard Error requires message string",
+                        span,
+                    ));
+                }
+                let message = self.expr(&fields[0].1, Some(&ValueType::String))?;
+                let dst = self.alloc(ValueType::Error, span)?;
+                self.emit(Op::ErrorNew { dst, message }, span);
+                dst
+            }
+            ExprKind::SafeField { base, name } if name == "message" => {
+                let src = self.expr(base, None)?;
+                let dst = self.alloc(ValueType::Nullable(Box::new(ValueType::String)), span)?;
+                if let ValueType::Nullable(inner) = self.ty(src) {
+                    if **inner != ValueType::Error {
+                        return Err(LowerError::unsupported(
+                            "custom safe field requires reference layout",
+                            span,
+                        ));
+                    }
+                    let null = self.alloc(ValueType::Bool, span)?;
+                    self.emit(Op::IsNull { dst: null, src }, span);
+                    let branch = self.branch(null, span);
+                    let yes = self.pc();
+                    self.emit(
+                        Op::Constant {
+                            dst,
+                            value: Constant::Null,
+                        },
+                        span,
+                    );
+                    let skip = self.jump(span);
+                    let no = self.pc();
+                    let payload = self.alloc(ValueType::Error, span)?;
+                    self.emit(Op::Unwrap { dst: payload, src }, span);
+                    let message = self.alloc(ValueType::String, span)?;
+                    self.emit(
+                        Op::ErrorMessage {
+                            dst: message,
+                            src: payload,
+                        },
+                        span,
+                    );
+                    self.emit(Op::Wrap { dst, src: message }, span);
+                    let end = self.pc();
+                    self.patch_branch(branch, yes, no);
+                    self.patch_jump(skip, end);
+                } else {
+                    let message = self.alloc(ValueType::String, span)?;
+                    self.emit(Op::ErrorMessage { dst: message, src }, span);
+                    self.emit(Op::Wrap { dst, src: message }, span);
+                }
+                dst
+            }
+            ExprKind::Try(inner) => self.expr(inner, expected)?,
+            ExprKind::Field { base, name } if name == "message" => {
+                let src = self.expr(base, Some(&ValueType::Error))?;
+                let dst = self.alloc(ValueType::String, span)?;
+                self.emit(Op::ErrorMessage { dst, src }, span);
+                dst
             }
             ExprKind::Array(_)
             | ExprKind::Struct { .. }
             | ExprKind::Closure { .. }
             | ExprKind::Spawn(_)
             | ExprKind::SafeField { .. }
-            | ExprKind::Try(_)
             | ExprKind::Field { .. }
             | ExprKind::Range { .. } => {
                 return Err(LowerError::unsupported(
@@ -1207,6 +1313,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         type_args: &[Type],
         args: &[ast::Argument],
         span: Span,
+        expected: Option<&ValueType>,
     ) -> Result<Register> {
         if let Some(path) = self.call_path(callee) {
             let name = self.cx.canonical(&path);
@@ -1279,6 +1386,53 @@ impl<'a, 'b> Builder<'a, 'b> {
                 );
                 return Ok(dst);
             }
+            if matches!(
+                name.as_str(),
+                "Error" | "fs::readText" | "resource::readText"
+            ) {
+                if args.len() != 1 || args[0].mutable {
+                    return Err(LowerError::invalid(
+                        "builtin requires one non-ref string argument",
+                        span,
+                    ));
+                }
+                let key = self.expr(&args[0].value, Some(&ValueType::String))?;
+                let dst = self.alloc(
+                    if name == "Error" {
+                        ValueType::Error
+                    } else {
+                        ValueType::String
+                    },
+                    span,
+                )?;
+                self.emit(
+                    if name == "Error" {
+                        Op::ErrorNew { dst, message: key }
+                    } else {
+                        Op::ReadText {
+                            dst,
+                            key,
+                            resource: name == "resource::readText",
+                        }
+                    },
+                    span,
+                );
+                return Ok(dst);
+            }
+            if name == "panic" {
+                if args.len() != 1 || args[0].mutable {
+                    return Err(LowerError::invalid(
+                        "panic requires one non-ref argument",
+                        span,
+                    ));
+                }
+                let message = self.expr(&args[0].value, None)?;
+                // Formatting is typed and performed once by the VM.
+                self.emit(Op::Panic { src: message }, span);
+                // Panic has bottom type: the following register is never read
+                // on a reachable edge but retains its surrounding typed context.
+                return self.alloc(expected.cloned().unwrap_or(ValueType::Unit), span);
+            }
             if let Some(builtin) = Builtin::from_name(&name) {
                 return self.builtin(builtin, args, span);
             }
@@ -1306,6 +1460,17 @@ impl<'a, 'b> Builder<'a, 'b> {
                 format!("unknown function `{name}`"),
                 span,
             ));
+        }
+        if let ExprKind::Field { base, name } = &callee.kind
+            && name == "message"
+        {
+            if !type_args.is_empty() || !args.is_empty() {
+                return Err(LowerError::invalid("message takes no arguments", span));
+            }
+            let src = self.expr(base, Some(&ValueType::Error))?;
+            let dst = self.alloc(ValueType::String, span)?;
+            self.emit(Op::ErrorMessage { dst, src }, span);
+            return Ok(dst);
         }
         if let ExprKind::Field { base, name } = &callee.kind
             && name == "len"
@@ -1575,6 +1740,9 @@ impl<'a, 'b> Builder<'a, 'b> {
         Ok(dst)
     }
     fn release_scopes(&mut self, depth: usize, keep: Option<Register>, span: Span) {
+        if self.structured {
+            return;
+        }
         let mut registers: Vec<_> = self.scopes[depth..]
             .iter()
             .flat_map(|scope| scope.owned.iter().copied())
@@ -1588,8 +1756,33 @@ impl<'a, 'b> Builder<'a, 'b> {
             self.emit(Op::Drop { src }, span);
         }
     }
+    fn push_scope(&mut self, mut scope: Scope, span: Span) {
+        if self.structured {
+            scope.entry = Some(self.emit(
+                Op::ScopeEnter {
+                    end: 0,
+                    owned: vec![],
+                },
+                span,
+            ));
+        }
+        self.scopes.push(scope);
+    }
+    fn pop_scope(&mut self, span: Span) {
+        let scope = self.scopes.pop().expect("owned lexical scope");
+        if let Some(entry) = scope.entry {
+            let end = self.emit(Op::ScopeExit, span) as u32;
+            let mut owned = scope.owned;
+            owned.sort_unstable();
+            owned.dedup();
+            self.code[entry].op = Op::ScopeEnter { end, owned };
+        }
+    }
     fn block(&mut self, body: &[Stmt], active: bool) -> Result<bool> {
-        self.scopes.push(Scope::default());
+        self.push_scope(
+            Scope::default(),
+            body.first().map(|s| s.span).unwrap_or_default(),
+        );
         let mut falls = true;
         for stmt in body {
             let next = self.stmt(stmt, active && falls)?;
@@ -1598,7 +1791,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         if falls {
             self.release_scopes(self.scopes.len() - 1, None, Span::default());
         }
-        self.scopes.pop();
+        self.pop_scope(Span::default());
         Ok(falls)
     }
     fn stmt(&mut self, s: &Stmt, active: bool) -> Result<bool> {
@@ -1704,14 +1897,14 @@ impl<'a, 'b> Builder<'a, 'b> {
                 step,
                 body,
             } => {
-                self.scopes.push(Scope::default());
+                self.push_scope(Scope::default(), span);
                 if let Some(init) = init {
                     self.stmt(init, active)?;
                 }
                 let condition_pc = self.pc();
                 let branch = if let Some(condition) = condition {
-                    let condition = self.expr(condition, Some(&ValueType::Bool))?;
-                    Some(self.branch(condition, span))
+                    let value = self.expr(condition, Some(&ValueType::Bool))?;
+                    Some(self.branch(value, span))
                 } else {
                     None
                 };
@@ -1738,14 +1931,14 @@ impl<'a, 'b> Builder<'a, 'b> {
                     },
                     span,
                 );
-                let end = self.pc();
+                let exit = self.pc();
                 if let Some(branch) = branch {
-                    self.patch_branch(branch, body_pc, end);
+                    self.patch_branch(branch, body_pc, exit);
                 }
-                let has_break = self.finish_loop(step_pc, end);
+                let reachable_break = self.finish_loop(step_pc, exit);
                 self.release_scopes(self.scopes.len() - 1, None, span);
-                self.scopes.pop();
-                return Ok(condition.is_some() || has_break);
+                self.pop_scope(span);
+                return Ok(condition.is_some() || reachable_break);
             }
             StmtKind::For {
                 name,
@@ -1760,7 +1953,11 @@ impl<'a, 'b> Builder<'a, 'b> {
                 }
                 let depth = self.loops.last().unwrap().scope_depth;
                 self.release_scopes(depth, None, span);
-                let jump = self.jump(span);
+                let jump = if self.structured {
+                    self.emit(Op::Transfer { target: 0 }, span)
+                } else {
+                    self.jump(span)
+                };
                 let frame = self.loops.last_mut().unwrap();
                 if matches!(s.kind, StmtKind::Break) {
                     frame.breaks.push(jump);
@@ -1774,12 +1971,75 @@ impl<'a, 'b> Builder<'a, 'b> {
             StmtKind::Match { value, arms } => {
                 return self.switch(value, arms, active, span);
             }
-            StmtKind::Throw(_)
-            | StmtKind::TryCatch { .. }
-            | StmtKind::Scope(_)
-            | StmtKind::Defer(_) => {
+            StmtKind::Throw(value) => {
+                let src = self.expr(value, Some(&ValueType::Error))?;
+                self.emit(Op::Throw { src }, value.span);
+                return Ok(false);
+            }
+            StmtKind::TryCatch {
+                body,
+                error,
+                catch_body,
+            } => {
+                let reg = self.alloc(ValueType::Error, span)?;
+                let handler = self.emit(
+                    Op::HandlerEnter {
+                        end: 0,
+                        target: 0,
+                        error: reg,
+                    },
+                    span,
+                );
+                let yes = self.block(body, active)?;
+                let end = self.emit(Op::HandlerExit, span) as u32;
+                let skip = self.jump(span);
+                let target = self.pc();
+                self.push_scope(Scope::default(), span);
+                self.bind(error, reg, false, span)?;
+                let no = self.block(catch_body, active)?;
+                self.pop_scope(span);
+                let join = self.pc();
+                self.patch_jump(skip, join);
+                self.code[handler].op = Op::HandlerEnter {
+                    end,
+                    target,
+                    error: reg,
+                };
+                return Ok(yes || no);
+            }
+            StmtKind::Defer(body) => {
+                let first_register = self.registers.len() as Register;
+                let at = self.emit(
+                    Op::Defer {
+                        end: 0,
+                        captures: vec![],
+                    },
+                    span,
+                );
+                self.block(body, true)?;
+                let end = self.emit(Op::CleanupEnd, span) as u32;
+                let mut captures = BTreeSet::new();
+                for i in &self.code[at + 1..end as usize] {
+                    super::verify::reads(&i.op, |r| {
+                        if r < first_register {
+                            captures.insert(r);
+                        }
+                    });
+                    if let Some(r) = super::verify::destination(&i.op) {
+                        if r < first_register {
+                            captures.insert(r);
+                        }
+                    }
+                }
+                self.preserve.extend(captures.iter().copied());
+                self.code[at].op = Op::Defer {
+                    end,
+                    captures: captures.into_iter().collect(),
+                };
+            }
+            StmtKind::Scope(_) => {
                 return Err(LowerError::unsupported(
-                    "scope and defer are not supported by bytecode",
+                    "structured concurrency requires the reference engine",
                     span,
                 ));
             }
@@ -1796,12 +2056,10 @@ impl<'a, 'b> Builder<'a, 'b> {
         // expr produces a value snapshot (including by-value Array Copy).
         // Own it for the whole decision chain, not the surrounding block:
         // arm exits and nearest-loop transfers must release it as well.
+        self.push_scope(Scope::default(), span);
         let value = self.expr(value, None)?;
         let ty = self.ty(value).clone();
-        self.scopes.push(Scope {
-            locals: BTreeMap::new(),
-            owned: vec![value],
-        });
+        self.scopes.last_mut().unwrap().owned.push(value);
         self.preserve.insert(value);
         let mut open = true;
         let mut bools = [false; 2];
@@ -1864,7 +2122,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                 open = false;
             }
             let yes = self.pc();
-            self.scopes.push(Scope::default());
+            self.push_scope(Scope::default(), arm.span);
             if let ast::Pattern::Binding(name) = &arm.pattern {
                 if name != "_" {
                     let binding = self.copy(value, arm.span)?;
@@ -1874,9 +2132,11 @@ impl<'a, 'b> Builder<'a, 'b> {
             let arm_falls = self.block(&arm.body, active && possible)?;
             if arm_falls {
                 self.release_scopes(self.scopes.len() - 1, None, arm.span);
+            }
+            self.pop_scope(arm.span);
+            if arm_falls {
                 exits.push(self.jump(arm.span));
             }
-            self.scopes.pop();
             falls |= possible && arm_falls;
             let no = self.pc();
             if let Some(branch) = branch {
@@ -1902,7 +2162,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         // structurally checked). Terminals themselves tear down the frame or
         // release the appropriate lexical scopes before their loop jump.
         self.release_scopes(self.scopes.len() - 1, None, span);
-        self.scopes.pop();
+        self.pop_scope(Span::default());
         Ok(falls)
     }
     fn finish_loop(&mut self, next: u32, end: u32) -> bool {
@@ -1951,6 +2211,78 @@ impl<'a, 'b> Builder<'a, 'b> {
                     },
                     span,
                 );
+            }
+            ExprKind::Field { base, name } if name == "message" => {
+                // Error is a value layout. Projected writes replace its message
+                // in the original place, never mutate another value-copy.
+                let (old, place) = match &base.kind {
+                    ExprKind::Path(path) if path.len() == 1 => {
+                        let local = self
+                            .lookup(&path[0])
+                            .ok_or_else(|| LowerError::invalid("unknown Error place", span))?;
+                        if self.ty(local.reg).payload() != &ValueType::Error {
+                            return Err(LowerError::unsupported("custom Error field layout", span));
+                        }
+                        let old = self.expr(base, Some(&ValueType::Error))?;
+                        (old, (Some(local.reg), None))
+                    }
+                    ExprKind::Index { base, index } => {
+                        let base = self.receiver(base)?;
+                        if self.ty(base).element() != Some(&ValueType::Error) {
+                            return Err(LowerError::unsupported(
+                                "custom Error element layout",
+                                span,
+                            ));
+                        }
+                        let index = self.expr(index, None)?;
+                        let old = self.alloc(ValueType::Error, span)?;
+                        self.emit(
+                            Op::Index {
+                                dst: old,
+                                base,
+                                index,
+                            },
+                            span,
+                        );
+                        (old, (None, Some((base, index))))
+                    }
+                    _ => {
+                        return Err(LowerError::unsupported(
+                            "custom Error projection layout",
+                            span,
+                        ));
+                    }
+                };
+                let message = if let Some(op) = op {
+                    let old_message = self.alloc(ValueType::String, span)?;
+                    self.emit(
+                        Op::ErrorMessage {
+                            dst: old_message,
+                            src: old,
+                        },
+                        span,
+                    );
+                    let right = self.expr(value, Some(&ValueType::String))?;
+                    self.binary(op, old_message, right, span)?
+                } else {
+                    self.expr(value, Some(&ValueType::String))?
+                };
+                let new = self.alloc(ValueType::Error, span)?;
+                self.emit(Op::ErrorNew { dst: new, message }, span);
+                if let Some(dst) = place.0 {
+                    let storage = self.ty(dst).clone();
+                    let src = self.coerce(new, Some(&storage), span)?;
+                    self.emit(Op::Copy { dst, src }, span);
+                } else if let Some((base, index)) = place.1 {
+                    self.emit(
+                        Op::StoreIndex {
+                            base,
+                            index,
+                            value: new,
+                        },
+                        span,
+                    );
+                }
             }
             ExprKind::Index { base, index } => {
                 let base = self.receiver(base)?;
@@ -2005,7 +2337,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         active: bool,
         span: Span,
     ) -> Result<()> {
-        self.scopes.push(Scope::default());
+        self.push_scope(Scope::default(), span);
         if let ExprKind::Range {
             start,
             end,
@@ -2135,7 +2467,26 @@ impl<'a, 'b> Builder<'a, 'b> {
             self.finish_loop(next, exit);
         }
         self.release_scopes(self.scopes.len() - 1, None, span);
-        self.scopes.pop();
+        self.pop_scope(span);
         Ok(())
     }
+}
+
+fn control_body(body: &[Stmt]) -> bool {
+    body.iter().any(|s| match &s.kind {
+        StmtKind::Throw(_) | StmtKind::TryCatch { .. } | StmtKind::Defer(_) => true,
+        StmtKind::If {
+            then_body,
+            else_body,
+            ..
+        } => control_body(then_body) || control_body(else_body),
+        StmtKind::CFor { body, .. }
+        | StmtKind::While { body, .. }
+        | StmtKind::For { body, .. }
+        | StmtKind::Loop(body)
+        | StmtKind::Block(body)
+        | StmtKind::Scope(body) => control_body(body),
+        StmtKind::Match { arms, .. } => arms.iter().any(|a| control_body(&a.body)),
+        _ => false,
+    })
 }

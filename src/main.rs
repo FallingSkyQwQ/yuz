@@ -179,9 +179,10 @@ fn run(
                 let execution = if engine == Engine::Jit {
                     #[cfg(feature = "llvm-jit")]
                     {
-                        let report = yuz::jit::native::execute_report(
+                        let report = yuz::jit::native::execute_report_with_resources(
                             &module,
                             &yuz::vm::execute::Options::default(),
+                            &package.resources,
                         )
                         .map_err(|e| package.render(&e))?;
                         stats.engine = "jit".into();
@@ -198,11 +199,12 @@ fn run(
                     {
                         if engine == Engine::Auto {
                             if let Some(path) = yuz::jit::native::auto_library_path() {
-                                let report = yuz::jit::native::execute_tiered(
+                                let report = yuz::jit::native::execute_tiered_with_resources(
                                     &module,
                                     &yuz::vm::execute::Options::default(),
                                     yuz::jit::native::TieringPolicy::default(),
                                     &path,
+                                    &package.resources,
                                 )
                                 .map_err(|e| package.render(&e))?;
                                 stats.engine = "tiered".into();
@@ -221,16 +223,21 @@ fn run(
                                 }
                                 report.execution
                             } else {
-                                yuz::vm::execute::execute(&module)
-                                    .map_err(|e| package.render(&e))?
+                                yuz::vm::execute::execute_with_resources(
+                                    &module,
+                                    &package.resources,
+                                )
+                                .map_err(|e| package.render(&e))?
                             }
                         } else {
-                            yuz::vm::execute::execute(&module).map_err(|e| package.render(&e))?
+                            yuz::vm::execute::execute_with_resources(&module, &package.resources)
+                                .map_err(|e| package.render(&e))?
                         }
                     }
                     #[cfg(not(feature = "llvm-jit"))]
                     {
-                        yuz::vm::execute::execute(&module).map_err(|e| package.render(&e))?
+                        yuz::vm::execute::execute_with_resources(&module, &package.resources)
+                            .map_err(|e| package.render(&e))?
                     }
                 };
                 stats.steps = execution.steps;

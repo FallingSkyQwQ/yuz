@@ -96,6 +96,9 @@ pub fn verify(module: &Module) -> Result<(), Diagnostic> {
     let (mut registers, mut code, mut nodes, mut strings, mut operands) = (0, 0, 0, 0, 0);
     // Validate ALL types first, including signatures used by earlier functions.
     for f in &module.functions {
+        if f.span.start > f.span.end {
+            return Err(err("invalid function span", f.span));
+        }
         if f.registers.len() > MAX_REGISTERS {
             return Err(err("register count exceeds limit 16384", f.span));
         }
@@ -170,7 +173,12 @@ pub fn verify(module: &Module) -> Result<(), Diagnostic> {
                     "operand count",
                     instruction.span,
                 )?,
-                Op::Array { values, .. } | Op::List { values, .. } => bound(
+                Op::ScopeEnter { owned: values, .. }
+                | Op::Defer {
+                    captures: values, ..
+                }
+                | Op::Array { values, .. }
+                | Op::List { values, .. } => bound(
                     &mut operands,
                     values.len(),
                     MAX_TOTAL,
@@ -198,7 +206,8 @@ pub fn verify(module: &Module) -> Result<(), Diagnostic> {
             }
             validate_instruction(module, f, instruction)?;
         }
-        initialization(f, &mut cfg_work)?;
+        let flow = super::control::analyze(module, f)?;
+        initialization(f, &flow, &mut cfg_work)?;
     }
     Ok(())
 }
@@ -224,6 +233,48 @@ fn validate_instruction(module: &Module, f: &Function, i: &Instruction) -> Resul
     };
     let target = |t: u32| require((t as usize) < f.code.len(), "branch target out of bounds");
     match &i.op {
+        Op::Throws | Op::ScopeExit | Op::HandlerExit | Op::CleanupEnd => Ok(()),
+        Op::Panic { src } => {
+            ty(*src)?;
+            Ok(())
+        }
+        Op::ErrorNew { dst, message } => {
+            same(ty(*message)?, &T::String)?;
+            same(ty(*dst)?, &T::Error)
+        }
+        Op::ErrorMessage { dst, src } => {
+            same(ty(*src)?, &T::Error)?;
+            same(ty(*dst)?, &T::String)
+        }
+        Op::Throw { src } => same(ty(*src)?, &T::Error),
+        Op::ReadText { dst, key, .. } => {
+            same(ty(*key)?, &T::String)?;
+            same(ty(*dst)?, &T::String)
+        }
+        Op::ScopeEnter { end, owned } => {
+            target(*end)?;
+            for r in owned {
+                ty(*r)?;
+            }
+            Ok(())
+        }
+        Op::HandlerEnter {
+            end,
+            target: catch,
+            error,
+        } => {
+            target(*end)?;
+            target(*catch)?;
+            same(ty(*error)?, &T::Error)
+        }
+        Op::Defer { end, captures } => {
+            target(*end)?;
+            for r in captures {
+                ty(*r)?;
+            }
+            Ok(())
+        }
+        Op::Transfer { target: t } => target(*t),
         // Drop is idempotent: it checks bounds, but never reads the slot.
         Op::Drop { src } => {
             ty(*src)?;
@@ -490,7 +541,10 @@ fn validate_instruction(module: &Module, f: &Function, i: &Instruction) -> Resul
 
 pub(crate) fn destination(op: &Op) -> Option<Register> {
     match op {
-        Op::Constant { dst, .. }
+        Op::ErrorNew { dst, .. }
+        | Op::ErrorMessage { dst, .. }
+        | Op::ReadText { dst, .. }
+        | Op::Constant { dst, .. }
         | Op::Copy { dst, .. }
         | Op::Alias { dst, .. }
         | Op::Wrap { dst, .. }
@@ -517,7 +571,12 @@ pub(crate) fn destination(op: &Op) -> Option<Register> {
 }
 pub(crate) fn reads(op: &Op, mut visit: impl FnMut(Register)) {
     match op {
-        Op::Copy { src, .. }
+        Op::ErrorNew { message: src, .. }
+        | Op::ErrorMessage { src, .. }
+        | Op::ReadText { key: src, .. }
+        | Op::Throw { src }
+        | Op::Panic { src }
+        | Op::Copy { src, .. }
         | Op::Alias { src, .. }
         | Op::Wrap { src, .. }
         | Op::Unwrap { src, .. }
@@ -533,7 +592,7 @@ pub(crate) fn reads(op: &Op, mut visit: impl FnMut(Register)) {
             visit(*right);
         }
         Op::Branch { condition, .. } => visit(*condition),
-        Op::Call { args, .. } | Op::Builtin { args, .. } => {
+        Op::Defer { captures: args, .. } | Op::Call { args, .. } | Op::Builtin { args, .. } => {
             for r in args {
                 visit(*r);
             }
@@ -568,17 +627,11 @@ pub(crate) fn reads(op: &Op, mut visit: impl FnMut(Register)) {
         _ => {}
     }
 }
-pub(crate) fn successors(f: &Function, pc: usize) -> [Option<usize>; 2] {
-    match f.code[pc].op {
-        Op::Jump { target } => [Some(target as usize), None],
-        Op::Branch {
-            if_true, if_false, ..
-        } => [Some(if_true as usize), Some(if_false as usize)],
-        Op::Return { .. } | Op::Trap { .. } => [None, None],
-        _ => [Some(pc + 1), None],
-    }
-}
-fn initialization(f: &Function, work: &mut usize) -> Result<(), Diagnostic> {
+fn initialization(
+    f: &Function,
+    flow: &super::control::Flow,
+    work: &mut usize,
+) -> Result<(), Diagnostic> {
     if f.code.is_empty() {
         return Err(err("reachable function falls off empty code", f.span));
     }
@@ -611,7 +664,7 @@ fn initialization(f: &Function, work: &mut usize) -> Result<(), Diagnostic> {
             f.span,
         )?;
         // Every queued instruction has an incoming state.
-        let Some(state) = input[pc].as_ref() else {
+        let Some(state) = input[pc].clone() else {
             return Err(err("invalid CFG state", f.span));
         };
         let mut output = state.clone();
@@ -621,7 +674,24 @@ fn initialization(f: &Function, work: &mut usize) -> Result<(), Diagnostic> {
         if let Op::Drop { src } = f.code[pc].op {
             output[src as usize / 64] &= !(1u64 << (src % 64));
         }
-        for successor in successors(f, pc).into_iter().flatten() {
+        for edge in &flow.edges[pc] {
+            let successor = edge.target;
+            let mut output = if edge.error.is_some() {
+                state.clone()
+            } else {
+                output.clone()
+            };
+            for &scope in &edge.clear {
+                if let Op::ScopeEnter { owned, .. } = &f.code[scope].op {
+                    bound(work, owned.len(), MAX_CFG_WORK, "CFG owner work", f.span)?;
+                    for &r in owned {
+                        output[r as usize / 64] &= !(1u64 << (r % 64));
+                    }
+                }
+            }
+            if let Some(r) = edge.error {
+                output[r as usize / 64] |= 1u64 << (r % 64);
+            }
             if successor >= f.code.len() {
                 return Err(err(
                     "reachable code falls off end without return",

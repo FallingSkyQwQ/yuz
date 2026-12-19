@@ -167,3 +167,10 @@ fn packaged_c_for_source_keeps_real_vm_execution() {
     );
     assert_eq!(source.stdout, package.stdout);
 }
+
+#[test]
+fn omitted_initializer_can_update_an_ordinary_parameter_without_changing_caller() {
+    both(
+        "func down(n int) int{var total=0;for ;n>0;n-=1{total+=n;}return total;}func main(){const value=3;assert_eq(down(value),6);assert_eq(value,3);}",
+    );
+}
