@@ -1,0 +1,181 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Yuz",
+  "scopeName": "source.yuz",
+  "fileTypes": ["yuz"],
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#chars" },
+    { "include": "#numbers" },
+    { "include": "#declarations" },
+    { "include": "#keywords" },
+    { "include": "#builtin-types" },
+    { "include": "#builtin-functions" },
+    { "include": "#constants" },
+    { "include": "#type-names" },
+    { "include": "#function-calls" },
+    { "include": "#operators" },
+    { "include": "#punctuation" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        { "include": "#line-comment" },
+        { "include": "#block-comment" }
+      ]
+    },
+    "line-comment": {
+      "name": "comment.line.double-slash.yuz",
+      "match": "//.*$"
+    },
+    "block-comment": {
+      "name": "comment.block.yuz",
+      "begin": "/\\*",
+      "end": "\\*/",
+      "patterns": [
+        { "include": "#block-comment" }
+      ]
+    },
+    "strings": {
+      "name": "string.quoted.double.yuz",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [
+        {
+          "name": "constant.character.escape.yuz",
+          "match": "\\\\x[0-9A-Fa-f]{2}|\\\\u\\{[0-9A-Fa-f]{1,6}\\}|\\\\[nrt0\\\\\"']"
+        }
+      ]
+    },
+    "chars": {
+      "name": "string.quoted.single.yuz",
+      "begin": "'",
+      "end": "'",
+      "patterns": [
+        {
+          "name": "constant.character.escape.yuz",
+          "match": "\\\\x[0-9A-Fa-f]{2}|\\\\u\\{[0-9A-Fa-f]{1,6}\\}|\\\\[nrt0\\\\\"']"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.hex.yuz",
+          "match": "\\b0[xX][0-9A-Fa-f](?:_?[0-9A-Fa-f])*\\b"
+        },
+        {
+          "name": "constant.numeric.binary.yuz",
+          "match": "\\b0[bB][01](?:_?[01])*\\b"
+        },
+        {
+          "name": "constant.numeric.octal.yuz",
+          "match": "\\b0[oO][0-7](?:_?[0-7])*\\b"
+        },
+        {
+          "name": "constant.numeric.float.yuz",
+          "match": "\\b[0-9](?:_?[0-9])*\\.(?=[0-9])[0-9](?:_?[0-9])*(?:[eE][+-]?[0-9](?:_?[0-9])*)?\\b|\\b[0-9](?:_?[0-9])*[eE][+-]?[0-9](?:_?[0-9])*\\b"
+        },
+        {
+          "name": "constant.numeric.integer.yuz",
+          "match": "\\b[0-9](?:_?[0-9])*\\b"
+        }
+      ]
+    },
+    "declarations": {
+      "patterns": [
+        {
+          "match": "(\\bexport\\s+)(func)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.modifier.yuz" },
+            "2": { "name": "storage.type.function.yuz" },
+            "3": { "name": "entity.name.function.yuz" }
+          }
+        },
+        {
+          "match": "(\\bexport\\s+)(struct|enum|interface)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.modifier.yuz" },
+            "2": { "name": "storage.type.yuz" },
+            "3": { "name": "entity.name.type.yuz" }
+          }
+        },
+        {
+          "match": "(\\bfunc\\s+)([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.type.function.yuz" },
+            "2": { "name": "entity.name.function.yuz" }
+          }
+        },
+        {
+          "match": "(\\b(?:struct|enum|interface)\\s+)([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.type.yuz" },
+            "2": { "name": "entity.name.type.yuz" }
+          }
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.yuz",
+          "match": "\\b(if|else|for|in|while|loop|break|continue|switch|case|default|return|try|catch|throw|throws|defer|spawn|parallel)\\b"
+        },
+        {
+          "name": "storage.type.yuz",
+          "match": "\\b(func|var|const|use|export|as|struct|enum|interface|impl|ref)\\b"
+        },
+        {
+          "name": "constant.language.yuz",
+          "match": "\\b(true|false|null)\\b"
+        },
+        {
+          "name": "variable.language.yuz",
+          "match": "\\bthis\\b"
+        }
+      ]
+    },
+    "builtin-types": {
+      "patterns": [
+        {
+          "name": "storage.type.builtin.yuz",
+          "match": "\\b(int8|int16|int32|int64|uint8|uint16|uint32|uint64|float32|float64|int|float|bool|string|char)\\b"
+        },
+        {
+          "name": "support.type.builtin.yuz",
+          "match": "\\b(List|Array|View|Weak|Task|Error)\\b"
+        }
+      ]
+    },
+    "builtin-functions": {
+      "name": "support.function.builtin.yuz",
+      "match": "\\b(print|println|abs|sqrt|min|max|floor|ceil|round|pow|sin|cos|exp|log|isFinite|isNaN|contains|startsWith|endsWith|trim|toLower|toUpper|replace|split|join|readText|assert_eq|assert|panic|weak)\\b"
+    },
+    "constants": {
+      "patterns": [
+        {
+          "name": "variable.other.constant.yuz",
+          "match": "\\b[A-Z][A-Z0-9_]{2,}\\b"
+        }
+      ]
+    },
+    "type-names": {
+      "name": "entity.name.type.yuz",
+      "match": "\\b[A-Z][A-Za-z0-9_]*\\b"
+    },
+    "function-calls": {
+      "name": "entity.name.function.yuz",
+      "match": "\\b[a-z_][A-Za-z0-9_]*(?=\\s*\\()"
+    },
+    "operators": {
+      "name": "keyword.operator.yuz",
+      "match": "\\?\\?|\\?\\.|=>|\\.\\.=?|<<=|>>=|==|!=|<=|>=|&&|\\|\\||<<|>>|\\+=|-=|\\*=|/=|%=|&=|\\|=|\\^=|[+\\-*/%=<>!&|^~?]"
+    },
+    "punctuation": {
+      "name": "punctuation.yuz",
+      "match": "[{}()\\[\\];,.:@]"
+    }
+  }
+}

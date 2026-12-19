@@ -1,0 +1,99 @@
+{
+  "name": "yuz-language",
+  "displayName": "Yuz Language",
+  "description": "Yuz language support: syntax highlighting, diagnostics, completion, hover, go to definition, references, rename, formatting and semantic tokens via the built-in `yuz lsp` server.",
+  "version": "0.1.0",
+  "publisher": "yuz-lang",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/FallingSkyQwQ/yuz.git"
+  },
+  "engines": {
+    "vscode": "^1.91.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters",
+    "Formatters"
+  ],
+  "keywords": [
+    "yuz",
+    "language",
+    "lsp"
+  ],
+  "main": "./dist/extension.js",
+  "activationEvents": [
+    "onLanguage:yuz"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "yuz",
+        "aliases": [
+          "Yuz",
+          "yuz"
+        ],
+        "extensions": [
+          ".yuz"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "yuz",
+        "scopeName": "source.yuz",
+        "path": "./syntaxes/yuz.tmLanguage.json"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "yuz",
+        "path": "./snippets/yuz.json"
+      }
+    ],
+    "configuration": {
+      "title": "Yuz",
+      "properties": {
+        "yuz.serverPath": {
+          "type": "string",
+          "default": "",
+          "scope": "window",
+          "markdownDescription": "Path to the `yuz` executable (or command) that provides `yuz lsp`. Relative paths resolve against the workspace folder. When empty, the extension checks the workspace's `target/release` and `target/debug` builds (requiring `--help` to list `lsp`) and then `yuz` on `PATH`."
+        },
+        "yuz.trace.server": {
+          "type": "string",
+          "enum": [
+            "off",
+            "messages",
+            "verbose"
+          ],
+          "default": "off",
+          "scope": "window",
+          "description": "Traces the communication between VS Code and the Yuz language server."
+        }
+      }
+    },
+    "commands": [
+      {
+        "command": "yuz.restartServer",
+        "title": "Yuz: Restart Language Server"
+      }
+    ]
+  },
+  "scripts": {
+    "build": "node esbuild.mjs",
+    "watch": "node esbuild.mjs --watch",
+    "package": "npm run build && vsce package --no-dependencies -o yuz-language.vsix",
+    "clean": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\""
+  },
+  "devDependencies": {
+    "@types/vscode": "^1.91.0",
+    "@vscode/vsce": "^4.1.1",
+    "esbuild": "^0.28.2",
+    "vscode-jsonrpc": "^9.0.3",
+    "vscode-languageclient": "^10.1.2"
+  }
+}
+

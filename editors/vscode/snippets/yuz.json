@@ -1,0 +1,161 @@
+{
+  "Function": {
+    "prefix": "func",
+    "body": [
+      "func ${1:name}(${2:params})${3: int} {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Function declaration"
+  },
+  "Exported function": {
+    "prefix": "export func",
+    "body": [
+      "export func ${1:name}(${2:params})${3: int} {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Exported function declaration"
+  },
+  "Main function": {
+    "prefix": "main",
+    "body": [
+      "func main() {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Program entry point"
+  },
+  "Test function": {
+    "prefix": "test",
+    "body": [
+      "func test_${1:name}() {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Test function (run with yuz test)"
+  },
+  "Struct": {
+    "prefix": "struct",
+    "body": [
+      "struct ${1:Name} {",
+      "\t${2:field} ${3:int};",
+      "",
+      "\tfunc ${4:method}() {",
+      "\t\t$0",
+      "\t}",
+      "}"
+    ],
+    "description": "Struct with a field and method"
+  },
+  "Enum": {
+    "prefix": "enum",
+    "body": [
+      "enum ${1:Name} {",
+      "\t${2:Variant};",
+      "\t${3:Other}(${4:int});",
+      "}"
+    ],
+    "description": "Enum declaration"
+  },
+  "Interface": {
+    "prefix": "interface",
+    "body": [
+      "interface ${1:Name} {",
+      "\tfunc ${2:method}() ${3:string};",
+      "}"
+    ],
+    "description": "Interface declaration"
+  },
+  "Use standard module": {
+    "prefix": "use",
+    "body": ["use std.${1|io,math,string,fs,resource|};"],
+    "description": "Import a standard module"
+  },
+  "If": {
+    "prefix": "if",
+    "body": [
+      "if ${1:condition} {",
+      "\t$0",
+      "}"
+    ],
+    "description": "If statement"
+  },
+  "While": {
+    "prefix": "while",
+    "body": [
+      "while ${1:condition} {",
+      "\t$0",
+      "}"
+    ],
+    "description": "While loop"
+  },
+  "For-in": {
+    "prefix": "forin",
+    "body": [
+      "for ${1:item} in ${2:values} {",
+      "\t$0",
+      "}"
+    ],
+    "description": "For-in loop"
+  },
+  "For (range)": {
+    "prefix": "forr",
+    "body": [
+      "for ${1:i} in 0..${2:count} {",
+      "\t$0",
+      "}"
+    ],
+    "description": "For loop over a half-open range"
+  },
+  "For (three-clause)": {
+    "prefix": "for",
+    "body": [
+      "for var ${1:i} = 0; ${1:i} < ${2:count}; ${1:i} += 1 {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Three-clause for loop"
+  },
+  "Switch": {
+    "prefix": "switch",
+    "body": [
+      "switch ${1:value} {",
+      "\tcase ${2:pattern}:",
+      "\t\t$0",
+      "\tdefault:",
+      "\t\tbreak;",
+      "}"
+    ],
+    "description": "Switch statement"
+  },
+  "Try/catch": {
+    "prefix": "try",
+    "body": [
+      "try {",
+      "\t$0",
+      "} catch error {",
+      "\tstd.io.println(error.message());",
+      "}"
+    ],
+    "description": "Try/catch block"
+  },
+  "Defer": {
+    "prefix": "defer",
+    "body": [
+      "defer {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Deferred cleanup block"
+  },
+  "Spawn task": {
+    "prefix": "spawn",
+    "body": [
+      "var ${1:task} = spawn {",
+      "\treturn ${2:value};",
+      "};"
+    ],
+    "description": "Spawn a structured task"
+  }
+}

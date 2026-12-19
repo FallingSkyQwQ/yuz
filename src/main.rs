@@ -145,6 +145,7 @@ fn entry() -> Result<(), String> {
             }
         }
         "build" => build(&args[1..]),
+        "lsp" => std::process::exit(yuz::lsp::run_stdio()),
 
         "fmt" => Err("fmt is not available".into()),
         _ => Err(format!("unknown command `{command}`; use yuz --help")),
@@ -420,6 +421,6 @@ fn build(args: &[String]) -> Result<(), String> {
 }
 fn help() {
     println!(
-        "yuz run [file] [--engine auto|reference|vm|jit] [--stats]\nyuz check [file]\nyuz test [file]\nyuz build [file] [-o path]\nyuz build [file] --standalone --experimental-interpreter-only [-o path]"
+        "yuz run [file] [--engine auto|reference|vm|jit] [--stats]\nyuz check [file]\nyuz test [file]\nyuz lsp\nyuz build [file] [-o path]\nyuz build [file] --standalone --experimental-interpreter-only [-o path]"
     );
 }
