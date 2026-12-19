@@ -301,9 +301,7 @@ impl DocumentModel {
             if occurrence.start <= offset && offset <= occurrence.end {
                 let better = match best {
                     None => true,
-                    Some(prev) => {
-                        (occurrence.end - occurrence.start) < (prev.end - prev.start)
-                    }
+                    Some(prev) => (occurrence.end - occurrence.start) < (prev.end - prev.start),
                 };
                 if better {
                     best = Some(occurrence);
@@ -350,7 +348,6 @@ impl DocumentModel {
         }
         ids
     }
-
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -421,11 +418,7 @@ impl ProjectContext {
                 let dep_src = dep_root.join("src");
                 deps.insert(
                     key.clone(),
-                    if dep_src.is_dir() {
-                        dep_src
-                    } else {
-                        dep_root
-                    },
+                    if dep_src.is_dir() { dep_src } else { dep_root },
                 );
             }
             Self {
@@ -486,8 +479,7 @@ pub fn path_to_uri(path: &Path) -> String {
         uri.push('/');
     }
     for byte in text.bytes() {
-        let keep = byte.is_ascii_alphanumeric()
-            || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~');
+        let keep = byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~');
         if keep {
             uri.push(byte as char);
         } else {
@@ -532,7 +524,11 @@ pub fn use_alias(u: &UseDecl) -> Option<String> {
     u.alias.clone().or_else(|| u.path.last().cloned())
 }
 
-fn declaration_kind_from_file(file: &Path, name: &str, sub: Option<&str>) -> Option<(SymKind, String, Option<TypeInfo>, usize, usize)> {
+fn declaration_kind_from_file(
+    file: &Path,
+    name: &str,
+    sub: Option<&str>,
+) -> Option<(SymKind, String, Option<TypeInfo>, usize, usize)> {
     let text = std::fs::read_to_string(file).ok()?;
     let program = parser::parse(&text).ok()?;
     let tokens = tokenize(&text);
@@ -540,7 +536,13 @@ fn declaration_kind_from_file(file: &Path, name: &str, sub: Option<&str>) -> Opt
         match item {
             Item::Function(f) if f.name == name => {
                 let (ns, ne) = find_decl_name(&tokens, f.span, &f.name)?;
-                return Some((SymKind::Function, format_function(f, None), Some(function_type(f, None)), ns, ne));
+                return Some((
+                    SymKind::Function,
+                    format_function(f, None),
+                    Some(function_type(f, None)),
+                    ns,
+                    ne,
+                ));
             }
             Item::Struct(s) if s.name == name => {
                 let (ns, ne) = find_decl_name(&tokens, s.span, &s.name)?;
@@ -548,15 +550,29 @@ fn declaration_kind_from_file(file: &Path, name: &str, sub: Option<&str>) -> Opt
                     for field in &s.fields {
                         if field.name == sub {
                             let (ns, ne) = find_decl_name(&tokens, field.span, &field.name)?;
-                            return Some((SymKind::Field, format!("field `{}`: {}", field.name, format_type(&field.ty)), Some(type_from_ast(&field.ty)), ns, ne));
+                            return Some((
+                                SymKind::Field,
+                                format!("field `{}`: {}", field.name, format_type(&field.ty)),
+                                Some(type_from_ast(&field.ty)),
+                                ns,
+                                ne,
+                            ));
                         }
                     }
-                    if let Some((method_file_name, method_name)) = method_in_file(&program, &tokens, &s.name, sub) {
+                    if let Some((method_file_name, method_name)) =
+                        method_in_file(&program, &tokens, &s.name, sub)
+                    {
                         let _ = method_file_name;
                         let _ = method_name;
                     }
                 }
-                return Some((SymKind::Struct, format!("struct {}{}", s.name, format_generics(&s.generics)), Some(TypeInfo::named(&s.name)), ns, ne));
+                return Some((
+                    SymKind::Struct,
+                    format!("struct {}{}", s.name, format_generics(&s.generics)),
+                    Some(TypeInfo::named(&s.name)),
+                    ns,
+                    ne,
+                ));
             }
             Item::Enum(e) if e.name == name => {
                 let (ns, ne) = find_decl_name(&tokens, e.span, &e.name)?;
@@ -564,15 +580,33 @@ fn declaration_kind_from_file(file: &Path, name: &str, sub: Option<&str>) -> Opt
                     for variant in &e.variants {
                         if variant.name == sub {
                             let (ns, ne) = find_decl_name(&tokens, variant.span, &variant.name)?;
-                            return Some((SymKind::Variant, format_variant(&e.name, variant), Some(TypeInfo::named(&e.name)), ns, ne));
+                            return Some((
+                                SymKind::Variant,
+                                format_variant(&e.name, variant),
+                                Some(TypeInfo::named(&e.name)),
+                                ns,
+                                ne,
+                            ));
                         }
                     }
                 }
-                return Some((SymKind::Enum, format!("enum {}{}", e.name, format_generics(&e.generics)), Some(TypeInfo::named(&e.name)), ns, ne));
+                return Some((
+                    SymKind::Enum,
+                    format!("enum {}{}", e.name, format_generics(&e.generics)),
+                    Some(TypeInfo::named(&e.name)),
+                    ns,
+                    ne,
+                ));
             }
             Item::Interface(i) if i.name == name => {
                 let (ns, ne) = find_decl_name(&tokens, i.span, &i.name)?;
-                return Some((SymKind::Interface, format!("interface {}{}", i.name, format_generics(&i.generics)), Some(TypeInfo::named(&i.name)), ns, ne));
+                return Some((
+                    SymKind::Interface,
+                    format!("interface {}{}", i.name, format_generics(&i.generics)),
+                    Some(TypeInfo::named(&i.name)),
+                    ns,
+                    ne,
+                ));
             }
             Item::Impl(imp) => {
                 if let Type::Named(target, _) = &imp.target {
@@ -580,7 +614,13 @@ fn declaration_kind_from_file(file: &Path, name: &str, sub: Option<&str>) -> Opt
                         for method in &imp.methods {
                             if method.name == name {
                                 let (ns, ne) = find_decl_name(&tokens, method.span, &method.name)?;
-                                return Some((SymKind::Method, format_function(method, Some(name)), Some(function_type(method, Some(name))), ns, ne));
+                                return Some((
+                                    SymKind::Method,
+                                    format_function(method, Some(name)),
+                                    Some(function_type(method, Some(name))),
+                                    ns,
+                                    ne,
+                                ));
                             }
                         }
                     }
@@ -597,7 +637,13 @@ fn declaration_kind_from_file(file: &Path, name: &str, sub: Option<&str>) -> Opt
                         for method in &imp.methods {
                             if method.name == sub {
                                 let (ns, ne) = find_decl_name(&tokens, method.span, &method.name)?;
-                                return Some((SymKind::Method, format_function(method, Some(name)), Some(function_type(method, Some(name))), ns, ne));
+                                return Some((
+                                    SymKind::Method,
+                                    format_function(method, Some(name)),
+                                    Some(function_type(method, Some(name))),
+                                    ns,
+                                    ne,
+                                ));
                             }
                         }
                     }
@@ -608,7 +654,12 @@ fn declaration_kind_from_file(file: &Path, name: &str, sub: Option<&str>) -> Opt
     None
 }
 
-fn method_in_file<'a>(_program: &'a Program, _tokens: &[RawToken<'_>], _owner: &str, _method: &str) -> Option<(&'a str, &'a str)> {
+fn method_in_file<'a>(
+    _program: &'a Program,
+    _tokens: &[RawToken<'_>],
+    _owner: &str,
+    _method: &str,
+) -> Option<(&'a str, &'a str)> {
     None
 }
 
@@ -726,6 +777,7 @@ pub fn locate_module_file(source_root: &Path, parts: &[String]) -> Option<PathBu
 // ---------------------------------------------------------------------------
 
 struct Analyzer<'a> {
+    checked_types: BTreeMap<NodeId, Type>,
     text: &'a str,
     tokens: Vec<RawToken<'a>>,
     ctx: &'a ProjectContext,
@@ -749,6 +801,7 @@ struct Analyzer<'a> {
 impl<'a> Analyzer<'a> {
     fn new(text: &'a str, ctx: &'a ProjectContext) -> Self {
         Self {
+            checked_types: BTreeMap::new(),
             text,
             tokens: tokenize(text),
             ctx,
@@ -800,10 +853,7 @@ impl<'a> Analyzer<'a> {
         self.tokens
             .iter()
             .find(|t| {
-                t.kind == TokKind::Ident
-                    && t.text == name
-                    && t.start >= start
-                    && t.end <= end
+                t.kind == TokKind::Ident && t.text == name && t.start >= start && t.end <= end
             })
             .map(|t| (t.start, t.end))
     }
@@ -884,7 +934,11 @@ impl<'a> Analyzer<'a> {
     }
 
     fn bind(&mut self, name: &str, symbol: usize, declared_at: usize) {
-        let index = self.scope_stack.last().copied().unwrap_or(self.scopes.len().saturating_sub(1));
+        let index = self
+            .scope_stack
+            .last()
+            .copied()
+            .unwrap_or(self.scopes.len().saturating_sub(1));
         if let Some(scope) = self.scopes.get_mut(index) {
             scope.bindings.push(Binding {
                 name: name.into(),
@@ -910,7 +964,16 @@ impl<'a> Analyzer<'a> {
         None
     }
 
-    fn add_local(&mut self, name: &str, kind: SymKind, ty: Option<TypeInfo>, detail: String, name_span: Option<(usize, usize)>, declared_at: usize, readonly: bool) -> usize {
+    fn add_local(
+        &mut self,
+        name: &str,
+        kind: SymKind,
+        ty: Option<TypeInfo>,
+        detail: String,
+        name_span: Option<(usize, usize)>,
+        declared_at: usize,
+        readonly: bool,
+    ) -> usize {
         let (ns, ne) = name_span.unwrap_or((declared_at, declared_at));
         let id = self.add_symbol(SymbolInfo {
             id: 0,
@@ -937,9 +1000,28 @@ impl<'a> Analyzer<'a> {
         id
     }
 
-    fn resolve_use_target(&mut self, path: &[String], span: Span, alias_span: (usize, usize), alias: &str) -> (usize, ImportTarget) {
+    fn resolve_use_target(
+        &mut self,
+        path: &[String],
+        span: Span,
+        alias_span: (usize, usize),
+        alias: &str,
+    ) -> (usize, ImportTarget) {
         let target = resolve_import(self.ctx, path);
-        let (kind, semantic, detail, ty, external, file, decl_start, decl_end, name_start, name_end, default_library, std_export) = match &target {
+        let (
+            kind,
+            semantic,
+            detail,
+            ty,
+            external,
+            file,
+            decl_start,
+            decl_end,
+            name_start,
+            name_end,
+            default_library,
+            std_export,
+        ) = match &target {
             ImportTarget::StdModule(module) => (
                 SymKind::Import,
                 "namespace",
@@ -956,7 +1038,11 @@ impl<'a> Analyzer<'a> {
             ),
             ImportTarget::StdFunction(export) => (
                 SymKind::Import,
-                if export.module.is_some() { "function" } else { "function" },
+                if export.module.is_some() {
+                    "function"
+                } else {
+                    "function"
+                },
                 export.signature.to_string(),
                 Some(std_export_type(export)),
                 Some(External::StdFunction),
@@ -989,7 +1075,13 @@ impl<'a> Analyzer<'a> {
                 let found = declaration_kind_from_file(file, name, sub.as_deref());
                 let (kind, detail, ty, ns, ne) = match found {
                     Some((kind, detail, ty, ns, ne)) => (kind, detail, ty, ns, ne),
-                    None => (SymKind::Import, format!("{} (imported)", path.join(".")), None, 0, 0),
+                    None => (
+                        SymKind::Import,
+                        format!("{} (imported)", path.join(".")),
+                        None,
+                        0,
+                        0,
+                    ),
                 };
                 (
                     SymKind::Import,
@@ -1048,12 +1140,13 @@ impl<'a> Analyzer<'a> {
         (id, target)
     }
 
-    fn std_symbol(&mut self, export: &'static StdExport, name_start: usize, name_end: usize) -> usize {
-        let key = format!(
-            "{}::{}",
-            export.module.unwrap_or(""),
-            export.name
-        );
+    fn std_symbol(
+        &mut self,
+        export: &'static StdExport,
+        name_start: usize,
+        name_end: usize,
+    ) -> usize {
+        let key = format!("{}::{}", export.module.unwrap_or(""), export.name);
         if let Some(id) = self.std_symbols.get(&key) {
             return *id;
         }
@@ -1062,7 +1155,11 @@ impl<'a> Analyzer<'a> {
             id: 0,
             name: export.name.into(),
             kind: SymKind::Builtin,
-            semantic: if export.module.is_some() { "function" } else { "function" },
+            semantic: if export.module.is_some() {
+                "function"
+            } else {
+                "function"
+            },
             detail: export.signature.into(),
             ty: Some(ty),
             external: None,
@@ -1080,7 +1177,14 @@ impl<'a> Analyzer<'a> {
         id
     }
 
-    fn builtin_method_symbol(&mut self, type_name: &str, method: &'static BuiltinMethod, ty: TypeInfo, name_start: usize, name_end: usize) -> usize {
+    fn builtin_method_symbol(
+        &mut self,
+        type_name: &str,
+        method: &'static BuiltinMethod,
+        ty: TypeInfo,
+        name_start: usize,
+        name_end: usize,
+    ) -> usize {
         let key = (type_name.to_string(), method.name.to_string());
         if let Some(id) = self.builtin_method_symbols.get(&key) {
             return *id;
@@ -1161,8 +1265,15 @@ impl<'a> Analyzer<'a> {
             }
             Type::Array(inner, _) => self.record_type_in_region(inner, start, end, cursor),
             Type::Dyn(name) => {
-                if let Some((id, _)) = self.lookup_type_symbol(name.rsplit("::").next().unwrap_or(name), start) {
-                    if let Some(token) = self.tokens.iter().find(|t| t.kind == TokKind::Ident && t.text == name.as_str() && t.start >= *cursor && t.end <= end) {
+                if let Some((id, _)) =
+                    self.lookup_type_symbol(name.rsplit("::").next().unwrap_or(name), start)
+                {
+                    if let Some(token) = self.tokens.iter().find(|t| {
+                        t.kind == TokKind::Ident
+                            && t.text == name.as_str()
+                            && t.start >= *cursor
+                            && t.end <= end
+                    }) {
                         let (ts, te) = (token.start, token.end);
                         *cursor = te;
                         self.record(ts, te, id, false);
@@ -1179,7 +1290,14 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    fn add_generic_params(&mut self, generics: &[GenericParam], name_end: usize, header_end: usize, scope_start: usize, scope_end: usize) {
+    fn add_generic_params(
+        &mut self,
+        generics: &[GenericParam],
+        name_end: usize,
+        header_end: usize,
+        scope_start: usize,
+        scope_end: usize,
+    ) {
         if generics.is_empty() {
             return;
         }
@@ -1199,7 +1317,9 @@ impl<'a> Analyzer<'a> {
                     && t.start >= cursor
                     && t.end <= search_end
             });
-            let (ns, ne) = token.map(|t| (t.start, t.end)).unwrap_or((name_end, name_end));
+            let (ns, ne) = token
+                .map(|t| (t.start, t.end))
+                .unwrap_or((name_end, name_end));
             if let Some(t) = token {
                 cursor = t.end;
             }
@@ -1244,7 +1364,8 @@ impl<'a> Analyzer<'a> {
                         // Record path parts that are not the alias token as namespace-ish occurrences later.
                         let (id, target) = self.resolve_use_target(&u.path, u.span, span, &alias);
                         self.imports.insert(alias, id);
-                        self.import_targets.insert(self.symbols[id].name.clone(), target);
+                        self.import_targets
+                            .insert(self.symbols[id].name.clone(), target);
                     }
                 }
                 Item::Function(f) => self.declare_function(f, None),
@@ -1295,7 +1416,10 @@ impl<'a> Analyzer<'a> {
                             std_export: None,
                         });
                         self.record(fns, fne, fid, true);
-                        self.struct_members.entry(s.name.clone()).or_default().push(fid);
+                        self.struct_members
+                            .entry(s.name.clone())
+                            .or_default()
+                            .push(fid);
                     }
                 }
                 Item::Enum(e) => {
@@ -1326,14 +1450,19 @@ impl<'a> Analyzer<'a> {
                         let (vns, vne) = self
                             .find_decl_name_any(variant.span, &variant.name)
                             .unwrap_or((variant.span.start, variant.span.start));
-                        let payload: Vec<TypeInfo> = variant.payload.iter().map(type_from_ast).collect();
+                        let payload: Vec<TypeInfo> =
+                            variant.payload.iter().map(type_from_ast).collect();
                         let vid = self.add_symbol(SymbolInfo {
                             id: 0,
                             name: variant.name.clone(),
                             kind: SymKind::Variant,
                             semantic: "enumMember",
                             detail: format_variant(&e.name, variant),
-                            ty: Some(TypeInfo::Function(payload, Box::new(TypeInfo::named(&e.name)), false)),
+                            ty: Some(TypeInfo::Function(
+                                payload,
+                                Box::new(TypeInfo::named(&e.name)),
+                                false,
+                            )),
                             external: None,
                             owner: Some(e.name.clone()),
                             decl_start: variant.span.start,
@@ -1346,7 +1475,10 @@ impl<'a> Analyzer<'a> {
                             std_export: None,
                         });
                         self.record(vns, vne, vid, true);
-                        self.enum_variants.entry(e.name.clone()).or_default().push(vid);
+                        self.enum_variants
+                            .entry(e.name.clone())
+                            .or_default()
+                            .push(vid);
                     }
                 }
                 Item::Interface(i) => {
@@ -1394,7 +1526,10 @@ impl<'a> Analyzer<'a> {
                             std_export: None,
                         });
                         self.record(mns, mne, mid, true);
-                        self.interface_members.entry(i.name.clone()).or_default().push(mid);
+                        self.interface_members
+                            .entry(i.name.clone())
+                            .or_default()
+                            .push(mid);
                     }
                 }
                 Item::Impl(imp) => {
@@ -1421,7 +1556,10 @@ impl<'a> Analyzer<'a> {
                                 std_export: None,
                             });
                             self.record(mns, mne, mid, true);
-                            self.struct_members.entry(owner.clone()).or_default().push(mid);
+                            self.struct_members
+                                .entry(owner.clone())
+                                .or_default()
+                                .push(mid);
                         }
                     }
                 }
@@ -1461,7 +1599,9 @@ impl<'a> Analyzer<'a> {
                 Item::Function(f) => self.annotate_function(f, None),
                 Item::Struct(s) => {
                     for field in &s.fields {
-                        if let Some((fns, fne)) = self.ident_token_in(field.span.start, field.span.end, &field.name) {
+                        if let Some((fns, fne)) =
+                            self.ident_token_in(field.span.start, field.span.end, &field.name)
+                        {
                             let mut cursor = fne;
                             self.record_type_in_region(&field.ty, fns, field.span.end, &mut cursor);
                         }
@@ -1469,7 +1609,9 @@ impl<'a> Analyzer<'a> {
                 }
                 Item::Enum(e) => {
                     for variant in &e.variants {
-                        if let Some((vns, vne)) = self.ident_token_in(variant.span.start, variant.span.end, &variant.name) {
+                        if let Some((vns, vne)) =
+                            self.ident_token_in(variant.span.start, variant.span.end, &variant.name)
+                        {
                             let mut cursor = vne;
                             for ty in &variant.payload {
                                 self.record_type_in_region(ty, vns, variant.span.end, &mut cursor);
@@ -1484,7 +1626,9 @@ impl<'a> Analyzer<'a> {
                 }
                 Item::Impl(imp) => {
                     let owner = match &imp.target {
-                        Type::Named(name, _) => Some(name.rsplit("::").next().unwrap_or(name).to_string()),
+                        Type::Named(name, _) => {
+                            Some(name.rsplit("::").next().unwrap_or(name).to_string())
+                        }
                         _ => None,
                     };
                     for method in &imp.methods {
@@ -1500,7 +1644,9 @@ impl<'a> Analyzer<'a> {
                 Item::Function(f) => self.walk_function(f, None, false),
                 Item::Impl(imp) => {
                     let owner = match &imp.target {
-                        Type::Named(name, _) => Some(name.rsplit("::").next().unwrap_or(name).to_string()),
+                        Type::Named(name, _) => {
+                            Some(name.rsplit("::").next().unwrap_or(name).to_string())
+                        }
                         _ => None,
                     };
                     for method in &imp.methods {
@@ -1522,19 +1668,23 @@ impl<'a> Analyzer<'a> {
     fn use_alias_span(&self, u: &UseDecl, alias: &str) -> (usize, usize) {
         // Explicit alias: token after `as`.
         if u.alias.is_some() {
-            if let Some(as_idx) = self.tokens.iter().position(|t| t.is("as") && t.start >= u.span.start && t.end <= u.span.end) {
+            if let Some(as_idx) = self
+                .tokens
+                .iter()
+                .position(|t| t.is("as") && t.start >= u.span.start && t.end <= u.span.end)
+            {
                 if let Some(token) = self.tokens.get(as_idx + 1) {
                     return (token.start, token.end);
                 }
             }
         }
         // Otherwise the last path segment.
-        if let Some(token) = self
-            .tokens
-            .iter()
-            .rev()
-            .find(|t| t.kind == TokKind::Ident && t.text == alias && t.start >= u.span.start && t.end <= u.span.end)
-        {
+        if let Some(token) = self.tokens.iter().rev().find(|t| {
+            t.kind == TokKind::Ident
+                && t.text == alias
+                && t.start >= u.span.start
+                && t.end <= u.span.end
+        }) {
             return (token.start, token.end);
         }
         (u.span.start, u.span.end)
@@ -1542,7 +1692,11 @@ impl<'a> Analyzer<'a> {
 
     fn decl_name_span(&self, span: Span, name: &str) -> (usize, usize) {
         // Function/method declarations: the identifier right after `func`.
-        if let Some(func_idx) = self.tokens.iter().position(|t| t.is("func") && t.start >= span.start && t.end <= span.end) {
+        if let Some(func_idx) = self
+            .tokens
+            .iter()
+            .position(|t| t.is("func") && t.start >= span.start && t.end <= span.end)
+        {
             for token in &self.tokens[func_idx + 1..] {
                 if token.start > span.end {
                     break;
@@ -1558,12 +1712,20 @@ impl<'a> Analyzer<'a> {
 
     fn declare_function(&mut self, f: &Function, owner: Option<&str>) {
         let (ns, ne) = self.decl_name_span(f.span, &f.name);
-        let kind = if owner.is_some() { SymKind::Method } else { SymKind::Function };
+        let kind = if owner.is_some() {
+            SymKind::Method
+        } else {
+            SymKind::Function
+        };
         let id = self.add_symbol(SymbolInfo {
             id: 0,
             name: f.name.clone(),
             kind,
-            semantic: if owner.is_some() { "method" } else { "function" },
+            semantic: if owner.is_some() {
+                "method"
+            } else {
+                "function"
+            },
             detail: format_function(f, owner),
             ty: Some(function_type(f, owner)),
             external: None,
@@ -1578,7 +1740,10 @@ impl<'a> Analyzer<'a> {
             std_export: None,
         });
         if let Some(owner) = owner {
-            self.struct_members.entry(owner.into()).or_default().push(id);
+            self.struct_members
+                .entry(owner.into())
+                .or_default()
+                .push(id);
         } else {
             self.top.insert(f.name.clone(), id);
         }
@@ -1615,7 +1780,10 @@ impl<'a> Analyzer<'a> {
 
     fn return_type_region(&self, f: &Function) -> Option<(usize, usize)> {
         let (_, ne) = self.decl_name_span(f.span, &f.name);
-        let open_idx = self.tokens.iter().position(|t| t.is("(") && t.start >= ne && t.end <= f.span.end)?;
+        let open_idx = self
+            .tokens
+            .iter()
+            .position(|t| t.is("(") && t.start >= ne && t.end <= f.span.end)?;
         let close_idx = self.matching_paren(open_idx)?;
         let start = self.tokens.get(close_idx)?.end;
         let end = self
@@ -1640,10 +1808,7 @@ impl<'a> Analyzer<'a> {
         let body_anchor = if f.body.is_empty() {
             f.span.end
         } else {
-            let search_start = self
-                .return_type_region(f)
-                .map(|(_, end)| end)
-                .unwrap_or(ne);
+            let search_start = self.return_type_region(f).map(|(_, end)| end).unwrap_or(ne);
             search_start
         };
         let Some((_, block_end, _, _)) = self.block_after(body_anchor, f.span.end) else {
@@ -1711,7 +1876,13 @@ impl<'a> Analyzer<'a> {
         self.pop_scope();
     }
 
-    fn walk_body(&mut self, stmts: &[Stmt], anchor: usize, limit: usize, bind: Option<(&str, usize, TypeInfo, bool, Option<(usize, usize)>, String)>) {
+    fn walk_body(
+        &mut self,
+        stmts: &[Stmt],
+        anchor: usize,
+        limit: usize,
+        bind: Option<(&str, usize, TypeInfo, bool, Option<(usize, usize)>, String)>,
+    ) {
         let range = self
             .block_after(anchor, limit)
             .map(|(open, close, _, _)| (open, close))
@@ -1719,7 +1890,15 @@ impl<'a> Analyzer<'a> {
         self.push_scope(range.0, range.1);
         if let Some((name, declared_at, ty, readonly, span, detail)) = bind {
             let _ = &ty;
-            self.add_local(name, SymKind::Local, Some(ty), detail, span, declared_at, readonly);
+            self.add_local(
+                name,
+                SymKind::Local,
+                Some(ty),
+                detail,
+                span,
+                declared_at,
+                readonly,
+            );
         }
         self.walk_stmts(stmts);
         self.pop_scope();
@@ -1733,7 +1912,12 @@ impl<'a> Analyzer<'a> {
 
     fn walk_stmt(&mut self, stmt: &Stmt) {
         match &stmt.kind {
-            StmtKind::Let { name, mutable, ty, value } => {
+            StmtKind::Let {
+                name,
+                mutable,
+                ty,
+                value,
+            } => {
                 let binding_span = self.let_name_span(stmt.span.start, value.span.start, name);
                 let value_ty = self.walk_expr(&value, ty.as_ref().map(type_from_ast).as_ref());
                 let declared_ty = match ty {
@@ -1743,7 +1927,12 @@ impl<'a> Analyzer<'a> {
                 if let Some((_, ne)) = binding_span {
                     if let Some(t) = ty {
                         let mut cursor = ne;
-                        self.record_type_in_region(t, binding_span.unwrap().0, value.span.start, &mut cursor);
+                        self.record_type_in_region(
+                            t,
+                            binding_span.unwrap().0,
+                            value.span.start,
+                            &mut cursor,
+                        );
                     }
                 }
                 let ty_display = if matches!(declared_ty, TypeInfo::Unknown) {
@@ -1783,7 +1972,11 @@ impl<'a> Analyzer<'a> {
                     }
                 }
             }
-            StmtKind::TryCatch { body, error, catch_body } => {
+            StmtKind::TryCatch {
+                body,
+                error,
+                catch_body,
+            } => {
                 self.walk_body(body, stmt.span.start, stmt.span.end, None);
                 // Find `catch error {` after the try block.
                 let catch_idx = self.tokens.iter().position(|t| {
@@ -1791,17 +1984,32 @@ impl<'a> Analyzer<'a> {
                 });
                 if let Some(idx) = catch_idx {
                     let error_token = self.tokens.get(idx + 1).map(|t| (t.start, t.end));
-                    let anchor = self.tokens.get(idx + 1).map(|t| t.end).unwrap_or(stmt.span.start);
+                    let anchor = self
+                        .tokens
+                        .get(idx + 1)
+                        .map(|t| t.end)
+                        .unwrap_or(stmt.span.start);
                     let detail = format!("error: Error");
                     self.walk_body(
                         catch_body,
                         anchor,
                         stmt.span.end,
-                        Some((error, error_token.map(|s| s.0).unwrap_or(anchor), TypeInfo::named("Error"), true, error_token, detail)),
+                        Some((
+                            error,
+                            error_token.map(|s| s.0).unwrap_or(anchor),
+                            TypeInfo::named("Error"),
+                            true,
+                            error_token,
+                            detail,
+                        )),
                     );
                 }
             }
-            StmtKind::If { condition, then_body, else_body } => {
+            StmtKind::If {
+                condition,
+                then_body,
+                else_body,
+            } => {
                 self.walk_expr(condition, None);
                 self.walk_body(then_body, condition.span.end, stmt.span.end, None);
                 if !else_body.is_empty() {
@@ -1809,10 +2017,15 @@ impl<'a> Analyzer<'a> {
                         .block_after(condition.span.end, stmt.span.end)
                         .map(|(_, close, _, _)| close)
                         .unwrap_or(condition.span.end);
-                    let else_idx = self.tokens.iter().position(|t| t.is("else") && t.start >= then_close && t.end <= stmt.span.end);
+                    let else_idx = self.tokens.iter().position(|t| {
+                        t.is("else") && t.start >= then_close && t.end <= stmt.span.end
+                    });
                     if let Some(idx) = else_idx {
                         let next = self.tokens.get(idx + 1);
-                        if else_body.len() == 1 && matches!(else_body[0].kind, StmtKind::If { .. }) && next.is_some_and(|t| t.is("if")) {
+                        if else_body.len() == 1
+                            && matches!(else_body[0].kind, StmtKind::If { .. })
+                            && next.is_some_and(|t| t.is("if"))
+                        {
                             self.walk_stmt(&else_body[0]);
                         } else {
                             let anchor = next.map(|t| t.end).unwrap_or(then_close);
@@ -1825,7 +2038,11 @@ impl<'a> Analyzer<'a> {
                 self.walk_expr(condition, None);
                 self.walk_body(body, condition.span.end, stmt.span.end, None);
             }
-            StmtKind::For { name, iterable, body } => {
+            StmtKind::For {
+                name,
+                iterable,
+                body,
+            } => {
                 let iterable_ty = self.walk_expr(iterable, None);
                 let elem_ty = iterable_ty.element().unwrap_or_else(|| match &iterable_ty {
                     TypeInfo::Named(n, _) if n == "string" => TypeInfo::named("char"),
@@ -1837,10 +2054,22 @@ impl<'a> Analyzer<'a> {
                     body,
                     iterable.span.end,
                     stmt.span.end,
-                    Some((name, span.map(|s| s.0).unwrap_or(stmt.span.start), elem_ty, true, span, detail)),
+                    Some((
+                        name,
+                        span.map(|s| s.0).unwrap_or(stmt.span.start),
+                        elem_ty,
+                        true,
+                        span,
+                        detail,
+                    )),
                 );
             }
-            StmtKind::CFor { init, condition, step, body } => {
+            StmtKind::CFor {
+                init,
+                condition,
+                step,
+                body,
+            } => {
                 let scope_end = stmt.span.end;
                 self.push_scope(stmt.span.start, scope_end);
                 if let Some(init) = init {
@@ -1857,7 +2086,11 @@ impl<'a> Analyzer<'a> {
                     .unwrap_or(stmt.span.start);
                 // The step runs in the loop scope; find body block before step if
                 // step appears after the body in source, otherwise after the header.
-                let body_anchor = condition.as_ref().map(|c| c.span.end).or_else(|| init.as_ref().map(|i| i.span.end)).unwrap_or(stmt.span.start);
+                let body_anchor = condition
+                    .as_ref()
+                    .map(|c| c.span.end)
+                    .or_else(|| init.as_ref().map(|i| i.span.end))
+                    .unwrap_or(stmt.span.start);
                 let body_scope = self.block_after(body_anchor, stmt.span.start.max(scope_end));
                 if let Some((open, close, _, _)) = body_scope {
                     let _ = anchor;
@@ -1872,7 +2105,10 @@ impl<'a> Analyzer<'a> {
                 }
                 self.pop_scope();
             }
-            StmtKind::Loop(body) | StmtKind::Block(body) | StmtKind::Scope(body) | StmtKind::Defer(body) => {
+            StmtKind::Loop(body)
+            | StmtKind::Block(body)
+            | StmtKind::Scope(body)
+            | StmtKind::Defer(body) => {
                 self.walk_body(body, stmt.span.start, stmt.span.end, None);
             }
             StmtKind::Match { value, arms } => {
@@ -1881,7 +2117,9 @@ impl<'a> Analyzer<'a> {
                     let colon = self
                         .tokens
                         .iter()
-                        .position(|t| t.is(":") && t.start >= arm.span.start && t.end <= arm.span.end)
+                        .position(|t| {
+                            t.is(":") && t.start >= arm.span.start && t.end <= arm.span.end
+                        })
                         .map(|i| self.tokens[i].start)
                         .unwrap_or(arm.span.start);
                     self.push_scope(colon + 1, arm.span.end);
@@ -1895,7 +2133,12 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    fn let_name_span(&self, stmt_start: usize, value_start: usize, name: &str) -> Option<(usize, usize)> {
+    fn let_name_span(
+        &self,
+        stmt_start: usize,
+        value_start: usize,
+        name: &str,
+    ) -> Option<(usize, usize)> {
         let keyword_idx = self.tokens.iter().position(|t| {
             (t.is("var") || t.is("const")) && t.start >= stmt_start && t.start < value_start
         })?;
@@ -1906,14 +2149,23 @@ impl<'a> Analyzer<'a> {
     }
 
     fn for_binding_span(&self, stmt_start: usize, name: &str) -> Option<(usize, usize)> {
-        let idx = self.tokens.iter().position(|t| t.is("for") && t.start >= stmt_start)?;
+        let idx = self
+            .tokens
+            .iter()
+            .position(|t| t.is("for") && t.start >= stmt_start)?;
         self.tokens[idx + 1..]
             .iter()
             .find(|t| t.kind == TokKind::Ident && t.text == name)
             .map(|t| (t.start, t.end))
     }
 
-    fn walk_pattern(&mut self, pattern: &Pattern, arm: Span, value_ty: &TypeInfo, cursor: &mut usize) {
+    fn walk_pattern(
+        &mut self,
+        pattern: &Pattern,
+        arm: Span,
+        value_ty: &TypeInfo,
+        cursor: &mut usize,
+    ) {
         match pattern {
             Pattern::Wildcard | Pattern::Int(_) | Pattern::Bool(_) | Pattern::String(_) => {}
             Pattern::Binding(name) => {
@@ -1923,13 +2175,23 @@ impl<'a> Analyzer<'a> {
                         && t.start >= *cursor
                         && t.end <= arm.end
                 });
-                let (ns, ne) = token.map(|t| (t.start, t.end)).unwrap_or((*cursor, *cursor));
+                let (ns, ne) = token
+                    .map(|t| (t.start, t.end))
+                    .unwrap_or((*cursor, *cursor));
                 if let Some(t) = token {
                     *cursor = t.end;
                 }
                 let ty = value_ty.clone();
                 let detail = format!("{name}: {}", ty.display());
-                self.add_local(name, SymKind::Local, Some(ty), detail, (ns > ne).then_some((ns, ne)).or(Some((ns, ne))), ns, true);
+                self.add_local(
+                    name,
+                    SymKind::Local,
+                    Some(ty),
+                    detail,
+                    (ns > ne).then_some((ns, ne)).or(Some((ns, ne))),
+                    ns,
+                    true,
+                );
             }
             Pattern::Variant(path, payload) => {
                 let enum_name = path.first().cloned().unwrap_or_default();
@@ -1958,7 +2220,10 @@ impl<'a> Analyzer<'a> {
                     }) {
                         *cursor = t.end;
                         if let Some(variants) = self.enum_variants.get(&enum_name) {
-                            if let Some(&vid) = variants.iter().find(|&&id| self.symbols[id].name == variant_name) {
+                            if let Some(&vid) = variants
+                                .iter()
+                                .find(|&&id| self.symbols[id].name == variant_name)
+                            {
                                 self.record(t.start, t.end, vid, false);
                             }
                         }
@@ -1966,14 +2231,20 @@ impl<'a> Analyzer<'a> {
                 }
                 let mut payload_types = Vec::new();
                 if let Some(variants) = self.enum_variants.get(&enum_name) {
-                    if let Some(&vid) = variants.iter().find(|&&id| self.symbols[id].name == variant_name) {
+                    if let Some(&vid) = variants
+                        .iter()
+                        .find(|&&id| self.symbols[id].name == variant_name)
+                    {
                         if let Some(TypeInfo::Function(params, _, _)) = &self.symbols[vid].ty {
                             payload_types = params.clone();
                         }
                     }
                 }
                 for (index, sub) in payload.iter().enumerate() {
-                    let ty = payload_types.get(index).cloned().unwrap_or(TypeInfo::Unknown);
+                    let ty = payload_types
+                        .get(index)
+                        .cloned()
+                        .unwrap_or(TypeInfo::Unknown);
                     self.walk_pattern(sub, arm, &ty, cursor);
                 }
             }
@@ -1981,6 +2252,11 @@ impl<'a> Analyzer<'a> {
     }
 
     fn walk_expr(&mut self, expr: &Expr, expected: Option<&TypeInfo>) -> TypeInfo {
+        let checked = self.checked_types.get(&expr.id).map(type_from_ast);
+        let inferred = self.walk_expr_inner(expr, expected.or(checked.as_ref()));
+        checked.unwrap_or(inferred)
+    }
+    fn walk_expr_inner(&mut self, expr: &Expr, expected: Option<&TypeInfo>) -> TypeInfo {
         match &expr.kind {
             ExprKind::Int(_) => TypeInfo::named("int"),
             ExprKind::UInt(_) => TypeInfo::named("uint64"),
@@ -2012,12 +2288,16 @@ impl<'a> Analyzer<'a> {
                 self.record_type_path(name, expr.span);
                 let mut cursor = expr.span.start;
                 for (field_name, value) in fields {
-                    if let Some((fs, fe)) = self.find_constructor_field_span(expr.span, field_name, &mut cursor) {
-                        if let Some(&fid) = self.find_member(&type_name, field_name, SymKind::Field) {
+                    if let Some((fs, fe)) =
+                        self.find_constructor_field_span(expr.span, field_name, &mut cursor)
+                    {
+                        if let Some(&fid) = self.find_member(&type_name, field_name, SymKind::Field)
+                        {
                             self.record(fs, fe, fid, false);
                         }
                     }
-                    let field_ty = self.find_member(&type_name, field_name, SymKind::Field)
+                    let field_ty = self
+                        .find_member(&type_name, field_name, SymKind::Field)
                         .and_then(|id| self.symbols[*id].ty.clone());
                     self.walk_expr(value, field_ty.as_ref());
                 }
@@ -2093,16 +2373,22 @@ impl<'a> Analyzer<'a> {
                 self.walk_expr(inner, None);
                 type_from_ast(ty)
             }
-            ExprKind::Closure { params, return_type, throws, body } => {
-                self.walk_closure(expr.span, params, return_type, *throws, body, expected)
-            }
+            ExprKind::Closure {
+                params,
+                return_type,
+                throws,
+                body,
+            } => self.walk_closure(expr.span, params, return_type, *throws, body, expected),
             ExprKind::Spawn(body) => {
                 self.push_scope(expr.span.start, expr.span.end);
                 self.return_stack.push(Vec::new());
                 self.walk_stmts(body);
                 let returns = self.return_stack.pop().unwrap_or_default();
                 self.pop_scope();
-                let ret = returns.into_iter().find(|t| !matches!(t, TypeInfo::Unknown)).unwrap_or(TypeInfo::Unknown);
+                let ret = returns
+                    .into_iter()
+                    .find(|t| !matches!(t, TypeInfo::Unknown))
+                    .unwrap_or(TypeInfo::Unknown);
                 TypeInfo::Named("Task".into(), vec![ret])
             }
         }
@@ -2116,7 +2402,12 @@ impl<'a> Analyzer<'a> {
         let token = self
             .tokens
             .iter()
-            .find(|t| (t.kind == TokKind::Ident || t.kind == TokKind::Keyword) && t.text == name && t.start >= span.start && t.end <= span.end)
+            .find(|t| {
+                (t.kind == TokKind::Ident || t.kind == TokKind::Keyword)
+                    && t.text == name
+                    && t.start >= span.start
+                    && t.end <= span.end
+            })
             .map(|t| (t.start, t.end))
             .unwrap_or((span.start, span.end));
         if name == "this" {
@@ -2158,11 +2449,17 @@ impl<'a> Analyzer<'a> {
         let mut cursor = span.start;
         for (index, segment) in path.iter().enumerate() {
             if let Some(token) = self.tokens.iter().find(|t| {
-                t.kind == TokKind::Ident && t.text == segment.as_str() && t.start >= cursor && t.end <= span.end
+                t.kind == TokKind::Ident
+                    && t.text == segment.as_str()
+                    && t.start >= cursor
+                    && t.end <= span.end
             }) {
                 cursor = token.end;
                 let target = if index == 0 {
-                    self.top.get(segment).copied().or_else(|| self.imports.get(segment).copied())
+                    self.top
+                        .get(segment)
+                        .copied()
+                        .or_else(|| self.imports.get(segment).copied())
                 } else {
                     // Look for enum variants when the previous segment named an enum.
                     let prev = &path[index - 1];
@@ -2173,9 +2470,11 @@ impl<'a> Analyzer<'a> {
                     };
                     let enum_key = enum_name.rsplit('.').next().unwrap_or(&enum_name);
                     self.top.get(enum_key).copied().and_then(|_| {
-                        self.enum_variants
-                            .get(enum_key)
-                            .and_then(|ids| ids.iter().copied().find(|id| self.symbols[*id].name == *segment))
+                        self.enum_variants.get(enum_key).and_then(|ids| {
+                            ids.iter()
+                                .copied()
+                                .find(|id| self.symbols[*id].name == *segment)
+                        })
                     })
                 };
                 if let Some(id) = target {
@@ -2185,7 +2484,12 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    fn find_constructor_field_span(&self, span: Span, name: &str, cursor: &mut usize) -> Option<(usize, usize)> {
+    fn find_constructor_field_span(
+        &self,
+        span: Span,
+        name: &str,
+        cursor: &mut usize,
+    ) -> Option<(usize, usize)> {
         for (index, token) in self.tokens.iter().enumerate() {
             if token.kind == TokKind::Ident
                 && token.text == name
@@ -2202,18 +2506,28 @@ impl<'a> Analyzer<'a> {
 
     fn find_member(&self, owner: &str, name: &str, kind: SymKind) -> Option<&usize> {
         let table = if kind == SymKind::Field || kind == SymKind::Method {
-            self.struct_members.get(owner).or_else(|| self.interface_members.get(owner))
+            self.struct_members
+                .get(owner)
+                .or_else(|| self.interface_members.get(owner))
         } else {
             self.enum_variants.get(owner)
         }?;
-        table.iter().find(|&&id| self.symbols[id].name == name)
+        table
+            .iter()
+            .find(|&&id| self.symbols[id].name == name)
             .or_else(|| {
                 // Also check interface methods for concrete struct types implementing them? skip.
                 None
             })
     }
 
-    fn resolve_member_access(&mut self, receiver: &TypeInfo, name: &str, span: (usize, usize), safe: bool) -> TypeInfo {
+    fn resolve_member_access(
+        &mut self,
+        receiver: &TypeInfo,
+        name: &str,
+        span: (usize, usize),
+        safe: bool,
+    ) -> TypeInfo {
         let base = receiver.non_nullable();
         let mut result = TypeInfo::Unknown;
         if let TypeInfo::Named(type_name, args) = &base {
@@ -2223,7 +2537,10 @@ impl<'a> Analyzer<'a> {
             } else if let Some(&id) = self.find_member(type_name, name, SymKind::Method) {
                 self.record(span.0, span.1, id, false);
                 result = self.symbols[id].ty.clone().unwrap_or(TypeInfo::Unknown);
-            } else if let Some(method) = builtin_methods(type_name).into_iter().find(|m| m.name == name) {
+            } else if let Some(method) = builtin_methods(type_name)
+                .into_iter()
+                .find(|m| m.name == name)
+            {
                 let (ty, _) = builtin_method_signature(type_name, args, method);
                 let id = self.builtin_method_symbol(type_name, method, ty.clone(), span.0, span.1);
                 self.record(span.0, span.1, id, false);
@@ -2247,7 +2564,11 @@ impl<'a> Analyzer<'a> {
         Some(parts)
     }
 
-    fn collect_field_chain(&self, expr: &Expr, out: &mut Vec<(String, (usize, usize))>) -> Option<()> {
+    fn collect_field_chain(
+        &self,
+        expr: &Expr,
+        out: &mut Vec<(String, (usize, usize))>,
+    ) -> Option<()> {
         match &expr.kind {
             ExprKind::Field { base, name } | ExprKind::SafeField { base, name } => {
                 self.collect_field_chain(base, out)?;
@@ -2263,7 +2584,9 @@ impl<'a> Analyzer<'a> {
                     })
                     .or_else(|| {
                         self.tokens.iter().rev().find(|t| {
-                            t.kind == TokKind::Ident && t.text == name.as_str() && t.end <= expr.span.end
+                            t.kind == TokKind::Ident
+                                && t.text == name.as_str()
+                                && t.end <= expr.span.end
                         })
                     })?;
                 out.push((name.clone(), (token.start, token.end)));
@@ -2273,8 +2596,19 @@ impl<'a> Analyzer<'a> {
                 let token = self
                     .tokens
                     .iter()
-                    .find(|t| (t.kind == TokKind::Ident || t.kind == TokKind::Keyword) && t.text == path[0].as_str() && t.start >= expr.span.start && t.end <= expr.span.end)
-                    .or_else(|| self.tokens.iter().find(|t| t.text == path[0].as_str() && t.start >= expr.span.start && t.end <= expr.span.end))?;
+                    .find(|t| {
+                        (t.kind == TokKind::Ident || t.kind == TokKind::Keyword)
+                            && t.text == path[0].as_str()
+                            && t.start >= expr.span.start
+                            && t.end <= expr.span.end
+                    })
+                    .or_else(|| {
+                        self.tokens.iter().find(|t| {
+                            t.text == path[0].as_str()
+                                && t.start >= expr.span.start
+                                && t.end <= expr.span.end
+                        })
+                    })?;
                 out.push((path[0].clone(), (token.start, token.end)));
                 Some(())
             }
@@ -2288,12 +2622,17 @@ impl<'a> Analyzer<'a> {
             .tokens
             .iter()
             .rev()
-            .find(|t| t.kind == TokKind::Ident && t.text == name && t.end <= expr.span.end && t.end > base.span.end.saturating_sub(1))
+            .find(|t| {
+                t.kind == TokKind::Ident
+                    && t.text == name
+                    && t.end <= expr.span.end
+                    && t.end > base.span.end.saturating_sub(1)
+            })
             .map(|t| (t.start, t.end))
             .unwrap_or((expr.span.end.saturating_sub(name.len()), expr.span.end));
         if let Some(parts) = self.field_chain_parts(expr) {
             let first = &parts[0];
-            let is_local = self.lookup_local(&first.0, first.1 .0).is_some();
+            let is_local = self.lookup_local(&first.0, first.1.0).is_some();
             if !is_local {
                 if let Some(ty) = self.try_namespace_chain(&parts, false) {
                     return if safe {
@@ -2341,7 +2680,11 @@ impl<'a> Analyzer<'a> {
         None
     }
 
-    fn try_namespace_chain(&mut self, parts: &[(String, (usize, usize))], _is_call: bool) -> Option<TypeInfo> {
+    fn try_namespace_chain(
+        &mut self,
+        parts: &[(String, (usize, usize))],
+        _is_call: bool,
+    ) -> Option<TypeInfo> {
         let first = &parts[0];
         let (first_name, first_span) = (&first.0, first.1);
         // Top-level enum: Enum.Variant
@@ -2354,14 +2697,19 @@ impl<'a> Analyzer<'a> {
                 let variant_name = &parts[1].0;
                 let variant_span = parts[1].1;
                 if let Some(variants) = self.enum_variants.get(first_name) {
-                    if let Some(&vid) = variants.iter().find(|&&v| self.symbols[v].name == *variant_name) {
+                    if let Some(&vid) = variants
+                        .iter()
+                        .find(|&&v| self.symbols[v].name == *variant_name)
+                    {
                         self.record(variant_span.0, variant_span.1, vid, false);
                         return Some(TypeInfo::named(first_name));
                     }
                 }
                 return Some(TypeInfo::named(first_name));
             }
-            if self.symbols[id].kind == SymKind::Struct || self.symbols[id].kind == SymKind::Interface {
+            if self.symbols[id].kind == SymKind::Struct
+                || self.symbols[id].kind == SymKind::Interface
+            {
                 return None;
             }
         }
@@ -2378,9 +2726,12 @@ impl<'a> Analyzer<'a> {
             if parts.len() >= 3 {
                 let module = &parts[1].0;
                 if STD_MODULES.iter().any(|(m, _)| *m == module) {
-                    if let Some(export) = std_module_exports(module).into_iter().find(|e| e.name == parts[2].0) {
-                        let sid = self.std_symbol(export, parts[2].1 .0, parts[2].1 .1);
-                        self.record(parts[2].1 .0, parts[2].1 .1, sid, false);
+                    if let Some(export) = std_module_exports(module)
+                        .into_iter()
+                        .find(|e| e.name == parts[2].0)
+                    {
+                        let sid = self.std_symbol(export, parts[2].1.0, parts[2].1.1);
+                        self.record(parts[2].1.0, parts[2].1.1, sid, false);
                         return self.symbols[sid].ty.clone();
                     }
                 }
@@ -2390,12 +2741,20 @@ impl<'a> Analyzer<'a> {
         None
     }
 
-    fn resolve_imported_member(&mut self, alias: &str, target: Option<&ImportTarget>, rest: &[(String, (usize, usize))]) -> Option<TypeInfo> {
+    fn resolve_imported_member(
+        &mut self,
+        alias: &str,
+        target: Option<&ImportTarget>,
+        rest: &[(String, (usize, usize))],
+    ) -> Option<TypeInfo> {
         let _ = alias;
         let (member, span) = rest.first()?;
         match target {
             Some(ImportTarget::StdModule(module)) => {
-                if let Some(export) = std_module_exports(module).into_iter().find(|e| e.name == member.as_str()) {
+                if let Some(export) = std_module_exports(module)
+                    .into_iter()
+                    .find(|e| e.name == member.as_str())
+                {
                     let id = self.std_symbol(export, span.0, span.1);
                     self.record(span.0, span.1, id, false);
                     return self.symbols[id].ty.clone();
@@ -2403,7 +2762,9 @@ impl<'a> Analyzer<'a> {
                 None
             }
             Some(ImportTarget::Declaration { file, name, sub }) => {
-                let target_symbol = self.symbols.get(self.imports.get(alias).copied().unwrap_or(usize::MAX));
+                let target_symbol = self
+                    .symbols
+                    .get(self.imports.get(alias).copied().unwrap_or(usize::MAX));
                 let kind = target_symbol.map(|s| s.kind);
                 let _ = kind;
                 // If the alias names an enum (possibly from another module), resolve variants.
@@ -2494,21 +2855,40 @@ impl<'a> Analyzer<'a> {
         if let ExprKind::Path(path) = &callee.kind {
             if path.len() == 1 {
                 let name = &path[0];
-                if is_primitive_type(name) && self.lookup_local(name, callee.span.start).is_none() && !self.top.contains_key(name) && !self.imports.contains_key(name) {
+                if is_primitive_type(name)
+                    && self.lookup_local(name, callee.span.start).is_none()
+                    && !self.top.contains_key(name)
+                    && !self.imports.contains_key(name)
+                {
                     for arg in args {
                         self.walk_expr(&arg.value, None);
                     }
                     return TypeInfo::named(name);
                 }
                 // Special generic builtins.
-                if name == "weak" && !self.top.contains_key(name) && !self.imports.contains_key(name) && self.lookup_local(name, callee.span.start).is_none() {
-                    let token = self.tokens.iter().find(|t| t.kind == TokKind::Ident && t.text == "weak" && t.start >= callee.span.start && t.end <= callee.span.end);
-                    if let Some(export) = std_root_exports().into_iter().find(|e| e.name == "weak") {
-                        let (ns, ne) = token.map(|t| (t.start, t.end)).unwrap_or((callee.span.start, callee.span.end));
+                if name == "weak"
+                    && !self.top.contains_key(name)
+                    && !self.imports.contains_key(name)
+                    && self.lookup_local(name, callee.span.start).is_none()
+                {
+                    let token = self.tokens.iter().find(|t| {
+                        t.kind == TokKind::Ident
+                            && t.text == "weak"
+                            && t.start >= callee.span.start
+                            && t.end <= callee.span.end
+                    });
+                    if let Some(export) = std_root_exports().into_iter().find(|e| e.name == "weak")
+                    {
+                        let (ns, ne) = token
+                            .map(|t| (t.start, t.end))
+                            .unwrap_or((callee.span.start, callee.span.end));
                         let id = self.std_symbol(export, ns, ne);
                         self.record(ns, ne, id, false);
                     }
-                    let arg_ty = args.first().map(|a| self.walk_expr(&a.value, None)).unwrap_or(TypeInfo::Unknown);
+                    let arg_ty = args
+                        .first()
+                        .map(|a| self.walk_expr(&a.value, None))
+                        .unwrap_or(TypeInfo::Unknown);
                     for arg in args.iter().skip(1) {
                         self.walk_expr(&arg.value, None);
                     }
@@ -2534,10 +2914,7 @@ impl<'a> Analyzer<'a> {
         }
         if let Some(export_name) = self.callee_root_builtin_name(callee) {
             if matches!(export_name.as_str(), "abs" | "min" | "max") {
-                return arg_types
-                    .first()
-                    .cloned()
-                    .unwrap_or(TypeInfo::Unknown);
+                return arg_types.first().cloned().unwrap_or(TypeInfo::Unknown);
             }
         }
         match callee_ty {
@@ -2557,19 +2934,29 @@ impl<'a> Analyzer<'a> {
                         return Some(export);
                     }
                 }
-                if self.top.contains_key(name) || self.lookup_local(name, callee.span.start).is_some() {
+                if self.top.contains_key(name)
+                    || self.lookup_local(name, callee.span.start).is_some()
+                {
                     return None;
                 }
-                std_root_exports().into_iter().find(|e| e.name == name.as_str())
+                std_root_exports()
+                    .into_iter()
+                    .find(|e| e.name == name.as_str())
             }
             ExprKind::Field { .. } => {
                 let parts = self.field_chain_parts(callee)?;
                 if parts.len() == 2 {
-                    if let Some(ImportTarget::StdModule(module)) = self.import_targets.get(&parts[0].0) {
-                        return std_module_exports(module).into_iter().find(|e| e.name == parts[1].0);
+                    if let Some(ImportTarget::StdModule(module)) =
+                        self.import_targets.get(&parts[0].0)
+                    {
+                        return std_module_exports(module)
+                            .into_iter()
+                            .find(|e| e.name == parts[1].0);
                     }
                 } else if parts.len() == 3 && parts[0].0 == "std" {
-                    return std_module_exports(&parts[1].0).into_iter().find(|e| e.name == parts[2].0);
+                    return std_module_exports(&parts[1].0)
+                        .into_iter()
+                        .find(|e| e.name == parts[2].0);
                 }
                 None
             }
@@ -2588,16 +2975,21 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    fn walk_closure(&mut self, span: Span, params: &[Parameter], return_type: &Type, throws: bool, body: &[Stmt], expected: Option<&TypeInfo>) -> TypeInfo {
+    fn walk_closure(
+        &mut self,
+        span: Span,
+        params: &[Parameter],
+        return_type: &Type,
+        throws: bool,
+        body: &[Stmt],
+        expected: Option<&TypeInfo>,
+    ) -> TypeInfo {
         let hint = expected.cloned();
         let (hint_params, hint_ret) = match &hint {
             Some(TypeInfo::Function(params, ret, _)) => (params.clone(), Some((**ret).clone())),
             _ => (vec![], None),
         };
-        let anchor = params
-            .last()
-            .map(|p| p.span.end)
-            .unwrap_or(span.start);
+        let anchor = params.last().map(|p| p.span.end).unwrap_or(span.start);
         let Some((_, block_end, _, _)) = self.block_after(anchor, span.end) else {
             return TypeInfo::Unknown;
         };
@@ -2610,8 +3002,21 @@ impl<'a> Analyzer<'a> {
             };
             param_types.push(ty.clone());
             let name_span = self.find_param_span(param);
-            let detail = format!("{}param {}: {}", if param.mutable { "ref " } else { "" }, param.name, ty.display());
-            self.add_local(&param.name, SymKind::Param, Some(ty), detail, name_span, param.span.start, false);
+            let detail = format!(
+                "{}param {}: {}",
+                if param.mutable { "ref " } else { "" },
+                param.name,
+                ty.display()
+            );
+            self.add_local(
+                &param.name,
+                SymKind::Param,
+                Some(ty),
+                detail,
+                name_span,
+                param.span.start,
+                false,
+            );
             if let Some((pns, pne)) = name_span {
                 let mut cursor = pne;
                 self.record_type_in_region(&param.ty, pns, param.span.end, &mut cursor);
@@ -2628,13 +3033,21 @@ impl<'a> Analyzer<'a> {
         self.closure_hint.pop();
         self.pop_scope();
         let ret = declared_ret
-            .or_else(|| returns.into_iter().find(|t| !matches!(t, TypeInfo::Unknown)))
+            .or_else(|| {
+                returns
+                    .into_iter()
+                    .find(|t| !matches!(t, TypeInfo::Unknown))
+            })
             .unwrap_or_else(|| hint_ret.unwrap_or(TypeInfo::Unknown));
         TypeInfo::Function(param_types, Box::new(ret), throws)
     }
 }
 
-pub(crate) fn builtin_method_signature(type_name: &str, args: &[TypeInfo], method: &'static BuiltinMethod) -> (TypeInfo, String) {
+pub(crate) fn builtin_method_signature(
+    type_name: &str,
+    args: &[TypeInfo],
+    method: &'static BuiltinMethod,
+) -> (TypeInfo, String) {
     let receiver = TypeInfo::Named(type_name.into(), args.to_vec());
     let elem = args.first().cloned().unwrap_or(TypeInfo::Unknown);
     let ret = match method.name {
@@ -2654,17 +3067,36 @@ pub(crate) fn builtin_method_signature(type_name: &str, args: &[TypeInfo], metho
         "len" | "pop" | "clone" | "wait" | "message" => vec![],
         "push" => vec![elem.clone()],
         "get" => vec![TypeInfo::named("int")],
-        "map" => vec![TypeInfo::Function(vec![elem.clone()], Box::new(TypeInfo::Unknown), true)],
-        "filter" => vec![TypeInfo::Function(vec![elem.clone()], Box::new(TypeInfo::named("bool")), true)],
+        "map" => vec![TypeInfo::Function(
+            vec![elem.clone()],
+            Box::new(TypeInfo::Unknown),
+            true,
+        )],
+        "filter" => vec![TypeInfo::Function(
+            vec![elem.clone()],
+            Box::new(TypeInfo::named("bool")),
+            true,
+        )],
         _ => vec![],
     };
     let signature = TypeInfo::Function(params, Box::new(ret), false);
     let detail = match method.name {
         "push" => format!("push(value {})", elem.display()),
-        "get" => format!("get(index int) {}?", if type_name == "string" { "char".into() } else { elem.display() }),
+        "get" => format!(
+            "get(index int) {}?",
+            if type_name == "string" {
+                "char".into()
+            } else {
+                elem.display()
+            }
+        ),
         "pop" => format!("pop() {}?", elem.display()),
         "map" => format!("map(f func({}) U) List[U]", elem.display()),
-        "filter" => format!("filter(f func({}) bool) List[{}]", elem.display(), elem.display()),
+        "filter" => format!(
+            "filter(f func({}) bool) List[{}]",
+            elem.display(),
+            elem.display()
+        ),
         _ => method.signature.to_string(),
     };
     (signature, detail)
@@ -2672,12 +3104,16 @@ pub(crate) fn builtin_method_signature(type_name: &str, args: &[TypeInfo], metho
 
 fn std_export_type(export: &StdExport) -> TypeInfo {
     let ret = match (export.module, export.name) {
-        (Some("io"), _) | (None, "assert") | (None, "assert_eq") => TypeInfo::Named("unit".into(), vec![]),
+        (Some("io"), _) | (None, "assert") | (None, "assert_eq") => {
+            TypeInfo::Named("unit".into(), vec![])
+        }
         (Some("math"), "abs" | "min" | "max") => TypeInfo::Unknown,
         (Some("math"), "isFinite" | "isNaN") => TypeInfo::named("bool"),
         (Some("math"), _) => TypeInfo::named("float64"),
         (Some("string"), "contains" | "startsWith" | "endsWith") => TypeInfo::named("bool"),
-        (Some("string"), "split") => TypeInfo::Named("List".into(), vec![TypeInfo::named("string")]),
+        (Some("string"), "split") => {
+            TypeInfo::Named("List".into(), vec![TypeInfo::named("string")])
+        }
         (Some("string"), _) => TypeInfo::named("string"),
         (Some("fs" | "resource"), _) => TypeInfo::named("string"),
         (None, "Error") => TypeInfo::named("Error"),
@@ -2689,29 +3125,38 @@ fn std_export_type(export: &StdExport) -> TypeInfo {
         (None, "assert") => vec![TypeInfo::named("bool")],
         (None, "assert_eq") => vec![TypeInfo::Unknown, TypeInfo::Unknown],
         (Some("math"), "min" | "max" | "pow") => vec![TypeInfo::Unknown, TypeInfo::Unknown],
-        (Some("string"), "contains" | "startsWith" | "endsWith" | "split" | "join") => vec![TypeInfo::named("string"), TypeInfo::named("string")],
-        (Some("string"), "replace") => vec![TypeInfo::named("string"), TypeInfo::named("string"), TypeInfo::named("string")],
+        (Some("string"), "contains" | "startsWith" | "endsWith" | "split" | "join") => {
+            vec![TypeInfo::named("string"), TypeInfo::named("string")]
+        }
+        (Some("string"), "replace") => vec![
+            TypeInfo::named("string"),
+            TypeInfo::named("string"),
+            TypeInfo::named("string"),
+        ],
         _ => vec![TypeInfo::Unknown],
     };
-    TypeInfo::Function(
-        params,
-        Box::new(ret),
-        matches!(export.name, "readText"),
-    )
+    TypeInfo::Function(params, Box::new(ret), matches!(export.name, "readText"))
 }
 
 fn std_return_type(export: &StdExport, args: &[TypeInfo]) -> TypeInfo {
     match (export.module, export.name) {
         (Some("math"), "abs" | "min" | "max") => args.first().cloned().unwrap_or(TypeInfo::Unknown),
-        (Some("io"), _) | (None, "assert" | "assert_eq" | "panic") => TypeInfo::Named("unit".into(), vec![]),
+        (Some("io"), _) | (None, "assert" | "assert_eq" | "panic") => {
+            TypeInfo::Named("unit".into(), vec![])
+        }
         (Some("math"), "isFinite" | "isNaN") => TypeInfo::named("bool"),
         (Some("math"), _) => TypeInfo::named("float64"),
         (Some("string"), "contains" | "startsWith" | "endsWith") => TypeInfo::named("bool"),
-        (Some("string"), "split") => TypeInfo::Named("List".into(), vec![TypeInfo::named("string")]),
+        (Some("string"), "split") => {
+            TypeInfo::Named("List".into(), vec![TypeInfo::named("string")])
+        }
         (Some("string"), _) => TypeInfo::named("string"),
         (Some("fs" | "resource"), _) => TypeInfo::named("string"),
         (None, "Error") => TypeInfo::named("Error"),
-        (None, "weak") => TypeInfo::Named("Weak".into(), vec![args.first().cloned().unwrap_or(TypeInfo::Unknown)]),
+        (None, "weak") => TypeInfo::Named(
+            "Weak".into(),
+            vec![args.first().cloned().unwrap_or(TypeInfo::Unknown)],
+        ),
         _ => TypeInfo::Unknown,
     }
 }
@@ -2798,14 +3243,21 @@ pub(crate) fn format_variant(enum_name: &str, variant: &Variant) -> String {
         format!(
             "{enum_name}.{}({})",
             variant.name,
-            variant.payload.iter().map(format_type).collect::<Vec<_>>().join(", ")
+            variant
+                .payload
+                .iter()
+                .map(format_type)
+                .collect::<Vec<_>>()
+                .join(", ")
         )
     }
 }
 
 fn find_decl_name(tokens: &[RawToken<'_>], span: Span, name: &str) -> Option<(usize, usize)> {
     // For func declarations skip the keyword first.
-    let after_func = tokens.iter().position(|t| t.is("func") && t.start >= span.start && t.end <= span.end);
+    let after_func = tokens
+        .iter()
+        .position(|t| t.is("func") && t.start >= span.start && t.end <= span.end);
     if let Some(index) = after_func {
         for token in &tokens[index + 1..] {
             if token.end > span.end {
@@ -2818,7 +3270,9 @@ fn find_decl_name(tokens: &[RawToken<'_>], span: Span, name: &str) -> Option<(us
     }
     tokens
         .iter()
-        .filter(|t| t.kind == TokKind::Ident && t.text == name && t.start >= span.start && t.end <= span.end)
+        .filter(|t| {
+            t.kind == TokKind::Ident && t.text == name && t.start >= span.start && t.end <= span.end
+        })
         .min_by_key(|t| t.start)
         .map(|t| (t.start, t.end))
 }
@@ -2830,12 +3284,26 @@ pub fn analyze(text: &str, path: &Path, uri: &str) -> DocumentModel {
     let mut ast = None;
     match parser::parse(text) {
         Ok(program) => {
+            let program = if let Ok(checked) = crate::check::checked(program.clone()) {
+                analyzer.checked_types = checked
+                    .semantics()
+                    .expressions
+                    .iter()
+                    .map(|(&id, e)| (id, e.ty.clone()))
+                    .collect();
+                checked.into_program()
+            } else {
+                program
+            };
             analyzer.run(&program);
             ast = Some(program);
         }
         Err(_) => {}
     }
-    let outline = ast.as_ref().map(|program| build_outline(text, program, &analyzer)).unwrap_or_default();
+    let outline = ast
+        .as_ref()
+        .map(|program| build_outline(text, program, &analyzer))
+        .unwrap_or_default();
     DocumentModel {
         ast,
         symbols: analyzer.symbols,
@@ -2876,10 +3344,12 @@ fn build_outline(text: &str, program: &Program, analyzer: &Analyzer<'_>) -> Vec<
                 });
             }
             Item::Struct(s) => {
-                let (ns, ne) = find_decl_name(tokens, s.span, &s.name).unwrap_or((s.span.start, s.span.start));
+                let (ns, ne) =
+                    find_decl_name(tokens, s.span, &s.name).unwrap_or((s.span.start, s.span.start));
                 let mut children = Vec::new();
                 for field in &s.fields {
-                    let (fns, fne) = find_decl_name(tokens, field.span, &field.name).unwrap_or((field.span.start, field.span.start));
+                    let (fns, fne) = find_decl_name(tokens, field.span, &field.name)
+                        .unwrap_or((field.span.start, field.span.start));
                     children.push(OutlineNode {
                         name: field.name.clone(),
                         detail: format!("{}: {}", field.name, format_type(&field.ty)),
@@ -2921,10 +3391,12 @@ fn build_outline(text: &str, program: &Program, analyzer: &Analyzer<'_>) -> Vec<
                 });
             }
             Item::Enum(e) => {
-                let (ns, ne) = find_decl_name(tokens, e.span, &e.name).unwrap_or((e.span.start, e.span.start));
+                let (ns, ne) =
+                    find_decl_name(tokens, e.span, &e.name).unwrap_or((e.span.start, e.span.start));
                 let mut children = Vec::new();
                 for variant in &e.variants {
-                    let (vns, vne) = find_decl_name(tokens, variant.span, &variant.name).unwrap_or((variant.span.start, variant.span.start));
+                    let (vns, vne) = find_decl_name(tokens, variant.span, &variant.name)
+                        .unwrap_or((variant.span.start, variant.span.start));
                     children.push(OutlineNode {
                         name: variant.name.clone(),
                         detail: format_variant(&e.name, variant),
@@ -2948,10 +3420,12 @@ fn build_outline(text: &str, program: &Program, analyzer: &Analyzer<'_>) -> Vec<
                 });
             }
             Item::Interface(i) => {
-                let (ns, ne) = find_decl_name(tokens, i.span, &i.name).unwrap_or((i.span.start, i.span.start));
+                let (ns, ne) =
+                    find_decl_name(tokens, i.span, &i.name).unwrap_or((i.span.start, i.span.start));
                 let mut children = Vec::new();
                 for method in &i.methods {
-                    let (mns, mne) = find_decl_name(tokens, method.span, &method.name).unwrap_or((method.span.start, method.span.start));
+                    let (mns, mne) = find_decl_name(tokens, method.span, &method.name)
+                        .unwrap_or((method.span.start, method.span.start));
                     children.push(OutlineNode {
                         name: method.name.clone(),
                         detail: format_function(method, Some(&i.name)),
@@ -3022,10 +3496,20 @@ fn span_range(text: &str, index: &LineIndex, start: usize, end: usize) -> Range 
     index.range(text, start, end)
 }
 
-fn diagnostic_from_span(uri: &str, text: &str, index: &LineIndex, error: &Diagnostic) -> FileDiagnostic {
+fn diagnostic_from_span(
+    uri: &str,
+    text: &str,
+    index: &LineIndex,
+    error: &Diagnostic,
+) -> FileDiagnostic {
     FileDiagnostic {
         uri: uri.into(),
-        range: span_range(text, index, error.span.start, min_end(error.span.start, error.span.end)),
+        range: span_range(
+            text,
+            index,
+            error.span.start,
+            min_end(error.span.start, error.span.end),
+        ),
         message: error.message.clone(),
         severity: 1,
     }
@@ -3035,7 +3519,12 @@ fn min_end(start: usize, end: usize) -> usize {
     if end < start { start } else { end }
 }
 
-fn parse_rendered_error(message: &str, current_path: &Path, current_uri: &str, current_text: &str) -> FileDiagnostic {
+fn parse_rendered_error(
+    message: &str,
+    current_path: &Path,
+    current_uri: &str,
+    current_text: &str,
+) -> FileDiagnostic {
     let current_path_abs = absolute_path(current_path);
     if let Some(split) = message.rfind(": error: ") {
         let prefix = &message[..split];
@@ -3121,26 +3610,53 @@ pub fn diagnostics(text: &str, path: &Path, uri: &str) -> Vec<FileDiagnostic> {
         Ok(packages) => packages,
         Err(error) => return vec![parse_rendered_error(&error, path, uri, text)],
     };
-    match crate::modules::load_project_with_packages(text, &entry_name, &project.info.package_name, packages) {
+    match crate::modules::load_project_with_packages(
+        text,
+        &entry_name,
+        &project.info.package_name,
+        packages,
+    ) {
         Ok(loaded) => {
             if let Err(error) = stdlib::validate_imports(&loaded.program) {
-                return vec![rendered_source_diag(&loaded.sources, &error, path, uri, text)];
+                return vec![rendered_source_diag(
+                    &loaded.sources,
+                    &error,
+                    path,
+                    uri,
+                    text,
+                )];
             }
             match crate::check::check(&loaded.program) {
                 Ok(()) => vec![],
-                Err(error) => vec![rendered_source_diag(&loaded.sources, &error, path, uri, text)],
+                Err(error) => vec![rendered_source_diag(
+                    &loaded.sources,
+                    &error,
+                    path,
+                    uri,
+                    text,
+                )],
             }
         }
         Err(message) => vec![parse_rendered_error(&message, path, uri, text)],
     }
 }
 
-fn rendered_source_diag(sources: &crate::sources::SourceMap, error: &Diagnostic, path: &Path, uri: &str, text: &str) -> FileDiagnostic {
+fn rendered_source_diag(
+    sources: &crate::sources::SourceMap,
+    error: &Diagnostic,
+    path: &Path,
+    uri: &str,
+    text: &str,
+) -> FileDiagnostic {
     if let Some(file) = sources.get(error.span.source) {
         let is_current = absolute_path(Path::new(&file.name)) == absolute_path(path)
             || file.name == path.to_string_lossy()
             || Path::new(&file.name).file_name() == path.file_name() && file.text == text;
-        let uri = if is_current { uri.to_string() } else { path_to_uri(Path::new(&file.name)) };
+        let uri = if is_current {
+            uri.to_string()
+        } else {
+            path_to_uri(Path::new(&file.name))
+        };
         let index = LineIndex::new(&file.text);
         return diagnostic_from_span(&uri, &file.text, &index, error);
     }

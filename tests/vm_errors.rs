@@ -1,3 +1,4 @@
+mod support;
 use std::collections::BTreeMap;
 use yuz::ast::Diagnostic;
 use yuz::vm::{
@@ -257,13 +258,13 @@ fn resource_and_file_large_inputs_cannot_bypass_allocation_limits() {
     assert!(
         execute::execute_with_resources_and_memory_stats(
             &m,
-            &Options::default(),
+            &support::bounded_options(),
             &resources,
             &stats
         )
         .unwrap_err()
         .message
-        .contains("16 MiB")
+        .contains("string byte count exceeds configured limit")
     );
     assert_eq!((stats.live_bytes(), stats.live_allocations()), (0, 0));
     let path =
@@ -274,10 +275,10 @@ fn resource_and_file_large_inputs_cannot_bypass_allocation_limits() {
     let key = path.to_string_lossy().replace('\\', "/");
     let source = format!("func main() throws{{try std.fs.readText(\"{key}\");}}");
     assert!(
-        execute::execute_with_memory_stats(&module(&source), &Options::default(), &stats)
+        execute::execute_with_memory_stats(&module(&source), &support::bounded_options(), &stats)
             .unwrap_err()
             .message
-            .contains("16 MiB")
+            .contains("string byte count exceeds configured limit")
     );
     assert!(stats.peak_live_bytes() <= 64 * 1024 * 1024);
     assert_eq!((stats.live_bytes(), stats.live_allocations()), (0, 0));
@@ -311,12 +312,15 @@ fn heap_failure_still_runs_registered_cleanup_and_releases_receipts() {
     let mut witness = Witness::default();
     let diagnostic = execute::execute_with_native_and_memory_stats(
         &m,
-        &Options::default(),
+        &support::bounded_options(),
         &mut witness,
         &stats,
     )
     .unwrap_err();
-    assert!(diagnostic.message.contains("64 MiB"), "{diagnostic}");
+    assert!(
+        diagnostic.message.contains("configured limit 67108864"),
+        "{diagnostic}"
+    );
     assert_eq!(witness.events.last(), Some(&1));
     assert!(witness.events.contains(&2));
     assert_eq!((stats.live_bytes(), stats.live_allocations()), (0, 0));

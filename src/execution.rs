@@ -1,5 +1,6 @@
 //! Machine-readable execution evidence. Counters describe observed execution,
 //! not a claim that every operation has a native lowering.
+pub use crate::output::{RealtimeOutputGuard, install_realtime_output, realtime_output_active};
 use serde::Serialize;
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Statistics {

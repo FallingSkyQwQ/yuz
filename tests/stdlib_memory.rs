@@ -1,6 +1,7 @@
+mod support;
 use yuz::ast::Span;
 use yuz::vm::{
-    execute::{self, MemoryStats, Options},
+    execute::{self, MemoryStats},
     ir::*,
     lower, verify,
 };
@@ -44,13 +45,13 @@ fn run_source(source: &str, stats: &MemoryStats) -> execute::Execution {
     let mut module = lower::lower(&program, "main").unwrap();
     yuz::vm::lifetime::optimize(&mut module).unwrap();
     verify::verify(&module).unwrap();
-    execute::execute_with_memory_stats(&module, &Options::default(), stats).unwrap()
+    execute::execute_with_memory_stats(&module, &support::bounded_options(), stats).unwrap()
 }
 fn failed(module: &Module, expected: &str) -> MemoryStats {
     verify::verify(module).unwrap();
     let stats = MemoryStats::default();
-    let error =
-        execute::execute_with_memory_stats(module, &Options::default(), &stats).unwrap_err();
+    let error = execute::execute_with_memory_stats(module, &support::bounded_options(), &stats)
+        .unwrap_err();
     assert!(error.message.contains(expected), "{error}");
     assert_eq!((stats.live_bytes(), stats.live_allocations()), (0, 0));
     assert!(stats.peak_live_bytes() <= 64 * MIB);
@@ -128,7 +129,7 @@ fn replace_join_and_case_expansion_fail_before_oversized_allocations() {
             Op::Return { src: 3 },
         ],
     );
-    let stats = failed(&replace, "16 MiB");
+    let stats = failed(&replace, "string byte count exceeds configured limit");
     assert!(stats.peak_live_bytes() < 2 * MIB);
     for (op, source) in [
         (Builtin::ToLower, "İ".repeat(6 * MIB)),
@@ -139,7 +140,7 @@ fn replace_join_and_case_expansion_fail_before_oversized_allocations() {
             string.clone(),
             vec![text(0, source), builtin(1, op, &[0]), Op::Return { src: 1 }],
         );
-        let stats = failed(&case, "16 MiB");
+        let stats = failed(&case, "string byte count exceeds configured limit");
         assert!(stats.peak_live_bytes() < 13 * MIB);
     }
     let join = module(
@@ -167,7 +168,7 @@ fn replace_join_and_case_expansion_fail_before_oversized_allocations() {
             Op::Return { src: 4 },
         ],
     );
-    let stats = failed(&join, "16 MiB");
+    let stats = failed(&join, "string byte count exceeds configured limit");
     assert!(stats.peak_live_bytes() < 10 * MIB);
 }
 #[test]
@@ -186,7 +187,10 @@ fn split_element_and_live_heap_limits_refund_partial_results() {
             Op::Return { src: 2 },
         ],
     );
-    let stats = failed(&too_many, "element limit");
+    let stats = failed(
+        &too_many,
+        "collection element count exceeds configured limit",
+    );
     assert!(stats.peak_live_bytes() < 2 * MIB);
     // The count is valid, but independent one-character string receipts plus
     // the Value backing exceed 64 MiB. Already-built elements must be refunded.
@@ -200,7 +204,7 @@ fn split_element_and_live_heap_limits_refund_partial_results() {
             Op::Return { src: 2 },
         ],
     );
-    let stats = failed(&heap, "64 MiB");
+    let stats = failed(&heap, "configured limit 67108864");
     assert!(stats.peak_live_bytes() > 60 * MIB);
 }
 #[test]
@@ -218,7 +222,8 @@ fn bounded_lowercase_capacity_is_charged_before_rust_conversion() {
             Op::Return { src: 1 },
         ],
     );
-    let result = execute::execute_with_memory_stats(&m, &Options::default(), &stats).unwrap();
+    let result =
+        execute::execute_with_memory_stats(&m, &support::bounded_options(), &stats).unwrap();
     assert_eq!(stats.live_allocations(), 1);
     assert_eq!(result.value.to_string().len(), 6 * MIB);
     assert!(stats.peak_live_bytes() >= 16 * MIB);

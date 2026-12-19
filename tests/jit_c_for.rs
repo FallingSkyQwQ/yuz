@@ -22,7 +22,8 @@ fn c_for_step_continue_break_and_finite_loops_execute_as_native_scalar_code() {
     let report = native::execute_report(
         &m,
         &execute::Options {
-            call_depth_limit: 16,
+            call_depth_limit: Some(16),
+            ..Default::default()
         },
     )
     .unwrap();

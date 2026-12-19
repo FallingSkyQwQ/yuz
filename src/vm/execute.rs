@@ -1,5 +1,7 @@
 use super::{ir::*, verify};
+mod host;
 use crate::ast::{BinaryOp, Diagnostic, Span, UnaryOp};
+use crate::output::{OutputState, OutputStream};
 use std::{
     cell::{Cell, RefCell},
     fmt,
@@ -8,15 +10,12 @@ use std::{
     rc::Rc,
 };
 
-const MAX_HEAP_BYTES: usize = 64 * 1024 * 1024;
-const MAX_LIVE_SLOTS: usize = 1_048_576;
-const MAX_FRAMES: usize = 65_536;
 type Storage = Rc<HeapStorage>;
 const RC_HEADER_BYTES: usize = 2 * size_of::<usize>();
 
 /// A shared counter only, not an allocation registry. Receipts keep it alive
 /// after execution, including while a returned Value or inspection alias lives.
-/// Reusing it across runs shares one live heap limit across those runs.
+/// Reusing it across runs shares live-memory observations across those runs.
 #[derive(Clone, Debug, Default)]
 pub struct MemoryStats {
     counters: Rc<MemoryCounters>,
@@ -45,28 +44,36 @@ impl MemoryStats {
 struct Receipt {
     counters: Rc<MemoryCounters>,
     bytes: usize,
+    heap_limit: Option<usize>,
 }
 impl Receipt {
-    fn reserve(stats: &MemoryStats, bytes: usize, span: Span) -> Result<Self, Diagnostic> {
+    fn reserve(
+        stats: &MemoryStats,
+        bytes: usize,
+        heap_limit: Option<usize>,
+        span: Span,
+    ) -> Result<Self, Diagnostic> {
         let counters = &stats.counters;
         let live = counters
             .live_bytes
             .get()
             .checked_add(bytes)
             .ok_or_else(|| error("allocation size overflow", span))?;
-        if live > MAX_HEAP_BYTES {
-            return Err(error("live heap allocation exceeds 64 MiB limit", span));
-        }
+        check_limit(live, heap_limit, "live heap allocation", span)?;
+        let allocations = counters
+            .live_allocations
+            .get()
+            .checked_add(1)
+            .ok_or_else(|| error("live allocation count overflow", span))?;
         counters.live_bytes.set(live);
         counters
             .peak_live_bytes
             .set(counters.peak_live_bytes.get().max(live));
-        counters
-            .live_allocations
-            .set(counters.live_allocations.get() + 1);
+        counters.live_allocations.set(allocations);
         Ok(Self {
             counters: Rc::clone(counters),
             bytes,
+            heap_limit,
         })
     }
     // try_reserve_exact can provide more capacity than requested. Account for
@@ -79,9 +86,7 @@ impl Receipt {
             .checked_sub(self.bytes)
             .and_then(|n| n.checked_add(bytes))
             .ok_or_else(|| error("allocation size overflow", span))?;
-        if live > MAX_HEAP_BYTES {
-            return Err(error("live heap allocation exceeds 64 MiB limit", span));
-        }
+        check_limit(live, self.heap_limit, "live heap allocation", span)?;
         self.counters.live_bytes.set(live);
         self.counters
             .peak_live_bytes
@@ -172,6 +177,31 @@ impl fmt::Display for HeapString {
     }
 }
 
+/// A location handle: an immutable projection tree rooted at a shared cell.
+/// Cloning a handle is shallow; resolving projections follows current values.
+#[derive(Clone, Debug)]
+pub struct PlaceValue(Rc<Place>);
+#[derive(Debug)]
+enum Place {
+    Root(Rc<RefCell<Value>>),
+    Field { base: PlaceValue, field: u32 },
+    Index { base: PlaceValue, index: usize },
+}
+impl PlaceValue {
+    fn root(value: Value) -> Self {
+        Self(Rc::new(Place::Root(Rc::new(RefCell::new(value)))))
+    }
+    fn field(base: PlaceValue, field: u32) -> Self {
+        Self(Rc::new(Place::Field { base, field }))
+    }
+    fn index(base: PlaceValue, index: usize) -> Self {
+        Self(Rc::new(Place::Index { base, index }))
+    }
+    fn same(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 /// Cloning a public value clones handles. Bytecode Copy/arguments/returns/index
 /// use a separate, bounded value-copy operation for arrays (slices alias).
 #[derive(Clone, Debug)]
@@ -192,9 +222,29 @@ pub enum Value {
     String(Rc<HeapString>),
     /// Standard language error; diagnostics never use this representation.
     Error(Rc<HeapString>),
+    Struct(StructValue),
+    Enum(EnumValue),
     List(Rc<HeapList>),
     Array(ArrayValue),
     Slice(SliceValue),
+    /// Compiler-internal storage location handle, never a language value.
+    Place(PlaceValue),
+}
+#[derive(Debug)]
+struct StructLayout {
+    ty: ValueType,
+    display_order: Vec<usize>,
+}
+#[derive(Clone, Debug)]
+pub struct StructValue {
+    layout: Rc<StructLayout>,
+    storage: Storage,
+}
+#[derive(Clone, Debug)]
+pub struct EnumValue {
+    layout: Rc<ValueType>,
+    tag: u32,
+    storage: Storage,
 }
 #[derive(Debug)]
 pub struct HeapList {
@@ -240,6 +290,32 @@ impl Value {
             _ => None,
         }
     }
+    /// Read-only inspection handles. Language value copies use the separate VM
+    /// copy operation; inspection cannot mutate private field storage.
+    pub fn fields(&self) -> Option<Vec<(String, Value)>> {
+        let Self::Struct(value) = self else {
+            return None;
+        };
+        let ValueType::Struct { fields, .. } = &value.layout.ty else {
+            return None;
+        };
+        let data = value.storage.try_borrow().ok()?;
+        Some(
+            fields
+                .iter()
+                .zip(data.iter())
+                .map(|(field, value)| (field.name.clone(), value.clone()))
+                .collect(),
+        )
+    }
+    /// Stable discriminant and read-only inspection handles; bytecode payload
+    /// reads use the VM's value-copy operation rather than these handle clones.
+    pub fn variant(&self) -> Option<(u32, Vec<Value>)> {
+        let Self::Enum(value) = self else {
+            return None;
+        };
+        Some((value.tag, value.storage.try_borrow().ok()?.to_vec()))
+    }
     /// Inspection snapshot of element handles; no backing mutation is exposed.
     pub fn elements(&self) -> Option<Vec<Value>> {
         let (storage, start, len) = collection(self)?;
@@ -268,6 +344,24 @@ impl PartialEq for Value {
             (Self::Float32(a), Self::Float32(b)) => a == b,
             (Self::Float64(a), Self::Float64(b)) => a == b,
             (Self::String(a), Self::String(b)) | (Self::Error(a), Self::Error(b)) => a == b,
+            (Self::Enum(a), Self::Enum(b)) => {
+                if a.layout != b.layout || a.tag != b.tag {
+                    return false;
+                }
+                let (Ok(a), Ok(b)) = (a.storage.try_borrow(), b.storage.try_borrow()) else {
+                    return false;
+                };
+                *a == *b
+            }
+            (Self::Struct(a), Self::Struct(b)) => {
+                if a.layout.ty != b.layout.ty {
+                    return false;
+                }
+                let (Ok(a), Ok(b)) = (a.storage.try_borrow(), b.storage.try_borrow()) else {
+                    return false;
+                };
+                *a == *b
+            }
             (Self::List(_), Self::List(_))
             | (Self::Array(_), Self::Array(_))
             | (Self::Slice(_), Self::Slice(_)) => {
@@ -289,6 +383,7 @@ impl PartialEq for Value {
                     _ => false,
                 }
             }
+            (Self::Place(a), Self::Place(b)) => a.same(b),
             _ => false,
         }
     }
@@ -315,6 +410,48 @@ impl fmt::Display for Value {
             Self::Float64(v) => write!(f, "{v}"),
             Self::String(v) => f.write_str(v),
             Self::Error(v) => write!(f, "Error {{ message: {v} }}"),
+            Self::Enum(value) => {
+                let ValueType::Enum { variants, .. } = value.layout.as_ref() else {
+                    return Err(fmt::Error);
+                };
+                let variant = variants.get(value.tag as usize).ok_or(fmt::Error)?;
+                let data = value.storage.try_borrow().map_err(|_| fmt::Error)?;
+                if data.len() != variant.payload.len() {
+                    return Err(fmt::Error);
+                }
+                f.write_str(&variant.name)?;
+                if !data.is_empty() {
+                    f.write_str("(")?;
+                    for (index, value) in data.iter().enumerate() {
+                        if index > 0 {
+                            f.write_str(", ")?;
+                        }
+                        write!(f, "{value}")?;
+                    }
+                    f.write_str(")")?;
+                }
+                Ok(())
+            }
+            Self::Struct(value) => {
+                let ValueType::Struct { name, fields, .. } = &value.layout.ty else {
+                    return Err(fmt::Error);
+                };
+                let data = value.storage.try_borrow().map_err(|_| fmt::Error)?;
+                write!(f, "{name} {{ ")?;
+                for (i, &index) in value.layout.display_order.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(
+                        f,
+                        "{}: {}",
+                        fields[index].name,
+                        data.get(index).ok_or(fmt::Error)?
+                    )?;
+                }
+                f.write_str(" }")
+            }
+            Self::Place(_) => f.write_str("<place>"),
             Self::List(_) | Self::Array(_) | Self::Slice(_) => {
                 let (storage, start, len) = collection(self).ok_or(fmt::Error)?;
                 let data = storage.try_borrow().map_err(|_| fmt::Error)?;
@@ -335,19 +472,26 @@ impl fmt::Display for Value {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Execution {
     pub stdout: String,
+    pub stderr: String,
     pub value: Value,
     pub steps: u64,
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Options {
-    pub call_depth_limit: usize,
+/// Optional embedding/test resource policies. None means no artificial quota;
+/// overflow, allocation failure, bytecode and storage checks are unconditional.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ResourceLimits {
+    pub heap_bytes: Option<usize>,
+    pub collection_elements: Option<usize>,
+    pub string_bytes: Option<usize>,
+    pub output_bytes: Option<usize>,
+    pub live_slots: Option<usize>,
+    pub control_records: Option<usize>,
 }
-impl Default for Options {
-    fn default() -> Self {
-        Self {
-            call_depth_limit: 4096,
-        }
-    }
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Options {
+    /// VM activations live in a fallibly grown vector, not recursive host calls.
+    pub call_depth_limit: Option<usize>,
+    pub limits: ResourceLimits,
 }
 /// Optional trusted native implementation of a verified call. `None` must
 /// decline before executing callee effects; `Err` is terminal, never replayed.
@@ -385,6 +529,23 @@ fn dispatch_native(
 fn error(message: impl Into<String>, span: Span) -> Diagnostic {
     Diagnostic::new(format!("VM: {}", message.into()), span)
 }
+fn check_limit(
+    value: usize,
+    limit: Option<usize>,
+    what: &str,
+    span: Span,
+) -> Result<(), Diagnostic> {
+    if let Some(limit) = limit
+        && value > limit
+    {
+        return Err(error(
+            format!("{what} exceeds configured limit {limit}"),
+            span,
+        ));
+    }
+    Ok(())
+}
+#[inline]
 fn mask(bits: u8) -> u64 {
     if bits >= 64 {
         u64::MAX
@@ -394,6 +555,7 @@ fn mask(bits: u8) -> u64 {
         (1u64 << bits) - 1
     }
 }
+#[inline]
 fn signed_value(raw: u64, bits: u8) -> i64 {
     if bits >= 64 {
         raw as i64
@@ -403,6 +565,7 @@ fn signed_value(raw: u64, bits: u8) -> i64 {
         ((raw << (64 - bits)) as i64) >> (64 - bits)
     }
 }
+#[inline]
 fn int(raw: u64, bits: u8, signed: bool) -> Value {
     Value::Int {
         value: raw & mask(bits),
@@ -410,6 +573,7 @@ fn int(raw: u64, bits: u8, signed: bool) -> Value {
         signed,
     }
 }
+#[inline]
 fn collection(value: &Value) -> Option<(Storage, usize, usize)> {
     match value {
         Value::List(list) => {
@@ -422,6 +586,7 @@ fn collection(value: &Value) -> Option<(Storage, usize, usize)> {
         _ => None,
     }
 }
+#[inline]
 fn index(value: &Value, span: Span) -> Result<usize, Diagnostic> {
     let Value::Int {
         value,
@@ -429,6 +594,12 @@ fn index(value: &Value, span: Span) -> Result<usize, Diagnostic> {
         signed,
     } = value
     else {
+        if matches!(value, Value::Place(_)) {
+            return Err(error(
+                "index requires integer, not a reference/location",
+                span,
+            ));
+        }
         return Err(error("index is not integer", span));
     };
     if *signed && signed_value(*value, *bits) < 0 {
@@ -436,21 +607,173 @@ fn index(value: &Value, span: Span) -> Result<usize, Diagnostic> {
     }
     usize::try_from(*value).map_err(|_| error("index exceeds platform range", span))
 }
+fn place_handle(value: &Value, operation: &str, span: Span) -> Result<PlaceValue, Diagnostic> {
+    match value {
+        Value::Place(place) => Ok(place.clone()),
+        _ => Err(error(
+            format!("{operation} requires a reference/location"),
+            span,
+        )),
+    }
+}
+/// Read the current value at a location. Intermediate projections follow the
+/// current values in parent locations rather than captured snapshots.
+fn resolve_place(place: &PlaceValue, span: Span) -> Result<Value, Diagnostic> {
+    match &*place.0 {
+        Place::Root(cell) => {
+            let value = cell
+                .try_borrow()
+                .map_err(|_| error("location backing is borrowed", span))?;
+            Ok((*value).clone())
+        }
+        Place::Field { base, field } => {
+            let base = resolve_place(base, span)?;
+            let Value::Struct(structure) = base else {
+                return Err(error("field access requires a struct", span));
+            };
+            let data = structure
+                .storage
+                .try_borrow()
+                .map_err(|_| error("struct backing is borrowed", span))?;
+            data.get(*field as usize)
+                .cloned()
+                .ok_or_else(|| error("struct field index out of bounds", span))
+        }
+        Place::Index { base, index } => {
+            let base = resolve_place(base, span)?;
+            let (storage, start, len) =
+                collection(&base).ok_or_else(|| error("index base is not collection", span))?;
+            if *index >= len {
+                return Err(error("index out of bounds", span));
+            }
+            let data = storage
+                .try_borrow()
+                .map_err(|_| error("collection backing is borrowed", span))?;
+            let offset = start
+                .checked_add(*index)
+                .ok_or_else(|| error("index offset overflow", span))?;
+            data.get(offset)
+                .cloned()
+                .ok_or_else(|| error("invalid collection backing", span))
+        }
+    }
+}
+fn load_place(place: &PlaceValue, budget: &mut Budget, span: Span) -> Result<Value, Diagnostic> {
+    match &*place.0 {
+        Place::Root(cell) => {
+            let value = cell
+                .try_borrow()
+                .map_err(|_| error("location backing is borrowed", span))?;
+            Ok((*value).clone())
+        }
+        Place::Field { .. } | Place::Index { .. } => {
+            let value = resolve_place(place, span)?;
+            budget.copy(&value, span)
+        }
+    }
+}
+fn store_place(place: &PlaceValue, value: Value, span: Span) -> Result<(), Diagnostic> {
+    match &*place.0 {
+        Place::Root(cell) => {
+            let mut slot = cell
+                .try_borrow_mut()
+                .map_err(|_| error("location backing is borrowed", span))?;
+            *slot = value;
+            Ok(())
+        }
+        Place::Field { base, field } => {
+            let base = resolve_place(base, span)?;
+            let Value::Struct(structure) = base else {
+                return Err(error("store field base is not a struct", span));
+            };
+            let mut data = structure
+                .storage
+                .try_borrow_mut()
+                .map_err(|_| error("struct backing is borrowed", span))?;
+            let slot = data
+                .get_mut(*field as usize)
+                .ok_or_else(|| error("struct field index out of bounds", span))?;
+            *slot = value;
+            Ok(())
+        }
+        Place::Index { base, index } => {
+            let base = resolve_place(base, span)?;
+            let (storage, start, len) =
+                collection(&base).ok_or_else(|| error("store base is not collection", span))?;
+            if *index >= len {
+                return Err(error("index out of bounds", span));
+            }
+            let offset = start
+                .checked_add(*index)
+                .ok_or_else(|| error("index offset overflow", span))?;
+            let mut data = storage
+                .try_borrow_mut()
+                .map_err(|_| error("collection backing is borrowed", span))?;
+            let slot = data
+                .get_mut(offset)
+                .ok_or_else(|| error("invalid collection backing", span))?;
+            *slot = value;
+            Ok(())
+        }
+    }
+}
+fn validate_place_field(base: &PlaceValue, field: u32, span: Span) -> Result<(), Diagnostic> {
+    let value = resolve_place(base, span)?;
+    let Value::Struct(structure) = value else {
+        return Err(error("field access requires a struct", span));
+    };
+    let data = structure
+        .storage
+        .try_borrow()
+        .map_err(|_| error("struct backing is borrowed", span))?;
+    if field as usize >= data.len() {
+        return Err(error("struct field index out of bounds", span));
+    }
+    Ok(())
+}
+fn validate_place_index(base: &PlaceValue, index: usize, span: Span) -> Result<(), Diagnostic> {
+    let value = resolve_place(base, span)?;
+    let (_storage, _start, len) =
+        collection(&value).ok_or_else(|| error("index base is not collection", span))?;
+    if index >= len {
+        return Err(error("index out of bounds", span));
+    }
+    Ok(())
+}
 struct Budget {
     stats: MemoryStats,
+    limits: ResourceLimits,
+    // Immutable module/type metadata, not language backing allocations.
+    layouts: std::collections::BTreeMap<ValueType, Rc<StructLayout>>,
+    enum_layouts: std::collections::BTreeMap<ValueType, Rc<ValueType>>,
 }
 impl Budget {
     fn values(&mut self, len: usize, span: Span) -> Result<(Vec<Value>, Receipt), Diagnostic> {
-        if len > verify::MAX_ELEMENTS {
-            return Err(error("collection exceeds element limit", span));
-        }
+        check_limit(
+            len,
+            self.limits.collection_elements,
+            "collection element count",
+            span,
+        )?;
+        self.field_values(len, span)
+    }
+    fn field_values(
+        &mut self,
+        len: usize,
+        span: Span,
+    ) -> Result<(Vec<Value>, Receipt), Diagnostic> {
         let allocation_bytes = |capacity: usize| {
             capacity
                 .checked_mul(size_of::<Value>())
                 .and_then(|n| n.checked_add(size_of::<HeapStorage>() + RC_HEADER_BYTES))
                 .ok_or_else(|| error("collection allocation overflow", span))
         };
-        let mut receipt = Receipt::reserve(&self.stats, allocation_bytes(len)?, span)?;
+        let mut receipt = Receipt::reserve(
+            &self.stats,
+            allocation_bytes(len)?,
+            self.limits.heap_bytes,
+            span,
+        )?;
         let mut values = Vec::new();
         values
             .try_reserve_exact(len)
@@ -458,8 +781,122 @@ impl Budget {
         receipt.resize(allocation_bytes(values.capacity())?, span)?;
         Ok((values, receipt))
     }
+    fn structure(
+        &mut self,
+        ty: &ValueType,
+        data: Vec<Value>,
+        receipt: Receipt,
+        span: Span,
+    ) -> Result<Value, Diagnostic> {
+        let layout = if let Some(layout) = self.layouts.get(ty) {
+            Rc::clone(layout)
+        } else {
+            let ValueType::Struct { fields, .. } = ty else {
+                return Err(error("invalid struct layout", span));
+            };
+            let mut display_order = Vec::new();
+            display_order
+                .try_reserve_exact(fields.len())
+                .map_err(|_| error("struct metadata allocation failed", span))?;
+            display_order.extend(0..fields.len());
+            display_order.sort_unstable_by(|&a, &b| fields[a].name.cmp(&fields[b].name));
+            let layout = Rc::new(StructLayout {
+                ty: ty.clone(),
+                display_order,
+            });
+            self.layouts.insert(ty.clone(), Rc::clone(&layout));
+            layout
+        };
+        Ok(Value::Struct(StructValue {
+            layout,
+            storage: Rc::new(HeapStorage {
+                data: RefCell::new(data),
+                _receipt: receipt,
+            }),
+        }))
+    }
+    fn enumeration(
+        &mut self,
+        ty: &ValueType,
+        tag: u32,
+        data: Vec<Value>,
+        receipt: Receipt,
+        span: Span,
+    ) -> Result<Value, Diagnostic> {
+        let ValueType::Enum { variants, .. } = ty else {
+            return Err(error("invalid enum layout", span));
+        };
+        let variant = variants
+            .get(tag as usize)
+            .ok_or_else(|| error("enum tag out of bounds", span))?;
+        if variant.payload.len() != data.len() {
+            return Err(error("enum payload count mismatch", span));
+        }
+        let layout = if let Some(layout) = self.enum_layouts.get(ty) {
+            Rc::clone(layout)
+        } else {
+            let layout = Rc::new(ty.clone());
+            self.enum_layouts.insert(ty.clone(), Rc::clone(&layout));
+            layout
+        };
+        Ok(Value::Enum(EnumValue {
+            layout,
+            tag,
+            storage: Rc::new(HeapStorage {
+                data: RefCell::new(data),
+                _receipt: receipt,
+            }),
+        }))
+    }
+    fn copy_enum(
+        &mut self,
+        value: &EnumValue,
+        deep: bool,
+        depth: usize,
+        span: Span,
+    ) -> Result<Value, Diagnostic> {
+        let data = value
+            .storage
+            .try_borrow()
+            .map_err(|_| error("enum backing is borrowed", span))?;
+        let (mut values, receipt) = self.field_values(data.len(), span)?;
+        for field in data.iter() {
+            values.push(if deep {
+                self.snapshot(field, true, depth + 1, span)?
+            } else {
+                self.copy(field, span)?
+            });
+        }
+        self.enumeration(&value.layout, value.tag, values, receipt, span)
+    }
+    fn copy_struct(
+        &mut self,
+        value: &StructValue,
+        deep: bool,
+        depth: usize,
+        span: Span,
+    ) -> Result<Value, Diagnostic> {
+        let data = value
+            .storage
+            .try_borrow()
+            .map_err(|_| error("struct backing is borrowed", span))?;
+        let (mut values, receipt) = self.field_values(data.len(), span)?;
+        for field in data.iter() {
+            values.push(if deep {
+                self.snapshot(field, true, depth + 1, span)?
+            } else {
+                self.copy(field, span)?
+            });
+        }
+        self.structure(&value.layout.ty, values, receipt, span)
+    }
     fn list(&mut self, storage: Storage, span: Span) -> Result<Value, Diagnostic> {
-        let receipt = Receipt::reserve(&self.stats, size_of::<HeapList>() + RC_HEADER_BYTES, span)?;
+        let receipt = Receipt::reserve(
+            &self.stats,
+            size_of::<HeapList>() + RC_HEADER_BYTES,
+            self.limits.heap_bytes,
+            span,
+        )?;
         let len = storage
             .try_borrow()
             .map_err(|_| error("List backing is borrowed", span))?
@@ -479,6 +916,12 @@ impl Budget {
     ) -> Result<Value, Diagnostic> {
         if depth > 16 {
             return Err(error("clone nesting limit exceeded", span));
+        }
+        if let Value::Struct(value) = value {
+            return self.copy_struct(value, deep, depth, span);
+        }
+        if let Value::Enum(value) = value {
+            return self.copy_enum(value, deep, depth, span);
         }
         let Some((storage, start, len)) = collection(value) else {
             return self.copy(value, span);
@@ -535,11 +978,21 @@ impl Budget {
                 .map_err(|_| error("List backing is borrowed", span))?;
             (list.len.get(), data.capacity())
         };
-        if len >= verify::MAX_ELEMENTS {
-            return Err(error("List exceeds element limit", span));
-        }
+        let next_len = len
+            .checked_add(1)
+            .ok_or_else(|| error("List length overflow", span))?;
+        check_limit(
+            next_len,
+            self.limits.collection_elements,
+            "collection element count",
+            span,
+        )?;
         if len == capacity {
-            let capacity = len.saturating_mul(2).max(1).min(verify::MAX_ELEMENTS);
+            let capacity = len.checked_mul(2).unwrap_or(next_len).max(next_len);
+            let capacity = self
+                .limits
+                .collection_elements
+                .map_or(capacity, |limit| capacity.min(limit));
             let (mut data, receipt) = self.values(capacity, span)?;
             data.extend(
                 storage
@@ -567,7 +1020,7 @@ impl Budget {
                 data.push(value);
             }
         }
-        list.len.set(len + 1);
+        list.len.set(next_len);
         Ok(())
     }
     // Replayable iterators avoid unaccounted intermediate vectors/strings.
@@ -593,10 +1046,13 @@ impl Budget {
         Ok(managed_string(data, receipt))
     }
     fn string_buffer(&mut self, len: usize, span: Span) -> Result<(String, Receipt), Diagnostic> {
-        if len > verify::MAX_STRING_BYTES {
-            return Err(error("string exceeds 16 MiB limit", span));
-        }
-        let mut receipt = Receipt::reserve(&self.stats, string_allocation_bytes(len, span)?, span)?;
+        check_limit(len, self.limits.string_bytes, "string byte count", span)?;
+        let mut receipt = Receipt::reserve(
+            &self.stats,
+            string_allocation_bytes(len, span)?,
+            self.limits.heap_bytes,
+            span,
+        )?;
         let mut data = String::new();
         data.try_reserve_exact(len)
             .map_err(|_| error("string allocation failed", span))?;
@@ -621,9 +1077,7 @@ impl Budget {
                 len.checked_add(mapped)
             })
             .ok_or_else(|| error("string size overflow", span))?;
-        if len > verify::MAX_STRING_BYTES {
-            return Err(error("string exceeds 16 MiB limit", span));
-        }
+        check_limit(len, self.limits.string_bytes, "string byte count", span)?;
         if !lower {
             let (mut data, mut receipt) = self.string_buffer(len, span)?;
             for c in source.chars().flat_map(char::to_uppercase) {
@@ -645,6 +1099,7 @@ impl Budget {
         let mut receipt = Receipt::reserve(
             &self.stats,
             string_allocation_bytes(capacity_bound, span)?,
+            self.limits.heap_bytes,
             span,
         )?;
         let data = source.to_lowercase();
@@ -653,7 +1108,18 @@ impl Budget {
     }
     fn split(&mut self, source: &str, separator: &str, span: Span) -> Result<Value, Diagnostic> {
         let parts = source.split(separator);
-        let len = parts.clone().take(verify::MAX_ELEMENTS + 1).count();
+        let len = parts.clone().try_fold(0usize, |n, _| {
+            let len = n
+                .checked_add(1)
+                .ok_or_else(|| error("split element count overflow", span))?;
+            check_limit(
+                len,
+                self.limits.collection_elements,
+                "collection element count",
+                span,
+            )?;
+            Ok::<_, Diagnostic>(len)
+        })?;
         let (mut values, receipt) = self.values(len, span)?;
         for part in parts {
             values.push(self.string(part, span)?);
@@ -694,7 +1160,19 @@ impl Budget {
             span,
         )
     }
+    #[inline]
     fn copy(&mut self, value: &Value, span: Span) -> Result<Value, Diagnostic> {
+        // A location handle copies as a shallow alias; the referenced value is
+        // charged by its own root cell and only copied by LoadPlace/reads.
+        if let Value::Place(place) = value {
+            return Ok(Value::Place(place.clone()));
+        }
+        if let Value::Struct(value) = value {
+            return self.copy_struct(value, false, 0, span);
+        }
+        if let Value::Enum(value) = value {
+            return self.copy_enum(value, false, 0, span);
+        }
         if let Value::Array(a) = value {
             let data = a
                 .storage
@@ -818,7 +1296,6 @@ fn standard_builtin(
     })
 }
 
-const MAX_CONTROL_RECORDS: usize = 65_536;
 // No recursive host calls: cleanup bodies and callees share the instruction
 // loop. Saved transfers own snapshots, never source registers.
 enum Pending {
@@ -832,10 +1309,20 @@ enum Control {
     Handler { start: usize },
     Cleanup { saved: Pending },
 }
-fn reserve_control(frame: &mut Frame, units: usize, span: Span) -> Result<(), Diagnostic> {
-    if units >= MAX_CONTROL_RECORDS {
-        return Err(error("control record limit reached", span));
-    }
+fn reserve_control(
+    frame: &mut Frame,
+    units: usize,
+    limit: Option<usize>,
+    span: Span,
+) -> Result<(), Diagnostic> {
+    check_limit(
+        units
+            .checked_add(1)
+            .ok_or_else(|| error("control record count overflow", span))?,
+        limit,
+        "control record count",
+        span,
+    )?;
     frame
         .controls
         .try_reserve(1)
@@ -844,11 +1331,13 @@ fn reserve_control(frame: &mut Frame, units: usize, span: Span) -> Result<(), Di
 fn unwind(
     module: &Module,
     frames: &mut Vec<Frame>,
+    frame_pool: &mut Vec<Vec<Option<Value>>>,
     live_slots: &mut usize,
     units: &mut usize,
     pending: &mut Option<Pending>,
     steps: u64,
-    stdout: &mut String,
+    output: &mut OutputState,
+    control_limit: Option<usize>,
 ) -> Result<Option<Execution>, Diagnostic> {
     while pending.is_some() {
         let frame = frames.last_mut().expect("unwind has an activation");
@@ -872,7 +1361,7 @@ fn unwind(
                         // replaces pending and still drains other records.
                         frame.controls.push(Control::Scope { start, defers });
                         *units += 1;
-                        if let Err(d) = reserve_control(frame, *units, span) {
+                        if let Err(d) = reserve_control(frame, *units, control_limit, span) {
                             *pending = Some(Pending::Diagnostic(d));
                             continue;
                         }
@@ -910,7 +1399,15 @@ fn unwind(
         }
         let dst = frame.return_dst;
         *live_slots -= frame.registers.len();
-        frames.pop();
+        let popped = frames.pop().expect("activation was just borrowed");
+        // Recycle only the cleared slot buffer; dropping its values happens at
+        // the same unwind point as dropping the frame itself. Keep the pool
+        // bounded so deep recursion does not retain unbounded capacities.
+        let mut registers = popped.registers;
+        registers.clear();
+        if frame_pool.len() < 64 {
+            frame_pool.push(registers);
+        }
         match pending.take().unwrap() {
             Pending::Return(value) => {
                 if let Some(caller) = frames.last_mut() {
@@ -921,8 +1418,11 @@ fn unwind(
                     )?;
                     return Ok(None);
                 }
+                let stdout = output.take_stdout();
+                let stderr = output.take_stderr();
                 return Ok(Some(Execution {
-                    stdout: std::mem::take(stdout),
+                    stdout,
+                    stderr,
                     value,
                     steps,
                 }));
@@ -964,9 +1464,12 @@ fn read_text(
                 span,
             )?));
         };
-        if bytes.len() > verify::MAX_STRING_BYTES {
-            return Err(error("string exceeds 16 MiB limit", span));
-        }
+        check_limit(
+            bytes.len(),
+            budget.limits.string_bytes,
+            "string byte count",
+            span,
+        )?;
         return match std::str::from_utf8(bytes) {
             Ok(text) => Ok(Ok(budget.string(text, span)?)),
             Err(e) => Ok(Err(language_error(budget, &[&e.to_string()], span)?)),
@@ -980,7 +1483,12 @@ fn read_text(
     // Read in bounded chunks, not read_to_end/read_to_string. All host buffer
     // capacity is precharged to the same live-string limit before allocation.
     let mut bytes = Vec::<u8>::new();
-    let mut receipt = Receipt::reserve(&budget.stats, string_allocation_bytes(0, span)?, span)?;
+    let mut receipt = Receipt::reserve(
+        &budget.stats,
+        string_allocation_bytes(0, span)?,
+        budget.limits.heap_bytes,
+        span,
+    )?;
     let mut chunk = [0u8; 8192];
     loop {
         let count = match file.read(&mut chunk) {
@@ -992,15 +1500,14 @@ fn read_text(
             .len()
             .checked_add(count)
             .ok_or_else(|| error("string size overflow", span))?;
-        if len > verify::MAX_STRING_BYTES {
-            return Err(error("string exceeds 16 MiB limit", span));
-        }
+        check_limit(len, budget.limits.string_bytes, "string byte count", span)?;
         if len > bytes.capacity() {
-            // Geometric growth remains capped; reserve_exact avoids Vec's
-            // unbounded doubling at the upper limit.
-            let capacity = len
-                .max(bytes.capacity().saturating_mul(2))
-                .min(verify::MAX_STRING_BYTES);
+            // Growth is fallible and precharged; only an explicit policy caps it.
+            let capacity = len.max(bytes.capacity().checked_mul(2).unwrap_or(len));
+            let capacity = budget
+                .limits
+                .string_bytes
+                .map_or(capacity, |limit| capacity.min(limit));
             receipt.resize(string_allocation_bytes(capacity, span)?, span)?;
             bytes
                 .try_reserve_exact(capacity - bytes.len())
@@ -1053,12 +1560,14 @@ impl Frame {
             controls: Vec::new(),
         })
     }
+    #[inline]
     fn get(&self, r: Register, span: Span) -> Result<&Value, Diagnostic> {
         self.registers
             .get(r as usize)
             .and_then(Option::as_ref)
             .ok_or_else(|| error("invalid or uninitialized register", span))
     }
+    #[inline]
     fn set(&mut self, r: Register, value: Value, span: Span) -> Result<(), Diagnostic> {
         let slot = self
             .registers
@@ -1070,11 +1579,12 @@ impl Frame {
 }
 struct Output<'a> {
     text: &'a mut String,
+    limit: Option<usize>,
 }
 impl fmt::Write for Output<'_> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         let len = self.text.len().checked_add(s.len()).ok_or(fmt::Error)?;
-        if len > verify::MAX_STRING_BYTES {
+        if self.limit.is_some_and(|limit| len > limit) {
             return Err(fmt::Error);
         }
         self.text.try_reserve(s.len()).map_err(|_| fmt::Error)?;
@@ -1171,6 +1681,16 @@ pub fn execute_with_resources_and_memory_stats(
 ) -> Result<Execution, Diagnostic> {
     execute_inner(module, options, None, stats.clone(), resources)
 }
+fn contains_aggregate(ty: &ValueType) -> bool {
+    match ty {
+        ValueType::Struct { .. } | ValueType::Enum { .. } | ValueType::Place(_) => true,
+        ValueType::Nullable(t)
+        | ValueType::Array { element: t, .. }
+        | ValueType::List { element: t }
+        | ValueType::Slice { element: t } => contains_aggregate(t),
+        _ => false,
+    }
+}
 fn execute_inner(
     module: &Module,
     options: &Options,
@@ -1195,53 +1715,83 @@ fn execute_inner(
         .functions
         .iter()
         .map(|f| {
-            f.code.iter().any(|i| {
-                matches!(
-                    i.op,
-                    Op::Throws
-                        | Op::Panic { .. }
-                        | Op::ErrorNew { .. }
-                        | Op::ErrorMessage { .. }
-                        | Op::Throw { .. }
-                        | Op::ReadText { .. }
-                        | Op::ScopeEnter { .. }
-                        | Op::ScopeExit
-                        | Op::HandlerEnter { .. }
-                        | Op::HandlerExit
-                        | Op::Defer { .. }
-                        | Op::CleanupEnd
-                        | Op::Transfer { .. }
-                )
-            })
+            f.registers.iter().any(contains_aggregate)
+                || contains_aggregate(&f.return_type)
+                || f.code.iter().any(|i| {
+                    matches!(
+                        i.op,
+                        Op::Throws
+                            | Op::Method
+                            | Op::MethodCall { .. }
+                            | Op::Panic { .. }
+                            | Op::ErrorNew { .. }
+                            | Op::ErrorMessage { .. }
+                            | Op::Throw { .. }
+                            | Op::ReadText { .. }
+                            | Op::HostCall { .. }
+                            | Op::ScopeEnter { .. }
+                            | Op::ScopeExit
+                            | Op::HandlerEnter { .. }
+                            | Op::HandlerExit
+                            | Op::Defer { .. }
+                            | Op::CleanupEnd
+                            | Op::Transfer { .. }
+                            | Op::PlaceNew { .. }
+                            | Op::LoadPlace { .. }
+                            | Op::StorePlace { .. }
+                            | Op::PlaceField { .. }
+                            | Op::PlaceIndex { .. }
+                    )
+                })
         })
         .collect::<Vec<_>>();
     let entry = module.entry as usize;
     let span = module.functions[entry].span;
-    if options.call_depth_limit == 0 {
+    if options.call_depth_limit == Some(0) {
         return Err(error("call depth limit reached before entry", span));
     }
-    let mut frames = vec![Frame::new(
+    let mut live_slots = module.functions[entry].registers.len();
+    check_limit(
+        live_slots,
+        options.limits.live_slots,
+        "live register count",
+        span,
+    )?;
+    let mut frames = Vec::new();
+    frames
+        .try_reserve(1)
+        .map_err(|_| error("call frame allocation failed", span))?;
+    frames.push(Frame::new(
         entry,
         &module.functions[entry],
         vec![],
         None,
         span,
-    )?];
-    let mut live_slots = module.functions[entry].registers.len();
-    let mut budget = Budget { stats };
-    let (mut stdout, mut steps) = (String::new(), 0u64);
+    )?);
+    let mut budget = Budget {
+        stats,
+        limits: options.limits,
+        layouts: Default::default(),
+        enum_layouts: Default::default(),
+    };
+    let mut output = OutputState::new();
+    let mut steps = 0u64;
     let mut pending = None;
     let mut control_units = 0usize;
+    let mut host_arguments: Vec<Value> = Vec::new();
+    let mut frame_pool: Vec<Vec<Option<Value>>> = Vec::new();
     loop {
         if pending.is_some() {
             if let Some(result) = unwind(
                 module,
                 &mut frames,
+                &mut frame_pool,
                 &mut live_slots,
                 &mut control_units,
                 &mut pending,
                 steps,
-                &mut stdout,
+                &mut output,
+                options.limits.control_records,
             )? {
                 return Ok(result);
             }
@@ -1259,16 +1809,135 @@ fn execute_inner(
             steps = steps.saturating_add(1);
             frame.pc += 1;
             match &instruction.op {
-                Op::Throws => {}
+                Op::Enum { dst, tag, values } => {
+                    let (mut data, receipt) = budget.field_values(values.len(), span)?;
+                    for src in values {
+                        data.push(budget.copy(frame.get(*src, span)?, span)?);
+                    }
+                    let value = budget.enumeration(
+                        &function.registers[*dst as usize],
+                        *tag,
+                        data,
+                        receipt,
+                        span,
+                    )?;
+                    frame.set(*dst, value, span)?;
+                }
+                Op::EnumTag { dst, src } => {
+                    let Value::Enum(value) = frame.get(*src, span)? else {
+                        return Err(error("enum tag source is not enum", span));
+                    };
+                    let tag = Value::Int {
+                        value: u64::from(value.tag),
+                        bits: 64,
+                        signed: true,
+                    };
+                    frame.set(*dst, tag, span)?;
+                }
+                Op::EnumPayload {
+                    dst,
+                    src,
+                    tag,
+                    index,
+                } => {
+                    let Value::Enum(value) = frame.get(*src, span)? else {
+                        return Err(error("enum payload source is not enum", span));
+                    };
+                    if value.tag != *tag {
+                        return Err(error("enum payload tag mismatch", span));
+                    }
+                    let data = value
+                        .storage
+                        .try_borrow()
+                        .map_err(|_| error("enum backing is borrowed", span))?;
+                    let value = data
+                        .get(*index as usize)
+                        .ok_or_else(|| error("enum payload index out of bounds", span))?;
+                    let value = budget.copy(value, span)?;
+                    drop(data);
+                    frame.set(*dst, value, span)?;
+                }
+                Op::Struct { dst, values } => {
+                    let (mut data, receipt) = budget.field_values(values.len(), span)?;
+                    for src in values {
+                        data.push(budget.copy(frame.get(*src, span)?, span)?);
+                    }
+                    let value = budget.structure(
+                        &function.registers[*dst as usize],
+                        data,
+                        receipt,
+                        span,
+                    )?;
+                    frame.set(*dst, value, span)?;
+                }
+                Op::Field { dst, base, field } | Op::ProjectField { dst, base, field } => {
+                    let Value::Struct(value) = frame.get(*base, span)? else {
+                        return Err(error("field base is not a struct", span));
+                    };
+                    let data = value
+                        .storage
+                        .try_borrow()
+                        .map_err(|_| error("struct backing is borrowed", span))?;
+                    let value = data
+                        .get(*field as usize)
+                        .ok_or_else(|| error("struct field index out of bounds", span))?;
+                    let value = if matches!(instruction.op, Op::ProjectField { .. }) {
+                        value.clone()
+                    } else {
+                        budget.copy(value, span)?
+                    };
+                    drop(data);
+                    frame.set(*dst, value, span)?;
+                }
+                Op::StoreField { base, field, value } => {
+                    let value = budget.copy(frame.get(*value, span)?, span)?;
+                    let Value::Struct(base) = frame.get(*base, span)? else {
+                        return Err(error("store field base is not a struct", span));
+                    };
+                    let mut data = base
+                        .storage
+                        .try_borrow_mut()
+                        .map_err(|_| error("struct backing is borrowed", span))?;
+                    let slot = data
+                        .get_mut(*field as usize)
+                        .ok_or_else(|| error("struct field index out of bounds", span))?;
+                    *slot = value;
+                }
+                Op::ProjectIndex {
+                    dst,
+                    base,
+                    index: at,
+                } => {
+                    let (storage, start, len) = collection(frame.get(*base, span)?)
+                        .ok_or_else(|| error("projected index requires a collection", span))?;
+                    let at = index(frame.get(*at, span)?, span)?;
+                    if at >= len {
+                        return Err(error("index out of bounds", span));
+                    }
+                    let offset = start
+                        .checked_add(at)
+                        .ok_or_else(|| error("index offset overflow", span))?;
+                    let value = storage
+                        .try_borrow()
+                        .map_err(|_| error("collection backing is borrowed", span))?
+                        .get(offset)
+                        .ok_or_else(|| error("invalid collection backing", span))?
+                        .clone();
+                    frame.set(*dst, value, span)?;
+                }
+                Op::Throws | Op::Method => {}
                 Op::Panic { src } => {
                     let mut message = String::from("panic: ");
                     fmt::write(
-                        &mut Output { text: &mut message },
+                        &mut Output {
+                            text: &mut message,
+                            limit: options.limits.output_bytes,
+                        },
                         format_args!("{}", frame.get(*src, span)?),
                     )
                     .map_err(|_| {
                         error(
-                            "panic message exceeds 16 MiB limit or allocation failed",
+                            "panic message exceeds configured output limit or allocation failed",
                             span,
                         )
                     })?;
@@ -1298,8 +1967,33 @@ fn execute_inner(
                         Err(value) => pending = Some(Pending::Throw(value, span)),
                     }
                 }
+                Op::HostCall { dst, call, args } => {
+                    host_arguments.clear();
+                    host_arguments
+                        .try_reserve_exact(args.len())
+                        .map_err(|_| error("host argument allocation failed", span))?;
+                    // Helpers borrow these handles only for this activation;
+                    // no AST replay and no machine-stack locations are exposed.
+                    for src in args {
+                        host_arguments.push(frame.get(*src, span)?.clone());
+                    }
+                    let outcome = budget.host_call(
+                        *call,
+                        &host_arguments,
+                        &function.registers[*dst as usize],
+                        span,
+                        &mut output,
+                    );
+                    host_arguments.clear();
+                    match outcome? {
+                        host::HostOutcome::Value(value) => frame.set(*dst, value, span)?,
+                        host::HostOutcome::Throw(value) => {
+                            pending = Some(Pending::Throw(value, span))
+                        }
+                    }
+                }
                 Op::ScopeEnter { .. } => {
-                    reserve_control(frame, control_units, span)?;
+                    reserve_control(frame, control_units, options.limits.control_records, span)?;
                     frame.controls.push(Control::Scope {
                         start: frame.pc - 1,
                         defers: Vec::new(),
@@ -1313,7 +2007,7 @@ fn execute_inner(
                     })
                 }
                 Op::HandlerEnter { .. } => {
-                    reserve_control(frame, control_units, span)?;
+                    reserve_control(frame, control_units, options.limits.control_records, span)?;
                     frame.controls.push(Control::Handler {
                         start: frame.pc - 1,
                     });
@@ -1324,9 +2018,14 @@ fn execute_inner(
                     control_units -= 1;
                 }
                 Op::Defer { end, .. } => {
-                    if control_units >= MAX_CONTROL_RECORDS {
-                        return Err(error("control record limit reached", span));
-                    }
+                    check_limit(
+                        control_units
+                            .checked_add(1)
+                            .ok_or_else(|| error("control record count overflow", span))?,
+                        options.limits.control_records,
+                        "control record count",
+                        span,
+                    )?;
                     let Some(Control::Scope { defers, .. }) = frame
                         .controls
                         .iter_mut()
@@ -1395,6 +2094,12 @@ fn execute_inner(
                 }
                 Op::Wrap { dst, src } | Op::Unwrap { dst, src } => {
                     let value = frame.get(*src, span)?;
+                    if matches!(value, Value::Place(_)) {
+                        return Err(error(
+                            "nullable operation requires a value, not a reference/location",
+                            span,
+                        ));
+                    }
                     if matches!(instruction.op, Op::Unwrap { .. }) && matches!(value, Value::Null) {
                         return Err(error("checked unwrap of null", span));
                     }
@@ -1403,6 +2108,12 @@ fn execute_inner(
                 }
                 Op::UnwrapAlias { dst, src } => {
                     let value = frame.get(*src, span)?;
+                    if matches!(value, Value::Place(_)) {
+                        return Err(error(
+                            "borrowed unwrap requires a value, not a reference/location",
+                            span,
+                        ));
+                    }
                     if matches!(value, Value::Null) {
                         return Err(error("checked borrowed unwrap of null", span));
                     }
@@ -1517,7 +2228,18 @@ fn execute_inner(
                     dst,
                     function: id,
                     args,
+                }
+                | Op::MethodCall {
+                    dst,
+                    function: id,
+                    args,
+                    ..
                 } => {
+                    let receiver = if let Op::MethodCall { receiver, .. } = &instruction.op {
+                        Some(*receiver)
+                    } else {
+                        None
+                    };
                     let id = *id as usize;
                     let callee = &module.functions[id];
                     let next_slots = live_slots
@@ -1526,48 +2248,111 @@ fn execute_inner(
                     // Preserve the ordinary VM path's pre-copy limit checks. A
                     // native success does not need another VM frame or its slots.
                     if dispatcher.is_none() || managed[id] {
-                        if frames.len() >= options.call_depth_limit.min(MAX_FRAMES) {
-                            return Err(error("call depth limit reached", span));
-                        }
-                        if next_slots > MAX_LIVE_SLOTS {
-                            return Err(error("live register limit reached", span));
-                        }
-                    }
-                    let mut values = Vec::new();
-                    values
-                        .try_reserve_exact(args.len())
-                        .map_err(|_| error("call argument allocation failed", span))?;
-                    let caller = frames.last().ok_or_else(|| error("missing caller", span))?;
-                    for r in args {
-                        values.push(budget.copy(caller.get(*r, span)?, span)?);
-                    }
-                    if !managed[id]
-                        && let Some(native) = dispatcher.as_deref_mut()
-                    {
-                        let result =
-                            dispatch_native(native, module, id as FunctionId, &values, &mut steps);
-                        if let Some(value) = result? {
-                            if !value_matches_type(&value, &callee.return_type) {
-                                return Err(error(
-                                    "native result does not match callee return type",
-                                    span,
-                                ));
-                            }
-                            let value = budget.copy(&value, span)?;
+                        check_limit(
                             frames
-                                .last_mut()
-                                .ok_or_else(|| error("missing caller", span))?
-                                .set(*dst, value, span)?;
-                            return Ok(());
+                                .len()
+                                .checked_add(1)
+                                .ok_or_else(|| error("call depth overflow", span))?,
+                            options.call_depth_limit,
+                            "call depth",
+                            span,
+                        )?;
+                        check_limit(
+                            next_slots,
+                            options.limits.live_slots,
+                            "live register count",
+                            span,
+                        )?;
+                    }
+                    let count = args
+                        .len()
+                        .checked_add(usize::from(receiver.is_some()))
+                        .ok_or_else(|| error("call argument count overflow", span))?;
+                    if count != callee.params.len() || count > callee.registers.len() {
+                        return Err(error("callee parameter ABI mismatch", span));
+                    }
+                    // Native kernels only expose scalar ABI values; build their
+                    // argument vector lazily. Ordinary VM calls fill the callee
+                    // register array directly, avoiding one allocation per call.
+                    let mut native_values: Option<Vec<Value>> = None;
+                    if !managed[id] && dispatcher.is_some() {
+                        let mut values = Vec::new();
+                        values
+                            .try_reserve_exact(count)
+                            .map_err(|_| error("call argument allocation failed", span))?;
+                        let caller = frames.last().ok_or_else(|| error("missing caller", span))?;
+                        if let Some(receiver) = receiver {
+                            values.push(caller.get(receiver, span)?.clone());
                         }
-                        if frames.len() >= options.call_depth_limit.min(MAX_FRAMES) {
-                            return Err(error("call depth limit reached", span));
+                        for r in args {
+                            values.push(budget.copy(caller.get(*r, span)?, span)?);
                         }
-                        if next_slots > MAX_LIVE_SLOTS {
-                            return Err(error("live register limit reached", span));
+                        if let Some(native) = dispatcher.as_deref_mut() {
+                            let result = dispatch_native(
+                                native,
+                                module,
+                                id as FunctionId,
+                                &values,
+                                &mut steps,
+                            );
+                            if let Some(value) = result? {
+                                if !value_matches_type(&value, &callee.return_type) {
+                                    return Err(error(
+                                        "native result does not match callee return type",
+                                        span,
+                                    ));
+                                }
+                                let value = budget.copy(&value, span)?;
+                                frames
+                                    .last_mut()
+                                    .ok_or_else(|| error("missing caller", span))?
+                                    .set(*dst, value, span)?;
+                                return Ok(());
+                            }
+                            check_limit(
+                                frames
+                                    .len()
+                                    .checked_add(1)
+                                    .ok_or_else(|| error("call depth overflow", span))?,
+                                options.call_depth_limit,
+                                "call depth",
+                                span,
+                            )?;
+                            check_limit(
+                                next_slots,
+                                options.limits.live_slots,
+                                "live register count",
+                                span,
+                            )?;
+                        }
+                        native_values = Some(values);
+                    }
+                    let mut registers = frame_pool.pop().unwrap_or_default();
+                    registers.clear();
+                    if registers.capacity() < callee.registers.len() {
+                        registers
+                            .try_reserve_exact(callee.registers.len())
+                            .map_err(|_| error("register allocation failed", span))?;
+                    }
+                    if let Some(values) = native_values {
+                        registers.extend(values.into_iter().map(Some));
+                    } else {
+                        let caller = frames.last().ok_or_else(|| error("missing caller", span))?;
+                        if let Some(receiver) = receiver {
+                            registers.push(Some(caller.get(receiver, span)?.clone()));
+                        }
+                        for r in args {
+                            registers.push(Some(budget.copy(caller.get(*r, span)?, span)?));
                         }
                     }
-                    let next = Frame::new(id, callee, values, Some(*dst), span)?;
+                    registers.resize_with(callee.registers.len(), || None);
+                    let next = Frame {
+                        function: id,
+                        pc: 0,
+                        registers,
+                        return_dst: Some(*dst),
+                        controls: Vec::new(),
+                    };
                     frames
                         .try_reserve(1)
                         .map_err(|_| error("call frame allocation failed", span))?;
@@ -1681,6 +2466,42 @@ fn execute_inner(
                         .ok_or_else(|| error("invalid collection backing", span))?;
                     *slot = v;
                 }
+                Op::PlaceNew { dst, src } => {
+                    // Move the value into a fresh root cell; taking also leaves
+                    // the source register empty so ownership is not duplicated.
+                    let value = frame
+                        .registers
+                        .get_mut(*src as usize)
+                        .ok_or_else(|| error("register out of bounds", span))?
+                        .take()
+                        .ok_or_else(|| error("invalid or uninitialized register", span))?;
+                    frame.set(*dst, Value::Place(PlaceValue::root(value)), span)?;
+                }
+                Op::LoadPlace { dst, place } => {
+                    let place = place_handle(frame.get(*place, span)?, "load", span)?;
+                    let value = load_place(&place, &mut budget, span)?;
+                    frame.set(*dst, value, span)?;
+                }
+                Op::StorePlace { place, src } => {
+                    let place = place_handle(frame.get(*place, span)?, "store", span)?;
+                    let value = budget.copy(frame.get(*src, span)?, span)?;
+                    store_place(&place, value, span)?;
+                }
+                Op::PlaceField { dst, base, field } => {
+                    let base = place_handle(frame.get(*base, span)?, "field reference", span)?;
+                    validate_place_field(&base, *field, span)?;
+                    frame.set(*dst, Value::Place(PlaceValue::field(base, *field)), span)?;
+                }
+                Op::PlaceIndex {
+                    dst,
+                    base,
+                    index: at,
+                } => {
+                    let base = place_handle(frame.get(*base, span)?, "index reference", span)?;
+                    let at = index(frame.get(*at, span)?, span)?;
+                    validate_place_index(&base, at, span)?;
+                    frame.set(*dst, Value::Place(PlaceValue::index(base, at)), span)?;
+                }
                 Op::Slice {
                     dst,
                     base,
@@ -1735,19 +2556,14 @@ fn execute_inner(
                     let v = match builtin {
                         Builtin::Print | Builtin::Println => {
                             let value = frame.get(args[0], span)?;
-                            fmt::write(&mut Output { text: &mut stdout }, format_args!("{value}"))
-                                .map_err(|_| {
-                                    error("stdout exceeds 16 MiB limit or allocation failed", span)
-                                })?;
-                            if *builtin == Builtin::Println {
-                                fmt::Write::write_str(&mut Output { text: &mut stdout }, "\n")
-                                    .map_err(|_| {
-                                        error(
-                                            "stdout exceeds 16 MiB limit or allocation failed",
-                                            span,
-                                        )
-                                    })?;
-                            }
+                            output
+                                .write_display(
+                                    OutputStream::Stdout,
+                                    value,
+                                    *builtin == Builtin::Println,
+                                    options.limits.output_bytes,
+                                )
+                                .map_err(|failure| error(failure.message(), span))?;
                             Value::Unit
                         }
                         Builtin::Assert => {
@@ -1784,6 +2600,7 @@ fn execute_inner(
 fn value_matches_type(value: &Value, ty: &ValueType) -> bool {
     match (value, ty) {
         (Value::Null, ValueType::Nullable(_)) => true,
+        (Value::Place(_), ValueType::Place(_)) => true,
         (value, ValueType::Nullable(inner)) => value_matches_type(value, inner),
         (Value::Unit, ValueType::Unit)
         | (Value::Bool(_), ValueType::Bool)
@@ -1798,8 +2615,35 @@ fn value_matches_type(value: &Value, ty: &ValueType) -> bool {
         ) => bits == b && signed == s && *value & !mask(*bits) == 0,
         (Value::Float32(_), ValueType::Float { bits: 32 })
         | (Value::Float64(_), ValueType::Float { bits: 64 }) => true,
-        (Value::String(s), ValueType::String) | (Value::Error(s), ValueType::Error) => {
-            s.len() <= verify::MAX_STRING_BYTES
+        (Value::String(_), ValueType::String) | (Value::Error(_), ValueType::Error) => true,
+        (Value::Enum(value), ty @ ValueType::Enum { variants, .. }) => {
+            if value.layout.as_ref() != ty {
+                return false;
+            }
+            let Some(variant) = variants.get(value.tag as usize) else {
+                return false;
+            };
+            let Ok(data) = value.storage.try_borrow() else {
+                return false;
+            };
+            data.len() == variant.payload.len()
+                && data
+                    .iter()
+                    .zip(&variant.payload)
+                    .all(|(value, ty)| value_matches_type(value, ty))
+        }
+        (Value::Struct(value), ty @ ValueType::Struct { fields, .. }) => {
+            if &value.layout.ty != ty {
+                return false;
+            }
+            let Ok(data) = value.storage.try_borrow() else {
+                return false;
+            };
+            data.len() == fields.len()
+                && data
+                    .iter()
+                    .zip(fields)
+                    .all(|(value, field)| value_matches_type(value, &field.ty))
         }
         (Value::Array(_), ValueType::Array { element, len }) => {
             let Some((storage, start, actual)) = collection(value) else {
@@ -1821,9 +2665,6 @@ fn value_matches_type(value: &Value, ty: &ValueType) -> bool {
             let Some((storage, start, len)) = collection(value) else {
                 return false;
             };
-            if len > verify::MAX_ELEMENTS {
-                return false;
-            }
             let Ok(data) = storage.try_borrow() else {
                 return false;
             };
@@ -1849,6 +2690,10 @@ fn numeric_f64(v: &Value, span: Span) -> Result<f64, Diagnostic> {
         }),
         Value::Float32(v) => Ok(*v as f64),
         Value::Float64(v) => Ok(*v),
+        Value::Place(_) => Err(error(
+            "numeric operation requires a value, not a reference/location",
+            span,
+        )),
         _ => Err(error("expected numeric value", span)),
     }
 }
@@ -1873,6 +2718,12 @@ fn unary(op: UnaryOp, value: &Value, span: Span) -> Result<Value, Diagnostic> {
         (UnaryOp::Neg, Value::Float32(v)) => Value::Float32(-v),
         (UnaryOp::Neg, Value::Float64(v)) => Value::Float64(-v),
         (UnaryOp::Not, Value::Bool(v)) => Value::Bool(!v),
+        (_, Value::Place(_)) => {
+            return Err(error(
+                "unary operator requires a value, not a reference/location",
+                span,
+            ));
+        }
         _ => return Err(error("invalid unary operands", span)),
     })
 }
@@ -1893,6 +2744,12 @@ fn abs(value: &Value, span: Span) -> Result<Value, Diagnostic> {
         ),
         Value::Float32(v) => Value::Float32(v.abs()),
         Value::Float64(v) => Value::Float64(v.abs()),
+        Value::Place(_) => {
+            return Err(error(
+                "abs requires a value, not a reference/location",
+                span,
+            ));
+        }
         _ => return Err(error("abs requires numeric value", span)),
     })
 }
@@ -1902,6 +2759,12 @@ fn cast(
     budget: &mut Budget,
     span: Span,
 ) -> Result<Value, Diagnostic> {
+    if matches!(value, Value::Place(_)) {
+        return Err(error(
+            "cast requires a value, not a reference/location",
+            span,
+        ));
+    }
     match ty {
         ValueType::Int { bits, signed } => {
             let raw = match value {
@@ -1996,6 +2859,12 @@ fn binary(
     if matches!(op, Eq | Ne) {
         let equal = left == right;
         return Ok(Value::Bool(if op == Eq { equal } else { !equal }));
+    }
+    if matches!(left, Value::Place(_)) || matches!(right, Value::Place(_)) {
+        return Err(error(
+            "binary operator requires values, not reference/location handles",
+            span,
+        ));
     }
     match (left, right) {
         (

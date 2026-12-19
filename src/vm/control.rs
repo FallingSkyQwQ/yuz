@@ -51,6 +51,11 @@ pub(crate) fn analyze(module: &Module, f: &Function) -> Result<Flow, Diagnostic>
         }
         contexts.push(stack.clone());
         match &i.op {
+            Op::Method
+                if pc != usize::from(matches!(f.code.first().map(|i| &i.op), Some(Op::Throws))) =>
+            {
+                return Err(err(f, pc, "Method must be at function entry after Throws"));
+            }
             Op::Throws if pc != 0 => {
                 return Err(err(f, pc, "Throws must be the first instruction"));
             }
@@ -281,8 +286,9 @@ pub(crate) fn analyze(module: &Module, f: &Function) -> Result<Flow, Diagnostic>
             }
         }
         let throws = matches!(i.op, Op::Throw { .. } | Op::ReadText { .. })
+            || matches!(&i.op, Op::HostCall { call, .. } if call.contract().throws())
             || match i.op {
-                Op::Call { function, .. } => matches!(
+                Op::Call { function, .. } | Op::MethodCall { function, .. } => matches!(
                     module.functions[function as usize]
                         .code
                         .first()

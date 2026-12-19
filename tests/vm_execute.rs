@@ -578,21 +578,23 @@ fn calls_use_explicit_frames_and_honor_call_depth_limits() {
     let d = execute::execute_with_options(
         &m,
         &Options {
-            call_depth_limit: 16,
+            call_depth_limit: Some(16),
+            ..Default::default()
         },
     )
     .unwrap_err();
-    assert!(d.message.contains("call depth limit"));
+    assert!(d.message.contains("call depth"));
     assert!(
         execute::execute_with_options(
             &m,
             &Options {
-                call_depth_limit: 0
+                call_depth_limit: Some(0),
+                ..Default::default()
             }
         )
         .unwrap_err()
         .message
-        .contains("call depth limit")
+        .contains("call depth")
     );
 }
 
@@ -830,7 +832,8 @@ fn native_call_hook_counts_steps_saturatingly_validates_results_and_never_replay
     let baseline = run(&m);
     assert_eq!(baseline.steps, 7);
     let options = Options {
-        call_depth_limit: 1,
+        call_depth_limit: Some(1),
+        ..Default::default()
     };
     let mut native = Native {
         mode: 0,
@@ -850,10 +853,11 @@ fn native_call_hook_counts_steps_saturatingly_validates_results_and_never_replay
         execute::execute_with_options(&m, &options)
             .unwrap_err()
             .message
-            .contains("call depth limit")
+            .contains("call depth")
     );
     let options = Options {
-        call_depth_limit: 4,
+        call_depth_limit: Some(4),
+        ..Default::default()
     };
     native.mode = 1;
     assert_eq!(

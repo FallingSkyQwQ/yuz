@@ -22,9 +22,14 @@ fn reject(source: &str, needle: &str) {
     );
 }
 fn initializer(program: &Program, index: usize) -> &Expr {
-    let Item::Function(main) = program.items.last().unwrap() else {
-        panic!("function")
-    };
+    let main = program
+        .items
+        .iter()
+        .find_map(|item| match item {
+            Item::Function(function) if function.name == "main" => Some(function),
+            _ => None,
+        })
+        .expect("function");
     let StmtKind::Let { value, .. } = &main.body[index].kind else {
         panic!("initializer")
     };
@@ -382,7 +387,13 @@ fn package_and_vm_serialization_keep_u64_constants_and_source_spans() {
     restored.validate().unwrap();
     assert_eq!(restored.program, package.program);
     assert_eq!(restored.bytecode, package.bytecode);
-    let Item::Function(main) = restored.program.items.last().unwrap() else {
+    let Item::Function(main) = restored
+        .program
+        .items
+        .iter()
+        .find(|item| matches!(item, Item::Function(function) if function.name == "main"))
+        .unwrap()
+    else {
         panic!()
     };
     assert_eq!(main.span.source, 0);

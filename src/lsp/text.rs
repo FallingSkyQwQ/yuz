@@ -107,10 +107,40 @@ pub fn utf16_len(text: &str, start: usize, end: usize) -> u32 {
 }
 
 pub const KEYWORDS: &[&str] = &[
-    "func", "const", "var", "use", "export", "as", "struct", "enum", "impl", "interface", "for",
-    "in", "this", "ref", "throws", "throw", "try", "catch", "null", "true", "false", "return",
-    "if", "else", "while", "loop", "break", "continue", "switch", "case", "default", "parallel",
-    "defer", "spawn",
+    "func",
+    "const",
+    "var",
+    "use",
+    "export",
+    "as",
+    "struct",
+    "enum",
+    "impl",
+    "interface",
+    "for",
+    "in",
+    "this",
+    "ref",
+    "throws",
+    "throw",
+    "try",
+    "catch",
+    "null",
+    "true",
+    "false",
+    "return",
+    "if",
+    "else",
+    "while",
+    "loop",
+    "break",
+    "continue",
+    "switch",
+    "case",
+    "default",
+    "parallel",
+    "defer",
+    "spawn",
 ];
 
 pub fn is_keyword(word: &str) -> bool {
@@ -130,8 +160,21 @@ pub fn is_builtin_type(name: &str) -> bool {
 pub fn is_primitive_type(name: &str) -> bool {
     matches!(
         name,
-        "int" | "float" | "int8" | "int16" | "int32" | "int64" | "uint8" | "uint16" | "uint32"
-            | "uint64" | "float32" | "float64" | "bool" | "string" | "char"
+        "int"
+            | "float"
+            | "int8"
+            | "int16"
+            | "int32"
+            | "int64"
+            | "uint8"
+            | "uint16"
+            | "uint32"
+            | "uint64"
+            | "float32"
+            | "float64"
+            | "bool"
+            | "string"
+            | "char"
     )
 }
 
@@ -152,38 +195,228 @@ pub const STD_MODULES: &[(&str, &str)] = &[
 ];
 
 pub const STD_EXPORTS: &[StdExport] = &[
-    StdExport { module: Some("io"), name: "print", signature: "io.print(value any)", doc: "Write a value to standard output without a newline." },
-    StdExport { module: Some("io"), name: "println", signature: "io.println(value any)", doc: "Write a value to standard output followed by a newline." },
-    StdExport { module: Some("math"), name: "abs", signature: "math.abs(x T) T", doc: "Absolute value; preserves the input numeric type." },
-    StdExport { module: Some("math"), name: "sqrt", signature: "math.sqrt(x numeric) float64", doc: "Square root." },
-    StdExport { module: Some("math"), name: "min", signature: "math.min(a T, b T) T", doc: "Minimum of two values with the same numeric type." },
-    StdExport { module: Some("math"), name: "max", signature: "math.max(a T, b T) T", doc: "Maximum of two values with the same numeric type." },
-    StdExport { module: Some("math"), name: "floor", signature: "math.floor(x numeric) float64", doc: "Largest integer not greater than x." },
-    StdExport { module: Some("math"), name: "ceil", signature: "math.ceil(x numeric) float64", doc: "Smallest integer not less than x." },
-    StdExport { module: Some("math"), name: "round", signature: "math.round(x numeric) float64", doc: "Round to nearest, ties away from zero." },
-    StdExport { module: Some("math"), name: "pow", signature: "math.pow(base numeric, exp numeric) float64", doc: "Raise base to the power exp." },
-    StdExport { module: Some("math"), name: "sin", signature: "math.sin(x numeric) float64", doc: "Sine in radians." },
-    StdExport { module: Some("math"), name: "cos", signature: "math.cos(x numeric) float64", doc: "Cosine in radians." },
-    StdExport { module: Some("math"), name: "exp", signature: "math.exp(x numeric) float64", doc: "e raised to x." },
-    StdExport { module: Some("math"), name: "log", signature: "math.log(x numeric) float64", doc: "Natural logarithm." },
-    StdExport { module: Some("math"), name: "isFinite", signature: "math.isFinite(x numeric) bool", doc: "Whether x is finite." },
-    StdExport { module: Some("math"), name: "isNaN", signature: "math.isNaN(x numeric) bool", doc: "Whether x is NaN." },
-    StdExport { module: Some("string"), name: "contains", signature: "string.contains(s string, part string) bool", doc: "Whether s contains part (literal match)." },
-    StdExport { module: Some("string"), name: "startsWith", signature: "string.startsWith(s string, prefix string) bool", doc: "Whether s begins with prefix." },
-    StdExport { module: Some("string"), name: "endsWith", signature: "string.endsWith(s string, suffix string) bool", doc: "Whether s ends with suffix." },
-    StdExport { module: Some("string"), name: "trim", signature: "string.trim(s string) string", doc: "Remove leading and trailing Unicode whitespace." },
-    StdExport { module: Some("string"), name: "toLower", signature: "string.toLower(s string) string", doc: "Unicode lowercase conversion." },
-    StdExport { module: Some("string"), name: "toUpper", signature: "string.toUpper(s string) string", doc: "Unicode uppercase conversion." },
-    StdExport { module: Some("string"), name: "replace", signature: "string.replace(s string, from string, to string) string", doc: "Replace all literal occurrences of from with to." },
-    StdExport { module: Some("string"), name: "split", signature: "string.split(s string, sep string) List[string]", doc: "Split s on the literal separator sep." },
-    StdExport { module: Some("string"), name: "join", signature: "string.join(parts View[string], sep string) string", doc: "Join string parts with sep." },
-    StdExport { module: Some("fs"), name: "readText", signature: "fs.readText(path string) string throws", doc: "Read a UTF-8 text file. May throw." },
-    StdExport { module: Some("resource"), name: "readText", signature: "resource.readText(name string) string throws", doc: "Read an embedded project resource. May throw." },
-    StdExport { module: None, name: "Error", signature: "Error(message string) Error", doc: "Construct a language error value." },
-    StdExport { module: None, name: "panic", signature: "panic(message any) never", doc: "Abort the program with a diagnostic." },
-    StdExport { module: None, name: "weak", signature: "weak(value T) Weak[T]", doc: "Create a non-owning weak handle." },
-    StdExport { module: None, name: "assert", signature: "assert(condition bool)", doc: "Fail if condition is false." },
-    StdExport { module: None, name: "assert_eq", signature: "assert_eq(a T, b T)", doc: "Fail if the two values are not equal." },
+    StdExport {
+        module: Some("io"),
+        name: "print",
+        signature: "io.print(value any)",
+        doc: "Write a value to standard output without a newline.",
+    },
+    StdExport {
+        module: Some("io"),
+        name: "println",
+        signature: "io.println(value any)",
+        doc: "Write a value to standard output followed by a newline.",
+    },
+    StdExport {
+        module: Some("io"),
+        name: "eprint",
+        signature: "io.eprint(value any)",
+        doc: "Write a value to standard error without a newline.",
+    },
+    StdExport {
+        module: Some("io"),
+        name: "eprintln",
+        signature: "io.eprintln(value any)",
+        doc: "Write a value to standard error followed by a newline.",
+    },
+    StdExport {
+        module: Some("io"),
+        name: "flush",
+        signature: "io.flush()",
+        doc: "Flush standard output and standard error.",
+    },
+    StdExport {
+        module: Some("io"),
+        name: "readLine",
+        signature: "io.readLine() string? throws",
+        doc: "Read one line from standard input, stripping its line ending. Returns null at EOF.",
+    },
+    StdExport {
+        module: Some("io"),
+        name: "readText",
+        signature: "io.readText() string throws",
+        doc: "Read all remaining UTF-8 text from standard input. May throw.",
+    },
+    StdExport {
+        module: Some("math"),
+        name: "abs",
+        signature: "math.abs(x T) T",
+        doc: "Absolute value; preserves the input numeric type.",
+    },
+    StdExport {
+        module: Some("math"),
+        name: "sqrt",
+        signature: "math.sqrt(x numeric) float64",
+        doc: "Square root.",
+    },
+    StdExport {
+        module: Some("math"),
+        name: "min",
+        signature: "math.min(a T, b T) T",
+        doc: "Minimum of two values with the same numeric type.",
+    },
+    StdExport {
+        module: Some("math"),
+        name: "max",
+        signature: "math.max(a T, b T) T",
+        doc: "Maximum of two values with the same numeric type.",
+    },
+    StdExport {
+        module: Some("math"),
+        name: "floor",
+        signature: "math.floor(x numeric) float64",
+        doc: "Largest integer not greater than x.",
+    },
+    StdExport {
+        module: Some("math"),
+        name: "ceil",
+        signature: "math.ceil(x numeric) float64",
+        doc: "Smallest integer not less than x.",
+    },
+    StdExport {
+        module: Some("math"),
+        name: "round",
+        signature: "math.round(x numeric) float64",
+        doc: "Round to nearest, ties away from zero.",
+    },
+    StdExport {
+        module: Some("math"),
+        name: "pow",
+        signature: "math.pow(base numeric, exp numeric) float64",
+        doc: "Raise base to the power exp.",
+    },
+    StdExport {
+        module: Some("math"),
+        name: "sin",
+        signature: "math.sin(x numeric) float64",
+        doc: "Sine in radians.",
+    },
+    StdExport {
+        module: Some("math"),
+        name: "cos",
+        signature: "math.cos(x numeric) float64",
+        doc: "Cosine in radians.",
+    },
+    StdExport {
+        module: Some("math"),
+        name: "exp",
+        signature: "math.exp(x numeric) float64",
+        doc: "e raised to x.",
+    },
+    StdExport {
+        module: Some("math"),
+        name: "log",
+        signature: "math.log(x numeric) float64",
+        doc: "Natural logarithm.",
+    },
+    StdExport {
+        module: Some("math"),
+        name: "isFinite",
+        signature: "math.isFinite(x numeric) bool",
+        doc: "Whether x is finite.",
+    },
+    StdExport {
+        module: Some("math"),
+        name: "isNaN",
+        signature: "math.isNaN(x numeric) bool",
+        doc: "Whether x is NaN.",
+    },
+    StdExport {
+        module: Some("string"),
+        name: "contains",
+        signature: "string.contains(s string, part string) bool",
+        doc: "Whether s contains part (literal match).",
+    },
+    StdExport {
+        module: Some("string"),
+        name: "startsWith",
+        signature: "string.startsWith(s string, prefix string) bool",
+        doc: "Whether s begins with prefix.",
+    },
+    StdExport {
+        module: Some("string"),
+        name: "endsWith",
+        signature: "string.endsWith(s string, suffix string) bool",
+        doc: "Whether s ends with suffix.",
+    },
+    StdExport {
+        module: Some("string"),
+        name: "trim",
+        signature: "string.trim(s string) string",
+        doc: "Remove leading and trailing Unicode whitespace.",
+    },
+    StdExport {
+        module: Some("string"),
+        name: "toLower",
+        signature: "string.toLower(s string) string",
+        doc: "Unicode lowercase conversion.",
+    },
+    StdExport {
+        module: Some("string"),
+        name: "toUpper",
+        signature: "string.toUpper(s string) string",
+        doc: "Unicode uppercase conversion.",
+    },
+    StdExport {
+        module: Some("string"),
+        name: "replace",
+        signature: "string.replace(s string, from string, to string) string",
+        doc: "Replace all literal occurrences of from with to.",
+    },
+    StdExport {
+        module: Some("string"),
+        name: "split",
+        signature: "string.split(s string, sep string) List[string]",
+        doc: "Split s on the literal separator sep.",
+    },
+    StdExport {
+        module: Some("string"),
+        name: "join",
+        signature: "string.join(parts View[string], sep string) string",
+        doc: "Join string parts with sep.",
+    },
+    StdExport {
+        module: Some("fs"),
+        name: "readText",
+        signature: "fs.readText(path string) string throws",
+        doc: "Read a UTF-8 text file. May throw.",
+    },
+    StdExport {
+        module: Some("resource"),
+        name: "readText",
+        signature: "resource.readText(name string) string throws",
+        doc: "Read an embedded project resource. May throw.",
+    },
+    StdExport {
+        module: None,
+        name: "Error",
+        signature: "Error(message string) Error",
+        doc: "Construct a language error value.",
+    },
+    StdExport {
+        module: None,
+        name: "panic",
+        signature: "panic(message any) never",
+        doc: "Abort the program with a diagnostic.",
+    },
+    StdExport {
+        module: None,
+        name: "weak",
+        signature: "weak(value T) Weak[T]",
+        doc: "Create a non-owning weak handle.",
+    },
+    StdExport {
+        module: None,
+        name: "assert",
+        signature: "assert(condition bool)",
+        doc: "Fail if condition is false.",
+    },
+    StdExport {
+        module: None,
+        name: "assert_eq",
+        signature: "assert_eq(a T, b T)",
+        doc: "Fail if the two values are not equal.",
+    },
 ];
 
 pub fn std_module_exports(module: &str) -> Vec<&'static StdExport> {
@@ -541,5 +774,3 @@ pub fn word_at(source: &str, offset: usize) -> Option<(usize, usize, &str)> {
         Some((start, end, word))
     }
 }
-
-

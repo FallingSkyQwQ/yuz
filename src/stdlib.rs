@@ -1,6 +1,19 @@
 //! Standard exports and builtin signatures shared by all execution paths.
+mod contract;
+pub(crate) mod host;
+mod records;
+pub(crate) mod scalar;
 use crate::ast::{Diagnostic, Item, Program, Span};
 use crate::vm::ir::ValueType;
+pub use contract::{
+    CallContract, CallEffect, CallShapeError, ParameterConstraint, ResultConstraint, SPECIAL_CALLS,
+    StandardCall, WeakTargetKind,
+};
+pub use host::call::{HOST_CALLS, HostCall, NUMERIC_ALIASES};
+pub use host::process::ProcessOutput;
+pub use records::{
+    PROCESS_OUTPUT_RECORD, RECORDS, RecordContract, RecordFieldContract, record_contract,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,17 +179,20 @@ impl Builtin {
     }
 }
 
-pub const MODULES: &[&str] = &["io", "math", "string", "fs", "resource"];
-const OTHER_EXPORTS: &[&str] = &[
-    "fs::readText",
-    "resource::readText",
-    "Error",
-    "panic",
-    "weak",
+pub const MODULES: &[&str] = &[
+    "io",
+    "math",
+    "string",
+    "fs",
+    "resource",
+    "num",
+    "env",
+    "time",
+    "collection",
+    "process",
 ];
 pub(crate) fn is_standard_callable(name: &str) -> bool {
-    let name = name.strip_prefix("std::").unwrap_or(name);
-    Builtin::from_name(name).is_some() || OTHER_EXPORTS.contains(&name)
+    StandardCall::from_name(name).is_some()
 }
 pub(crate) fn is_namespace(name: &str) -> bool {
     name == "std" || MODULES.contains(&name.strip_prefix("std::").unwrap_or(name))
@@ -187,7 +203,10 @@ pub fn validate_import(path: &[String], span: Span) -> Result<(), Diagnostic> {
         return Ok(());
     }
     let rest = path[1..].join("::");
-    if MODULES.contains(&rest.as_str()) || is_standard_callable(&rest) {
+    if MODULES.contains(&rest.as_str())
+        || is_standard_callable(&rest)
+        || record_contract(&rest).is_some()
+    {
         Ok(())
     } else {
         Err(Diagnostic::new(
@@ -241,6 +260,8 @@ pub(crate) fn float_literal(expr: &crate::ast::Expr, bits: u8) -> Option<crate::
         _ => return None,
     };
     Some(crate::ast::Expr {
+        // Literal contextualization preserves the source node's identity.
+        id: expr.id,
         kind,
         span: expr.span,
     })

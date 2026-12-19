@@ -3,6 +3,7 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     fmt,
+    ops::Deref,
     rc::{Rc, Weak},
 };
 
@@ -464,15 +465,18 @@ fn floating(v: &Value) -> Option<(f64, bool)> {
         _ => None,
     }
 }
-fn integer_value(raw: i64, bits: u8, unsigned: bool) -> Value {
-    let value = if bits == 64 {
+fn truncate_integer(raw: i64, bits: u8, unsigned: bool) -> i64 {
+    if bits == 64 {
         raw
     } else if unsigned {
         (raw as u64 & ((1u64 << bits) - 1)) as i64
     } else {
         let shift = 64 - bits;
         (raw << shift) >> shift
-    };
+    }
+}
+fn integer_value(raw: i64, bits: u8, unsigned: bool) -> Value {
+    let value = truncate_integer(raw, bits, unsigned);
     if bits == 64 && !unsigned {
         Value::Int(value)
     } else {
@@ -482,6 +486,9 @@ fn integer_value(raw: i64, bits: u8, unsigned: bool) -> Value {
             unsigned,
         }
     }
+}
+fn read_value(value: &Value, copy: bool) -> Value {
+    if copy { value.clone() } else { value.shallow() }
 }
 fn values_equal(a: &Value, b: &Value, depth: usize) -> bool {
     equal_inner(a, b, depth, &mut BTreeSet::new())
@@ -601,6 +608,7 @@ fn equal_inner(a: &Value, b: &Value, depth: usize, seen: &mut EqualitySeen) -> b
 #[derive(Debug, Clone, PartialEq)]
 pub struct Execution {
     pub stdout: String,
+    pub stderr: String,
     pub value: Value,
     pub steps: u64,
 }
@@ -670,8 +678,11 @@ pub fn execute_function_with_config(
     let value = rt
         .invoke(&function, vec![], None, function.span)
         .map_err(|s| rt.unhandled(s, function.span))?;
+    let stdout = rt.output.take_stdout();
+    let stderr = rt.output.take_stderr();
     Ok(Execution {
-        stdout: rt.stdout,
+        stdout,
+        stderr,
         value,
         steps: rt.steps,
     })
@@ -707,14 +718,40 @@ impl Environment {
         })
     }
     fn lookup(self: &Rc<Self>, name: &str) -> Option<Binding> {
-        let mut env = Some(self.clone());
-        while let Some(e) = env {
-            if let Some(v) = e.bindings.borrow().get(name) {
+        let mut env: &Self = &**self;
+        loop {
+            if let Some(v) = env.bindings.borrow().get(name) {
                 return Some(v.clone());
             }
-            env = e.parent.clone();
+            match env.parent.as_deref() {
+                Some(parent) => env = parent,
+                None => return None,
+            }
         }
-        None
+    }
+    fn contains(&self, name: &str) -> bool {
+        let mut env: &Self = self;
+        loop {
+            if env.bindings.borrow().contains_key(name) {
+                return true;
+            }
+            match env.parent.as_deref() {
+                Some(parent) => env = parent,
+                None => return false,
+            }
+        }
+    }
+    fn is_borrowed(&self, name: &str) -> bool {
+        let mut env: &Self = self;
+        loop {
+            if let Some(binding) = env.bindings.borrow().get(name) {
+                return binding.borrowed;
+            }
+            match env.parent.as_deref() {
+                Some(parent) => env = parent,
+                None => return false,
+            }
+        }
     }
 }
 enum CaptureWork<'a> {
@@ -912,18 +949,56 @@ struct Frame {
     return_type: Type,
     types: BTreeMap<String, Type>,
 }
+/// Top-level functions borrow the checked program instead of cloning its AST.
+/// Methods need an owned copy only when owner and method generics are combined.
+#[derive(Clone)]
+enum FunctionEntry<'a> {
+    Borrowed(&'a Function),
+    Owned(Rc<Function>),
+}
+impl Deref for FunctionEntry<'_> {
+    type Target = Function;
+    fn deref(&self) -> &Function {
+        match self {
+            Self::Borrowed(function) => function,
+            Self::Owned(function) => function,
+        }
+    }
+}
+/// Program definitions are borrowed; canonical standard records are owned once per runtime.
+enum Definition<'a, T> {
+    Borrowed(&'a T),
+    Owned(Rc<T>),
+}
+impl<'a, T> Deref for Definition<'a, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        match self {
+            Self::Borrowed(definition) => definition,
+            Self::Owned(definition) => definition,
+        }
+    }
+}
+impl<'a, T> Clone for Definition<'a, T> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Borrowed(definition) => Self::Borrowed(*definition),
+            Self::Owned(definition) => Self::Owned(Rc::clone(definition)),
+        }
+    }
+}
 struct Runtime<'a> {
-    functions: BTreeMap<String, Function>,
-    structs: BTreeMap<String, StructDef>,
-    enums: BTreeMap<String, EnumDef>,
+    functions: BTreeMap<String, FunctionEntry<'a>>,
+    structs: BTreeMap<String, Definition<'a, StructDef>>,
+    enums: BTreeMap<String, &'a EnumDef>,
     error_types: BTreeSet<String>,
-    interfaces: BTreeMap<String, InterfaceDef>,
+    interfaces: BTreeMap<String, &'a InterfaceDef>,
     interface_implementations: Vec<(Type, Type)>,
     method_owner_generics: BTreeMap<String, usize>,
     aliases: BTreeMap<String, String>,
     resources: &'a BTreeMap<String, Vec<u8>>,
     options: &'a ExecutionOptions,
-    stdout: String,
+    output: crate::output::OutputState,
     steps: u64,
     frames: Vec<Frame>,
     expression_depth: usize,
@@ -938,7 +1013,7 @@ struct CallArg {
 }
 impl<'a> Runtime<'a> {
     fn new(
-        program: &Program,
+        program: &'a Program,
         resources: &'a BTreeMap<String, Vec<u8>>,
         options: &'a ExecutionOptions,
     ) -> Result<Self, Diagnostic> {
@@ -953,33 +1028,59 @@ impl<'a> Runtime<'a> {
             aliases: BTreeMap::new(),
             resources,
             options,
-            stdout: String::new(),
+            output: crate::output::OutputState::new(),
             steps: 0,
             frames: vec![],
             expression_depth: 0,
             block_depth: 0,
             type_depth: std::cell::Cell::new(0),
         };
+        for record in crate::stdlib::RECORDS {
+            let definition = Rc::new(record.definition(Span::default()));
+            r.structs
+                .insert(definition.name.clone(), Definition::Owned(definition));
+        }
         for item in &program.items {
             match item {
                 Item::Function(f) => {
-                    if r.functions.insert(f.name.clone(), f.clone()).is_some() {
+                    let (name, span) = (f.name.clone(), f.span);
+                    if r.functions
+                        .insert(name.clone(), FunctionEntry::Borrowed(f))
+                        .is_some()
+                    {
                         return Err(Diagnostic::new(
-                            format!("duplicate function `{}`", f.name),
-                            f.span,
+                            format!("duplicate function `{name}`"),
+                            span,
                         ));
                     }
                 }
                 Item::Struct(s) => {
-                    if r.structs.insert(s.name.clone(), s.clone()).is_some() {
-                        return Err(Diagnostic::new(
-                            format!("duplicate struct `{}`", s.name),
-                            s.span,
-                        ));
+                    if let Some(existing) = r.structs.get(&s.name) {
+                        // A checked program already contains the canonical
+                        // standard record declarations. Accept the linked copy
+                        // only when its schema is identical; never let a
+                        // source declaration silently replace a builtin schema.
+                        let canonical = crate::stdlib::RECORDS.iter().any(|record| {
+                            record.name == s.name
+                                && existing.public == s.public
+                                && existing.generics == s.generics
+                                && existing.fields.len() == s.fields.len()
+                                && existing.fields.iter().zip(&s.fields).all(|(a, b)| {
+                                    a.name == b.name && a.public == b.public && a.ty == b.ty
+                                })
+                        });
+                        if !canonical {
+                            return Err(Diagnostic::new(
+                                format!("duplicate struct `{}`", s.name),
+                                s.span,
+                            ));
+                        }
+                    } else {
+                        r.structs.insert(s.name.clone(), Definition::Borrowed(s));
                     }
                 }
                 Item::Enum(e) => {
-                    if r.enums.insert(e.name.clone(), e.clone()).is_some() {
+                    if r.enums.insert(e.name.clone(), e).is_some() {
                         return Err(Diagnostic::new(
                             format!("duplicate enum `{}`", e.name),
                             e.span,
@@ -1015,12 +1116,11 @@ impl<'a> Runtime<'a> {
                         r.method_owner_generics
                             .insert(key.clone(), i.generics.len());
                         f.name = key.clone();
-                        if r.functions.insert(key.clone(), f.clone()).is_some() {
-                            return Err(Diagnostic::new(
-                                format!("duplicate method `{key}`"),
-                                f.span,
-                            ));
+                        let span = f.span;
+                        if r.functions.contains_key(&key) {
+                            return Err(Diagnostic::new(format!("duplicate method `{key}`"), span));
                         }
+                        r.functions.insert(key, FunctionEntry::Owned(Rc::new(f)));
                     }
                 }
                 Item::Use(u) => {
@@ -1037,7 +1137,7 @@ impl<'a> Runtime<'a> {
                     }
                 }
                 Item::Interface(i) => {
-                    if r.interfaces.insert(i.name.clone(), i.clone()).is_some() {
+                    if r.interfaces.insert(i.name.clone(), i).is_some() {
                         return Err(Diagnostic::new(
                             format!("duplicate interface `{}`", i.name),
                             i.span,
@@ -1094,10 +1194,25 @@ impl<'a> Runtime<'a> {
         Ok(())
     }
     fn canonical(&self, path: &[String]) -> String {
+        let Some(first) = path.first() else {
+            let name = path.join("::");
+            return crate::stdlib::record_contract(&name)
+                .map(|record| record.name.to_owned())
+                .unwrap_or(name);
+        };
+        if self.shadowed_type(first) || !self.aliases.contains_key(first) {
+            let name = path.join("::");
+            return crate::stdlib::record_contract(&name)
+                .map(|record| record.name.to_owned())
+                .unwrap_or(name);
+        }
         let mut p = path.to_vec();
         let mut seen = BTreeSet::new();
         for _ in 0..32 {
             let Some(first) = p.first() else { break };
+            if self.shadowed_type(first) {
+                break;
+            }
             let Some(alias) = self.aliases.get(first) else {
                 break;
             };
@@ -1108,7 +1223,16 @@ impl<'a> Runtime<'a> {
             next.extend_from_slice(&p[1..]);
             p = next;
         }
-        p.join("::")
+        let name = p.join("::");
+        crate::stdlib::record_contract(&name)
+            .map(|record| record.name.to_owned())
+            .unwrap_or(name)
+    }
+    /// User declarations win over import aliases, including as a qualified root.
+    fn shadowed_type(&self, name: &str) -> bool {
+        self.structs.contains_key(name)
+            || self.enums.contains_key(name)
+            || self.interfaces.contains_key(name)
     }
     fn bind(
         &self,
@@ -1138,6 +1262,10 @@ impl<'a> Runtime<'a> {
         Ok(())
     }
     fn read_place(&self, p: &Place, span: Span, copy: bool) -> Eval<Value> {
+        if p.projections.is_empty() {
+            let root = p.root.borrow();
+            return Ok(read_value(&*root, copy));
+        }
         let mut v = p.root.borrow().shallow();
         for projection in &p.projections {
             v = match projection {
@@ -1154,19 +1282,22 @@ impl<'a> Runtime<'a> {
         Ok(if copy { v.clone() } else { v })
     }
     fn index(&self, v: &Value, i: usize, span: Span, copy: bool) -> Eval<Value> {
-        let value = match v {
-            Value::Array(s) => s.borrow().get(i).map(Value::shallow),
+        match v {
+            Value::Array(s) => s.borrow().get(i).map(|value| read_value(value, copy)),
             Value::Vec(v) => {
                 let (s, len) = v.backing();
                 if i < len {
-                    s.borrow().get(i).map(Value::shallow)
+                    s.borrow().get(i).map(|value| read_value(value, copy))
                 } else {
                     None
                 }
             }
             Value::Slice(s) => {
                 if i < s.len {
-                    s.storage.borrow().get(s.start + i).map(Value::shallow)
+                    s.storage
+                        .borrow()
+                        .get(s.start + i)
+                        .map(|value| read_value(value, copy))
                 } else {
                     None
                 }
@@ -1174,8 +1305,7 @@ impl<'a> Runtime<'a> {
             Value::String(s) => s.chars().nth(i).map(Value::Char),
             _ => return Err(self.error(format!("cannot index {}", v.type_name()), span)),
         }
-        .ok_or_else(|| self.error(format!("index {i} out of bounds"), span))?;
-        Ok(if copy { value.clone() } else { value })
+        .ok_or_else(|| self.error(format!("index {i} out of bounds"), span))
     }
     fn resolve_place(&mut self, e: &Expr, env: &Rc<Environment>) -> Eval<Place> {
         if self.expression_depth >= 24 || self.nesting_units() >= 48 {
@@ -1206,7 +1336,7 @@ impl<'a> Runtime<'a> {
             ExprKind::Index { base, index } => {
                 let mut p = self.resolve_place(base, env)?;
                 let v = self.eval(index, env)?;
-                let i = self.integer_index(v, index.span)?;
+                let i = self.integer_index(&v, index.span)?;
                 p.ty = self.element_type(p.ty.as_ref(), &self.read_place(&p, e.span, false)?);
                 p.projections.push(Projection::Index(i));
                 self.read_place(&p, e.span, false)?;
@@ -1221,7 +1351,7 @@ impl<'a> Runtime<'a> {
     fn rooted_local(mut e: &Expr, env: &Rc<Environment>) -> bool {
         loop {
             match &e.kind {
-                ExprKind::Path(p) => return p.len() == 1 && env.lookup(&p[0]).is_some(),
+                ExprKind::Path(p) => return p.len() == 1 && env.contains(&p[0]),
                 ExprKind::Field { base, .. } | ExprKind::Index { base, .. } => e = base,
                 _ => return false,
             }
@@ -1238,7 +1368,7 @@ impl<'a> Runtime<'a> {
     }
     fn receiver_inner(&mut self, e: &Expr, env: &Rc<Environment>) -> Eval<(Value, Option<Place>)> {
         match &e.kind {
-            ExprKind::Path(p) if p.len() == 1 && env.lookup(&p[0]).is_some() => {
+            ExprKind::Path(p) if p.len() == 1 && env.contains(&p[0]) => {
                 let place = self.resolve_place(e, env)?;
                 let value = self.read_place(&place, e.span, false)?;
                 Ok((value, Some(place)))
@@ -1254,7 +1384,7 @@ impl<'a> Runtime<'a> {
                 {
                     return Ok((self.slice(value, start, end, inclusive, e.span)?, None));
                 }
-                let i = self.integer_index(idx, index.span)?;
+                let i = self.integer_index(&idx, index.span)?;
                 let element_ty =
                     self.element_type(place.as_ref().and_then(|p| p.ty.as_ref()), &value);
                 let value = self.index(&value, i, e.span, false)?;
@@ -1301,26 +1431,28 @@ impl<'a> Runtime<'a> {
         else {
             return None;
         };
-        let mut types = self.current_types();
         if let Some(def) = self.structs.get(struct_name) {
-            for generic in &def.generics {
-                types.remove(&generic.name);
-            }
-            if let Some(Type::Named(n, args)) = declared.map(|t| self.resolve_type(t))
-                && &n == struct_name
-            {
-                for (generic, ty) in def.generics.iter().zip(args) {
-                    types.insert(generic.name.clone(), ty);
+            let mut types = self.current_types();
+            if !def.generics.is_empty() {
+                for generic in &def.generics {
+                    types.remove(&generic.name);
                 }
-            }
-            let names = def.generics.iter().map(|g| g.name.clone()).collect();
-            for field in &def.fields {
-                if let Some(value) = fields.get(&field.name) {
-                    Self::infer_types(&field.ty, &self.value_type(value), &names, &mut types);
+                if let Some(Type::Named(n, args)) = declared.map(|t| self.resolve_type(t))
+                    && &n == struct_name
+                {
+                    for (generic, ty) in def.generics.iter().zip(args) {
+                        types.insert(generic.name.clone(), ty);
+                    }
                 }
-            }
-            for generic in &def.generics {
-                types.entry(generic.name.clone()).or_insert(Type::Infer);
+                let names = def.generics.iter().map(|g| g.name.clone()).collect();
+                for field in &def.fields {
+                    if let Some(value) = fields.get(&field.name) {
+                        Self::infer_types(&field.ty, &self.value_type(value), &names, &mut types);
+                    }
+                }
+                for generic in &def.generics {
+                    types.entry(generic.name.clone()).or_insert(Type::Infer);
+                }
             }
             if let Some(field) = def.fields.iter().find(|f| f.name == name) {
                 return Some(Self::substitute(&field.ty, &types, 0));
@@ -1338,15 +1470,17 @@ impl<'a> Runtime<'a> {
         match v {
             Value::Unit => Type::Unit,
             Value::Null => Type::Nullable(Box::new(Type::Infer)),
-            Value::Array(s) => Type::Array(
-                Box::new(
-                    s.borrow()
-                        .first()
-                        .map(|v| self.value_type_at(v, depth + 1))
-                        .unwrap_or(Type::Infer),
-                ),
-                s.borrow().len(),
-            ),
+            Value::Array(s) => {
+                let data = s.borrow();
+                Type::Array(
+                    Box::new(
+                        data.first()
+                            .map(|v| self.value_type_at(v, depth + 1))
+                            .unwrap_or(Type::Infer),
+                    ),
+                    data.len(),
+                )
+            }
             Value::Vec(v) => {
                 let (s, len) = v.backing();
                 let ty = v.inner.borrow().element_type.clone().unwrap_or_else(|| {
@@ -1415,15 +1549,17 @@ impl<'a> Runtime<'a> {
             Value::Struct { name, fields } => {
                 let mut types = BTreeMap::new();
                 if let Some(def) = self.structs.get(name) {
-                    let names = def.generics.iter().map(|g| g.name.clone()).collect();
-                    for field in &def.fields {
-                        if let Some(value) = fields.get(&field.name) {
-                            Self::infer_types(
-                                &field.ty,
-                                &self.value_type_at(value, depth + 1),
-                                &names,
-                                &mut types,
-                            );
+                    if !def.generics.is_empty() {
+                        let names = def.generics.iter().map(|g| g.name.clone()).collect();
+                        for field in &def.fields {
+                            if let Some(value) = fields.get(&field.name) {
+                                Self::infer_types(
+                                    &field.ty,
+                                    &self.value_type_at(value, depth + 1),
+                                    &names,
+                                    &mut types,
+                                );
+                            }
                         }
                     }
                     Type::Named(
@@ -1492,7 +1628,38 @@ impl<'a> Runtime<'a> {
         }
     }
     fn resolve_type(&self, ty: &Type) -> Type {
-        Self::substitute(ty, &self.current_types(), 0)
+        let empty = BTreeMap::new();
+        let types = self.frames.last().map(|f| &f.types).unwrap_or(&empty);
+        self.resolve_record_type(&Self::substitute(ty, types, 0))
+    }
+    fn resolve_record_type(&self, ty: &Type) -> Type {
+        match ty {
+            Type::Named(name, args) => {
+                let name = if !name.contains("::") && !self.aliases.contains_key(name.as_str()) {
+                    crate::stdlib::record_contract(name)
+                        .and_then(|record| crate::stdlib::record_contract(record.name))
+                        .map(|record| record.name.to_owned())
+                        .unwrap_or_else(|| name.clone())
+                } else {
+                    let canonical =
+                        self.canonical(&name.split("::").map(str::to_owned).collect::<Vec<_>>());
+                    crate::stdlib::record_contract(&canonical)
+                        .map(|record| record.name.to_owned())
+                        .unwrap_or_else(|| name.clone())
+                };
+                Type::Named(
+                    name,
+                    args.iter().map(|ty| self.resolve_record_type(ty)).collect(),
+                )
+            }
+            Type::Nullable(inner) => Type::Nullable(Box::new(self.resolve_record_type(inner))),
+            Type::Slice(inner) => Type::Slice(Box::new(self.resolve_record_type(inner))),
+            Type::Array(inner, len) => Type::Array(Box::new(self.resolve_record_type(inner)), *len),
+            Type::Function(function) => {
+                Type::Function(function.map_types(|ty| self.resolve_record_type(ty)))
+            }
+            _ => ty.clone(),
+        }
     }
     fn infer_types(
         formal: &Type,
@@ -1745,8 +1912,8 @@ impl<'a> Runtime<'a> {
             }
         }
     }
-    fn integer_index(&self, v: Value, span: Span) -> Eval<usize> {
-        match integer(&v) {
+    fn integer_index(&self, v: &Value, span: Span) -> Eval<usize> {
+        match integer(v) {
             Some((i, _, unsigned)) => {
                 let index = if unsigned {
                     usize::try_from(i as u64)
@@ -1852,7 +2019,7 @@ impl<'a> Runtime<'a> {
                 let ExprKind::Path(path) = &callee.kind else {
                     return None;
                 };
-                if path.len() == 1 && env.lookup(&path[0]).is_some() {
+                if path.len() == 1 && env.contains(&path[0]) {
                     let Type::Function(f) = self.operand_hint(callee, env)? else {
                         return None;
                     };
@@ -1896,23 +2063,23 @@ impl<'a> Runtime<'a> {
         }
     }
     fn eval_expected(&mut self, e: &Expr, ty: Option<&Type>, env: &Rc<Environment>) -> Eval<Value> {
-        if matches!(ty.map(|t| self.resolve_type(t)), Some(Type::Slice(_))) {
+        let resolved = ty.map(|t| self.resolve_type(t));
+        if matches!(resolved.as_ref(), Some(Type::Slice(_))) {
             let (value, _) = self.receiver(e, env)?;
             Ok(value)
         } else {
-            let value = self.eval_context(e, ty, env)?;
-            if let Some(ty) = ty {
-                let ty = self.resolve_type(ty);
-                let inner = if let Type::Nullable(inner) = &ty {
+            let value = self.eval_context_resolved(e, resolved.as_ref(), env)?;
+            if let Some(ty) = resolved.as_ref() {
+                let inner = if let Type::Nullable(inner) = ty {
                     &**inner
                 } else {
-                    &ty
+                    ty
                 };
                 if matches!(inner, Type::Function(_))
                     && self.concrete_type(inner)
                     && !matches!(value, Value::Null)
                 {
-                    return self.coerce(value, &ty, e.span);
+                    return self.coerce_resolved(value, ty, e.span);
                 }
             }
             Ok(value)
@@ -1922,13 +2089,21 @@ impl<'a> Runtime<'a> {
         self.eval_context(e, None, env)
     }
     fn eval_context(&mut self, e: &Expr, ty: Option<&Type>, env: &Rc<Environment>) -> Eval<Value> {
+        let resolved = ty.map(|t| self.resolve_type(t));
+        self.eval_context_resolved(e, resolved.as_ref(), env)
+    }
+    fn eval_context_resolved(
+        &mut self,
+        e: &Expr,
+        ty: Option<&Type>,
+        env: &Rc<Environment>,
+    ) -> Eval<Value> {
         self.tick(e.span)?;
         if self.expression_depth >= 24 || self.nesting_units() >= 48 {
             return Err(self.error("expression nesting limit exceeded", e.span));
         }
         self.expression_depth += 1;
-        let ty = ty.map(|t| self.resolve_type(t));
-        let result = self.eval_inner(e, env, ty.as_ref());
+        let result = self.eval_inner(e, env, ty);
         self.expression_depth -= 1;
         result
     }
@@ -2025,23 +2200,30 @@ impl<'a> Runtime<'a> {
                     .ok_or_else(|| self.error(format!("unknown struct `{name}`"), e.span))?;
                 let mut result = BTreeMap::new();
                 let mut types = self.current_types();
-                for generic in &def.generics {
-                    types.remove(&generic.name);
+                let generic = !def.generics.is_empty();
+                if generic {
+                    for generic in &def.generics {
+                        types.remove(&generic.name);
+                    }
+                    if let Some(Type::Named(context, args)) = concrete
+                        && context == &name
+                    {
+                        types.extend(
+                            def.generics
+                                .iter()
+                                .zip(args)
+                                // An unbound callee generic is not constructor
+                                // evidence. Let concrete field values infer it.
+                                .filter(|(_, ty)| self.concrete_type(ty))
+                                .map(|(g, ty)| (g.name.clone(), ty.clone())),
+                        );
+                    }
                 }
-                if let Some(Type::Named(context, args)) = concrete
-                    && context == &name
-                {
-                    types.extend(
-                        def.generics
-                            .iter()
-                            .zip(args)
-                            // An unbound callee generic is not constructor
-                            // evidence. Let concrete field values infer it.
-                            .filter(|(_, ty)| self.concrete_type(ty))
-                            .map(|(g, ty)| (g.name.clone(), ty.clone())),
-                    );
-                }
-                let names = def.generics.iter().map(|g| g.name.clone()).collect();
+                let names: BTreeSet<std::string::String> = if generic {
+                    def.generics.iter().map(|g| g.name.clone()).collect()
+                } else {
+                    BTreeSet::new()
+                };
                 for (key, expr) in fields {
                     let field = def.fields.iter().find(|f| f.name == *key).ok_or_else(|| {
                         self.error(format!("unknown field `{name}.{key}`"), expr.span)
@@ -2051,11 +2233,15 @@ impl<'a> Runtime<'a> {
                     }
                     let hint = Self::substitute(&field.ty, &types, 0);
                     let value = self.eval_expected(expr, Some(&hint), env)?;
-                    Self::infer_types(&field.ty, &self.value_type(&value), &names, &mut types);
+                    if generic {
+                        Self::infer_types(&field.ty, &self.value_type(&value), &names, &mut types);
+                    }
                     result.insert(key.clone(), value);
                 }
-                for generic in &def.generics {
-                    types.entry(generic.name.clone()).or_insert(Type::Infer);
+                if generic {
+                    for generic in &def.generics {
+                        types.entry(generic.name.clone()).or_insert(Type::Infer);
+                    }
                 }
                 for field in &def.fields {
                     let value = result.remove(&field.name).ok_or_else(|| {
@@ -2126,19 +2312,30 @@ impl<'a> Runtime<'a> {
                     };
                     return Ok(Value::Bool(b));
                 }
-                let operand_type = self.value_type(&l);
-                // Contextualize only numeric literal syntax. Typed values must
-                // not be silently converted, and null comparisons must not
-                // coerce null into the concrete non-null receiver type.
                 let numeric_hint = crate::check::numeric_literal_expr(right)
                     && matches!(
                         &l,
                         Value::Int(_) | Value::Integer { .. } | Value::Float(_) | Value::Float32(_)
                     );
-                let function_hint = matches!(op, BinaryOp::Eq | BinaryOp::Ne)
-                    && matches!(&operand_type, Type::Function(_))
-                    && !matches!(right.kind, ExprKind::Null);
-                let hint = (numeric_hint || function_hint).then_some(&operand_type);
+                // Contextualize only numeric literal syntax. Typed values must
+                // not be silently converted, and null comparisons must not
+                // coerce null into the concrete non-null receiver type.
+                let equality_callable = matches!(op, BinaryOp::Eq | BinaryOp::Ne)
+                    && !matches!(right.kind, ExprKind::Null)
+                    && matches!(
+                        &l,
+                        Value::Function(_) | Value::FunctionInstance(_) | Value::Closure(_)
+                    );
+                let operand_type = (numeric_hint || equality_callable).then(|| self.value_type(&l));
+                let function_hint = equality_callable
+                    && operand_type
+                        .as_ref()
+                        .is_some_and(|ty| matches!(ty, Type::Function(_)));
+                let hint = if numeric_hint || function_hint {
+                    operand_type.as_ref()
+                } else {
+                    None
+                };
                 let r = self.eval_expected(right, hint, env)?;
                 self.binary(*op, l, r, e.span)
             }
@@ -2167,7 +2364,7 @@ impl<'a> Runtime<'a> {
                 if let Some(function) = self.functions.get(&key) {
                     // Like anonymous captures, method values cannot extend ref parameter views.
                     if let Some(root) = Self::expression_root(base) {
-                        if env.lookup(root).is_some_and(|b| b.borrowed) {
+                        if env.is_borrowed(root) {
                             return Err(self.error(
                                 "ref parameter views must not escape into a method value",
                                 e.span,
@@ -2214,7 +2411,7 @@ impl<'a> Runtime<'a> {
                         inclusive,
                     } => self.slice(v, start, end, inclusive, e.span),
                     vindex => {
-                        let i = self.integer_index(vindex, e.span)?;
+                        let i = self.integer_index(&vindex, e.span)?;
                         self.index(&v, i, e.span, true)
                     }
                 }
@@ -2444,20 +2641,28 @@ impl<'a> Runtime<'a> {
             .get(&function.name)
             .copied()
             .unwrap_or(0);
+        // Static-form method calls (`Type.method[...]`) supply owner and method
+        // generics together; instance-form calls supply method generics only.
+        let skip = if type_args.len() == function.generics.len() {
+            0
+        } else {
+            owner_count
+        };
         let types = function
             .generics
             .iter()
-            .skip(owner_count)
+            .skip(skip)
             .zip(type_args)
             .map(|(g, ty)| (g.name.clone(), self.resolve_type(ty)))
             .collect();
         function
             .params
             .iter()
-            .map(|p| {
-                let mut p = p.clone();
-                p.ty = Self::substitute(&p.ty, &types, 0);
-                p
+            .map(|p| Parameter {
+                name: p.name.clone(),
+                ty: Self::substitute(&p.ty, &types, 0),
+                mutable: p.mutable,
+                span: p.span,
             })
             .collect()
     }
@@ -2519,7 +2724,9 @@ impl<'a> Runtime<'a> {
                 let p = self.resolve_place(&a.value, env)?;
                 self.writable(&p, a.value.span)?;
                 let value = self.read_place(&p, a.value.span, true)?;
-                if let Some(param) = params.get(index) {
+                if !names.is_empty()
+                    && let Some(param) = params.get(index)
+                {
                     let actual =
                         p.ty.as_ref()
                             .map(|ty| self.resolve_type(ty))
@@ -2536,7 +2743,9 @@ impl<'a> Runtime<'a> {
                     .get(index)
                     .map(|p| Self::substitute(&p.ty, &types, 0));
                 let value = self.eval_expected(&a.value, hint.as_ref(), env)?;
-                if let Some(param) = params.get(index) {
+                if !names.is_empty()
+                    && let Some(param) = params.get(index)
+                {
                     Self::infer_types(&param.ty, &self.value_type(&value), names, &mut types);
                 }
                 result.push(CallArg {
@@ -2608,6 +2817,74 @@ impl<'a> Runtime<'a> {
             }
             return Ok(result);
         }
+        if let Value::Function(name) = value
+            && !self.functions.contains_key(name)
+            && let Some(call) = crate::stdlib::StandardCall::from_name(name)
+        {
+            let contract = call.contract();
+            contract
+                .check_shape(args.len(), args.iter().any(|arg| arg.mutable), 0)
+                .map_err(|error| self.error(error.to_string(), span))?;
+            use crate::stdlib::ParameterConstraint as P;
+            let mut result: Vec<CallArg> = Vec::new();
+            let mut collection_element = None;
+            for (arg, constraint) in args.iter().zip(contract.parameters) {
+                let seed = result.get(1).map(|arg| self.value_type(&arg.value));
+                let hint = constraint.type_hint().or_else(|| {
+                    constraint.callback_hint(
+                        collection_element.as_ref().unwrap_or(&Type::Infer),
+                        seed.as_ref(),
+                    )
+                });
+                let value = match constraint {
+                    P::CollectionView => {
+                        let (value, place) = self.receiver(&arg.value, env)?;
+                        let declared = place
+                            .as_ref()
+                            .and_then(|place| place.ty.clone())
+                            .or_else(|| self.operand_hint(&arg.value, env));
+                        // An untyped View's first element is not an exact T:
+                        // it may be null, or hide nulls later in its range.
+                        collection_element = self.element_type(declared.as_ref(), &value);
+                        self.standard_view(value, arg.value.span)?
+                    }
+                    P::ByteView | P::StringView => {
+                        let value =
+                            if matches!(arg.value.kind, ExprKind::Array(_) | ExprKind::Vec(_)) {
+                                self.eval_context(&arg.value, hint.as_ref(), env)?
+                            } else {
+                                self.eval_expected(&arg.value, hint.as_ref(), env)?
+                            };
+                        let ty = self.value_type(&value);
+                        let element = match &ty {
+                            Type::Slice(element) | Type::Array(element, _) => Some(&**element),
+                            Type::Named(name, arguments) if name == "List" => arguments.first(),
+                            _ => None,
+                        };
+                        let expected = Type::named(if *constraint == P::ByteView {
+                            "uint8"
+                        } else {
+                            "string"
+                        });
+                        if element
+                            .is_some_and(|element| *element != Type::Infer && *element != expected)
+                        {
+                            return Err(
+                                self.error("host View element type mismatch", arg.value.span)
+                            );
+                        }
+                        self.standard_view(value, arg.value.span)?
+                    }
+                    _ => self.eval_expected(&arg.value, hint.as_ref(), env)?,
+                };
+                result.push(CallArg {
+                    value,
+                    place: None,
+                    mutable: false,
+                });
+            }
+            return Ok(result);
+        }
         self.arguments_generic(args, env, params, &self.callable_generics(value))
     }
     fn call(
@@ -2642,7 +2919,7 @@ impl<'a> Runtime<'a> {
                     return Err(self.error("method has no implicit this parameter", span));
                 }
                 let mut arguments = vec![CallArg {
-                    value: receiver.clone(),
+                    value: receiver,
                     place,
                     mutable: first.mutable,
                 }];
@@ -2696,7 +2973,15 @@ impl<'a> Runtime<'a> {
                         values,
                     });
                 }
-                if !type_args.is_empty() && Self::is_builtin(&name) {
+                if let Some(call) = crate::stdlib::StandardCall::from_name(&name) {
+                    call.contract()
+                        .check_shape(
+                            args.len(),
+                            args.iter().any(|arg| arg.mutable),
+                            type_args.len(),
+                        )
+                        .map_err(|error| self.error(error.to_string(), span))?;
+                } else if !type_args.is_empty() && Self::is_builtin(&name) {
                     return Err(self.error("builtin does not accept generic arguments", span));
                 }
                 self.builtin(&name, args, span)
@@ -2784,23 +3069,36 @@ impl<'a> Runtime<'a> {
                 .get(&f.name)
                 .copied()
                 .unwrap_or(0);
-            if type_args.len() != f.generics.len() - owner_count {
+            let skip = if type_args.len() == f.generics.len() {
+                0
+            } else if type_args.len() == f.generics.len().saturating_sub(owner_count) {
+                owner_count
+            } else {
                 return Err(self.error("generic argument count mismatch", span));
-            }
-            for (generic, ty) in f.generics.iter().skip(owner_count).zip(type_args) {
+            };
+            for (generic, ty) in f.generics.iter().skip(skip).zip(type_args) {
                 types.insert(generic.name.clone(), self.resolve_type(ty));
             }
         }
-        let names = f.generics.iter().map(|g| g.name.clone()).collect();
+        let names: BTreeSet<std::string::String> =
+            f.generics.iter().map(|g| g.name.clone()).collect();
         for (param, arg) in f.params.iter().zip(&args) {
-            let actual_type = if arg.mutable && param.name != "this" {
+            let is_this = param.name == "this";
+            let needs_interface = matches!(
+                &param.ty,
+                Type::Named(name, _) if self.interfaces.contains_key(name)
+            );
+            if names.is_empty() && !is_this && !needs_interface {
+                continue;
+            }
+            let actual_type = if arg.mutable && !is_this {
                 arg.place
                     .as_ref()
                     .and_then(|p| p.ty.as_ref())
                     .map(|ty| self.resolve_type(ty))
                     .filter(|ty| !matches!(ty, Type::Infer))
                     .unwrap_or_else(|| self.value_type(&arg.value))
-            } else if param.name == "this" {
+            } else if is_this {
                 arg.place
                     .as_ref()
                     .and_then(|p| p.ty.as_ref())
@@ -2812,7 +3110,7 @@ impl<'a> Runtime<'a> {
             } else {
                 self.value_type(&arg.value)
             };
-            if param.name == "this" {
+            if is_this {
                 types.insert("Self".into(), actual_type.clone());
             }
             self.infer_interface_arguments(&param.ty, &actual_type, &names, &mut types, span)?;
@@ -2891,7 +3189,7 @@ impl<'a> Runtime<'a> {
                 }
                 // Validate the value only after the invariant storage type
                 // check, so a rejected alias never coerces shared backing.
-                self.coerce(a.value, &ty, p.span)?;
+                self.coerce_resolved(a.value, &ty, p.span)?;
                 place.ty = Some(ty);
                 if env
                     .bindings
@@ -2908,7 +3206,7 @@ impl<'a> Runtime<'a> {
                     return Err(self.error("duplicate parameter name", p.span));
                 }
             } else {
-                let value = self.coerce(a.value, &ty, p.span)?;
+                let value = self.coerce_resolved(a.value, &ty, p.span)?;
                 self.bind(&env, &p.name, value, true, Some(ty), p.span)?;
             }
         }
@@ -3188,8 +3486,8 @@ impl<'a> Runtime<'a> {
             {
                 return Err(self.error("integer operand widths must match", span));
             }
-            let a = integer_value(a, bits, unsigned).as_int().unwrap_or(a);
-            let b = integer_value(b, bits, unsigned).as_int().unwrap_or(b);
+            let a = truncate_integer(a, bits, unsigned);
+            let b = truncate_integer(b, bits, unsigned);
             let order = if unsigned {
                 (a as u64).cmp(&(b as u64))
             } else {
@@ -3377,7 +3675,7 @@ impl<'a> Runtime<'a> {
             .collect::<Vec<_>>();
         let mut result = Vec::new();
         for v in values {
-            result.push(self.coerce(v, ty, span)?)
+            result.push(self.coerce_resolved(v, ty, span)?)
         }
         for (i, v) in result.into_iter().enumerate() {
             storage.borrow_mut()[start + i] = v;
@@ -3584,6 +3882,16 @@ impl<'a> Runtime<'a> {
         self.type_depth.set(depth);
         result
     }
+    fn coerce_resolved(&self, value: Value, ty: &Type, span: Span) -> Eval<Value> {
+        let depth = self.type_depth.get();
+        if depth >= 32 || self.nesting_units() + depth >= 48 {
+            return Err(self.error("type coercion nesting limit exceeded", span));
+        }
+        self.type_depth.set(depth + 1);
+        let result = self.coerce_inner(value, ty, span);
+        self.type_depth.set(depth);
+        result
+    }
     fn coerce_inner(&self, value: Value, ty: &Type, span: Span) -> Eval<Value> {
         match ty {
             Type::Infer => Ok(value),
@@ -3592,7 +3900,7 @@ impl<'a> Runtime<'a> {
                 if matches!(value, Value::Null) {
                     Ok(value)
                 } else {
-                    self.coerce(value, element, span)
+                    self.coerce_resolved(value, element, span)
                 }
             }
             Type::Unit if matches!(value, Value::Unit) => Ok(value),
@@ -3607,7 +3915,7 @@ impl<'a> Runtime<'a> {
                 }
                 let values = values
                     .into_iter()
-                    .map(|v| self.coerce(v, element, span))
+                    .map(|v| self.coerce_resolved(v, element, span))
                     .collect::<Eval<Vec<_>>>()?;
                 Ok(Value::Array(Rc::new(RefCell::new(values))))
             }
@@ -3636,10 +3944,18 @@ impl<'a> Runtime<'a> {
                 | "uint8"
                     if integer(&value).is_some() =>
                 {
-                    self.cast(value, &Type::named(name), span)
+                    if args.is_empty() {
+                        self.cast(value, ty, span)
+                    } else {
+                        self.cast(value, &Type::named(name), span)
+                    }
                 }
                 "float" | "float64" | "float32" if floating(&value).is_some() => {
-                    self.cast(value, &Type::named(name), span)
+                    if args.is_empty() {
+                        self.cast(value, ty, span)
+                    } else {
+                        self.cast(value, &Type::named(name), span)
+                    }
                 }
                 "bool" if matches!(value, Value::Bool(_)) => Ok(value),
                 "string" if matches!(value, Value::String(_)) => Ok(value),
@@ -3694,9 +4010,12 @@ impl<'a> Runtime<'a> {
                                 let Some(def) = self.structs.get(target_name) else {
                                     return false;
                                 };
-                                let names = def.generics.iter().map(|g| g.name.clone()).collect();
                                 let mut bindings = BTreeMap::new();
-                                Self::infer_types(target, &actual, &names, &mut bindings);
+                                if !def.generics.is_empty() {
+                                    let names =
+                                        def.generics.iter().map(|g| g.name.clone()).collect();
+                                    Self::infer_types(target, &actual, &names, &mut bindings);
+                                }
                                 let target = Self::substitute(target, &bindings, 0);
                                 let interface = Self::substitute(interface, &bindings, 0);
                                 Self::same_storage_type(&target, &actual)
@@ -3728,11 +4047,11 @@ impl<'a> Runtime<'a> {
                     if args.len() != def.generics.len() {
                         return Err(self.error("struct generic argument count mismatch", span));
                     }
+                    let mut result = BTreeMap::new();
                     let mut types = self.current_types();
                     for (generic, ty) in def.generics.iter().zip(args) {
                         types.insert(generic.name.clone(), ty.clone());
                     }
-                    let mut result = BTreeMap::new();
                     for field in &def.fields {
                         let value = fields.get(&field.name).ok_or_else(|| {
                             self.error(format!("missing field `{name}.{}`", field.name), span)
@@ -3783,6 +4102,23 @@ impl<'a> Runtime<'a> {
         normalized(left) == normalized(right)
     }
     fn make_weak(&self, value: &Value, span: Span) -> Eval<Value> {
+        use crate::stdlib::WeakTargetKind as K;
+        let kind = match value {
+            Value::Vec(_) => K::List,
+            Value::Slice(_) => K::View,
+            Value::Closure(_) => K::AnonymousClosure,
+            Value::Function(_) | Value::FunctionInstance(_) => K::NamedCallable,
+            _ => K::Other,
+        };
+        if !kind.is_supported() {
+            return Err(self.error(
+                format!(
+                    "weak requires a managed List, View, or Closure; {} is not supported",
+                    value.type_name()
+                ),
+                span,
+            ));
+        }
         let target = match value {
             Value::Vec(v) => WeakTarget::List(Rc::downgrade(&v.inner)),
             Value::Slice(v) => WeakTarget::View {
@@ -3791,15 +4127,7 @@ impl<'a> Runtime<'a> {
                 len: v.len,
             },
             Value::Closure(v) => WeakTarget::Closure(Rc::downgrade(v)),
-            _ => {
-                return Err(self.error(
-                    format!(
-                        "weak requires a managed List, View, or Closure; {} is not supported",
-                        value.type_name()
-                    ),
-                    span,
-                ));
-            }
+            _ => unreachable!("validated managed weak target"),
         };
         Ok(Value::Weak(WeakValue {
             target,
@@ -3867,21 +4195,41 @@ impl<'a> Runtime<'a> {
     fn builtin(&mut self, name: &str, args: Vec<CallArg>, span: Span) -> Eval<Value> {
         self.no_mut(&args, span)?;
         let name = Self::builtin_name(name);
-        if let Some(builtin) = crate::stdlib::Builtin::from_name(name) {
-            return self.standard_builtin(builtin, args, span);
+        if let Some(call) = crate::stdlib::StandardCall::from_name(name) {
+            return self.standard_call(call, args, span);
         }
         match name {
             "int" | "int8" | "int16" | "int32" | "int64" | "uint8" | "uint16" | "uint32"
             | "uint64" | "float" | "float32" | "float64" | "char" => {
                 self.arity(&args, 1, span)?;
-                return self.cast(args[0].value.clone(), &Type::named(name), span);
+                self.cast(args[0].value.clone(), &Type::named(name), span)
             }
-            "weak" => {
+            "len" => {
                 self.arity(&args, 1, span)?;
-                self.make_weak(&args[0].value, span)
+                self.length(&args[0].value, span)
             }
-            "Error" => {
+            "clone" => {
                 self.arity(&args, 1, span)?;
+                self.deep_clone(&args[0].value, &mut BTreeSet::new(), span, 0)
+            }
+            _ => Err(self.error(format!("builtin `{name}` not implemented"), span)),
+        }
+    }
+    fn standard_call(
+        &mut self,
+        call: crate::stdlib::StandardCall,
+        args: Vec<CallArg>,
+        span: Span,
+    ) -> Eval<Value> {
+        use crate::stdlib::StandardCall as S;
+        call.contract()
+            .check_shape(args.len(), args.iter().any(|arg| arg.mutable), 0)
+            .map_err(|error| self.error(error.to_string(), span))?;
+        match call {
+            S::Builtin(builtin) => self.standard_builtin(builtin, args, span),
+            S::Host(call) => self.host_call(call, args, span),
+            S::Weak => self.make_weak(&args[0].value, span),
+            S::Error => {
                 let message = self.coerce(
                     args.into_iter().next().unwrap().value,
                     &Type::named("string"),
@@ -3892,45 +4240,449 @@ impl<'a> Runtime<'a> {
                     fields: BTreeMap::from([("message".into(), message)]),
                 })
             }
-            "panic" => {
-                self.arity(&args, 1, span)?;
-                Err(self.error(format!("panic: {}", args[0].value), span))
-            }
-            "len" => {
-                self.arity(&args, 1, span)?;
-                self.length(&args[0].value, span)
-            }
-            "clone" => {
-                self.arity(&args, 1, span)?;
-                self.deep_clone(&args[0].value, &mut BTreeSet::new(), span, 0)
-            }
-            "fs::readText" | "resource::readText" => {
-                self.arity(&args, 1, span)?;
+            S::Panic => Err(self.error(format!("panic: {}", args[0].value), span)),
+            S::ReadText | S::ReadResourceText => {
                 let Value::String(key) = &args[0].value else {
                     return Err(self.error("readText requires a string key/path", span));
                 };
-                let result = if name == "fs::readText" {
-                    std::fs::read_to_string(key)
-                        .map_err(|e| (format!("{:?}", e.kind()), e.to_string()))
+                let result = if call == S::ReadText {
+                    crate::stdlib::host::fs::read_text(key)
                 } else {
                     match self.resources.get(key) {
-                        Some(bytes) => String::from_utf8(bytes.clone())
-                            .map_err(|e| ("InvalidUtf8".into(), e.to_string())),
-                        None => Err(("NotFound".into(), format!("resource `{key}` not found"))),
+                        Some(bytes) => {
+                            crate::stdlib::host::io::copy_bytes(bytes).and_then(|bytes| {
+                                String::from_utf8(bytes).map_err(|error| {
+                                    crate::stdlib::host::HostFailure::Business(error.to_string())
+                                })
+                            })
+                        }
+                        None => Err(crate::stdlib::host::HostFailure::Business(format!(
+                            "resource `{key}` not found"
+                        ))),
                     }
                 };
-                match result {
-                    Ok(text) => Ok(Value::String(text)),
-                    Err((_, message)) => Err(Signal::Throw(
-                        Value::Struct {
-                            name: "Error".into(),
-                            fields: BTreeMap::from([("message".into(), Value::String(message))]),
-                        },
-                        span,
-                    )),
-                }
+                result
+                    .map(Value::String)
+                    .map_err(|error| self.host_failure(error, span))
             }
-            _ => Err(self.error(format!("builtin `{name}` not implemented"), span)),
+        }
+    }
+    fn standard_view(&self, value: Value, span: Span) -> Eval<Value> {
+        match value {
+            Value::Slice(view) => Ok(Value::Slice(view)),
+            Value::Array(storage) => {
+                let len = storage
+                    .try_borrow()
+                    .map_err(|_| self.error("host Array backing is borrowed", span))?
+                    .len();
+                Ok(Value::Slice(SliceValue {
+                    storage,
+                    start: 0,
+                    len,
+                }))
+            }
+            Value::Vec(list) => {
+                let list = list
+                    .inner
+                    .try_borrow()
+                    .map_err(|_| self.error("host List header is borrowed", span))?;
+                let (storage, len) = (list.storage.clone(), list.len);
+                Ok(Value::Slice(SliceValue {
+                    storage,
+                    start: 0,
+                    len,
+                }))
+            }
+            _ => Err(self.error("host builtin requires View-compatible collection", span)),
+        }
+    }
+    fn host_copy_value(&self, value: &Value, span: Span) -> Eval<Value> {
+        use crate::stdlib::host::io::copy_text;
+        let text = |text: &str| copy_text(text).map_err(|error| self.host_failure(error, span));
+        Ok(match value {
+            Value::String(value) => Value::String(text(value)?),
+            Value::Function(name) => Value::Function(text(name)?),
+            Value::Namespace(name) => Value::Namespace(text(name)?),
+            // Aggregate copying, Rc headers and type metadata still use the
+            // reference value representation; this is not universal OOM safety.
+            value => value.clone(),
+        })
+    }
+    fn host_elements(&self, value: &Value, span: Span) -> Eval<Vec<Value>> {
+        let (storage, start, len) = match value {
+            Value::Array(storage) => {
+                let len = storage
+                    .try_borrow()
+                    .map_err(|_| self.error("host Array backing is borrowed", span))?
+                    .len();
+                (storage.clone(), 0, len)
+            }
+            Value::Vec(list) => {
+                let list = list
+                    .inner
+                    .try_borrow()
+                    .map_err(|_| self.error("host List header is borrowed", span))?;
+                (list.storage.clone(), 0, list.len)
+            }
+            Value::Slice(view) => (view.storage.clone(), view.start, view.len),
+            _ => return Err(self.error("host builtin requires a collection", span)),
+        };
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| self.error("host collection range overflow", span))?;
+        let data = storage
+            .try_borrow()
+            .map_err(|_| self.error("host collection backing is borrowed", span))?;
+        let data = data
+            .get(start..end)
+            .ok_or_else(|| self.error("host collection backing range is invalid", span))?;
+        let mut values = Vec::new();
+        values.try_reserve_exact(data.len()).map_err(|error| {
+            self.host_failure(crate::stdlib::host::HostFailure::allocation(error), span)
+        })?;
+        for value in data {
+            values.push(self.host_copy_value(value, span)?);
+        }
+        Ok(values)
+    }
+    /// Shared host bridge; not a native helper ABI or evidence that checker/VM
+    /// support these exports. Blocking isolation awaits the task runtime.
+    fn host_call(
+        &mut self,
+        call: crate::stdlib::host::call::HostCall,
+        args: Vec<CallArg>,
+        span: Span,
+    ) -> Eval<Value> {
+        use crate::stdlib::host::{HostFailure, call::HostCall as H, fs, number, stdio};
+        call.contract()
+            .check_shape(args.len(), args.iter().any(|arg| arg.mutable), 0)
+            .map_err(|error| self.error(error.to_string(), span))?;
+        if matches!(
+            call,
+            H::CollectionAny
+                | H::CollectionAll
+                | H::CollectionFind
+                | H::CollectionFold
+                | H::CollectionSorted
+        ) {
+            return self.standard_collection_call(call, args, span);
+        }
+        let text = |index: usize| -> Eval<&str> {
+            match &args[index].value {
+                Value::String(text) => Ok(text),
+                _ => Err(self.error("host builtin requires string arguments", span)),
+            }
+        };
+        let result: Result<Value, HostFailure> = match call {
+            H::ReadBytes => fs::read_bytes(text(0)?).and_then(|bytes| {
+                let mut values = Vec::new();
+                values
+                    .try_reserve_exact(bytes.len())
+                    .map_err(HostFailure::allocation)?;
+                values.extend(
+                    bytes
+                        .into_iter()
+                        .map(|byte| integer_value(byte as i64, 8, true)),
+                );
+                let vector = VectorValue::new(values);
+                vector.inner.borrow_mut().element_type = Some(Type::named("uint8"));
+                Ok(Value::Vec(vector))
+            }),
+            H::WriteText => fs::write_text(text(0)?, text(1)?).map(|()| Value::Unit),
+            H::WriteBytes => {
+                let values = self.host_elements(&args[1].value, span)?;
+                let mut bytes = Vec::new();
+                bytes
+                    .try_reserve_exact(values.len())
+                    .map_err(|error| self.host_failure(HostFailure::allocation(error), span))?;
+                for value in values {
+                    let Value::Integer {
+                        value,
+                        bits: 8,
+                        unsigned: true,
+                    } = value
+                    else {
+                        return Err(self.error("writeBytes requires View[uint8]", span));
+                    };
+                    bytes.push(
+                        u8::try_from(value)
+                            .map_err(|_| self.error("byte value is out of uint8 range", span))?,
+                    );
+                }
+                fs::write_bytes(text(0)?, &bytes).map(|()| Value::Unit)
+            }
+            H::CreateDir => fs::create_dir(text(0)?).map(|()| Value::Unit),
+            H::CreateDirAll => fs::create_dir_all(text(0)?).map(|()| Value::Unit),
+            H::RemoveFile => fs::remove_file(text(0)?).map(|()| Value::Unit),
+            H::RemoveDir => fs::remove_dir(text(0)?).map(|()| Value::Unit),
+            H::ReadDir => fs::read_dir(text(0)?).and_then(|names| {
+                let mut values = Vec::new();
+                values
+                    .try_reserve_exact(names.len())
+                    .map_err(HostFailure::allocation)?;
+                values.extend(names.into_iter().map(Value::String));
+                let vector = VectorValue::new(values);
+                vector.inner.borrow_mut().element_type = Some(Type::named("string"));
+                Ok(Value::Vec(vector))
+            }),
+            H::ParseInt8 | H::ParseInt16 | H::ParseInt32 | H::ParseInt64 => {
+                let crate::stdlib::ResultConstraint::Int { bits, .. } = call.contract().result
+                else {
+                    unreachable!("signed parsing result")
+                };
+                number::parse_int(text(0)?, bits).map(|value| integer_value(value, bits, false))
+            }
+            H::ParseUInt8 | H::ParseUInt16 | H::ParseUInt32 | H::ParseUInt64 => {
+                let crate::stdlib::ResultConstraint::Int { bits, .. } = call.contract().result
+                else {
+                    unreachable!("unsigned parsing result")
+                };
+                number::parse_uint(text(0)?, bits)
+                    .map(|value| integer_value(value as i64, bits, true))
+            }
+            H::ParseFloat32 => number::parse_float32(text(0)?).map(Value::Float32),
+            H::ParseFloat64 => number::parse_float(text(0)?).map(Value::Float),
+            H::EnvGet => crate::stdlib::host::environment::get(text(0)?)
+                .map(|value| value.map(Value::String).unwrap_or(Value::Null)),
+            H::EnvCwd => crate::stdlib::host::environment::cwd().map(Value::String),
+            H::EnvArgs => crate::stdlib::host::environment::args().and_then(|names| {
+                let mut values = Vec::new();
+                values
+                    .try_reserve_exact(names.len())
+                    .map_err(HostFailure::allocation)?;
+                values.extend(names.into_iter().map(Value::String));
+                let vector = VectorValue::new(values);
+                vector.inner.borrow_mut().element_type = Some(Type::named("string"));
+                Ok(Value::Vec(vector))
+            }),
+            H::UnixMillis => crate::stdlib::host::time::unix_millis().map(Value::Int),
+            H::MonotonicMillis => crate::stdlib::host::time::monotonic_millis()
+                .map(|value| integer_value(value as i64, 64, true)),
+            H::ProcessRun => {
+                let values = self.host_elements(&args[1].value, span)?;
+                let mut argv = Vec::new();
+                argv.try_reserve_exact(values.len())
+                    .map_err(|error| self.host_failure(HostFailure::allocation(error), span))?;
+                for value in values {
+                    let Value::String(value) = value else {
+                        return Err(self.error("process.run requires View[string] arguments", span));
+                    };
+                    argv.push(value);
+                }
+                crate::stdlib::host::process::run(text(0)?, &argv).map(|output| Value::Struct {
+                    name: crate::stdlib::PROCESS_OUTPUT_RECORD.name.into(),
+                    fields: BTreeMap::from([
+                        (
+                            "code".into(),
+                            output
+                                .code
+                                .map(|code| Value::Int(code as i64))
+                                .unwrap_or(Value::Null),
+                        ),
+                        ("success".into(), Value::Bool(output.success)),
+                        ("stdout".into(), Value::String(output.stdout)),
+                        ("stderr".into(), Value::String(output.stderr)),
+                    ]),
+                })
+            }
+            H::Flush => self
+                .output
+                .flush()
+                .map(|()| Value::Unit)
+                .map_err(HostFailure::from),
+            H::EPrint | H::EPrintln => match args.first() {
+                Some(argument) => self
+                    .output
+                    .write_display(
+                        crate::output::OutputStream::Stderr,
+                        &argument.value,
+                        call == H::EPrintln,
+                        None,
+                    )
+                    .map(|()| Value::Unit)
+                    .map_err(HostFailure::from),
+                None => Err(HostFailure::Diagnostic("eprint requires a value".into())),
+            },
+            H::ReadLine => {
+                stdio::read_line().map(|value| value.map(Value::String).unwrap_or(Value::Null))
+            }
+            H::ReadText => stdio::read_text().map(Value::String),
+            H::CollectionAny
+            | H::CollectionAll
+            | H::CollectionFind
+            | H::CollectionFold
+            | H::CollectionSorted => unreachable!("handled collection host call"),
+            H::FormatNumber => {
+                let formatted = match &args[0].value {
+                    Value::Int(value) => number::format_int(*value),
+                    Value::Integer {
+                        value,
+                        unsigned: true,
+                        ..
+                    } => number::format_uint(*value as u64),
+                    Value::Integer { value, .. } => number::format_int(*value),
+                    Value::Float(value) => number::format_float(*value),
+                    Value::Float32(value) => number::format_float32(*value),
+                    _ => return Err(self.error("num.format requires numeric input", span)),
+                };
+                formatted.map(Value::String)
+            }
+        };
+        result.map_err(|failure| self.host_failure(failure, span))
+    }
+    fn standard_collection_call(
+        &mut self,
+        call: crate::stdlib::HostCall,
+        args: Vec<CallArg>,
+        span: Span,
+    ) -> Eval<Value> {
+        use crate::stdlib::HostCall as H;
+        use crate::stdlib::host::collection as algorithms;
+        let mut values = self.host_elements(&args[0].value, span)?;
+        let callback_index = call
+            .contract()
+            .callback_argument()
+            .expect("collection callback index");
+        let callback = self.host_copy_value(&args[callback_index].value, span)?;
+        if !matches!(
+            callback,
+            Value::Function(_) | Value::FunctionInstance(_) | Value::Closure(_)
+        ) {
+            return Err(self.error("collection builtin requires a callable", span));
+        }
+        let Type::Function(actual) = self.value_type(&callback) else {
+            return Err(self.error("collection callable signature is unavailable", span));
+        };
+        // Call-argument context already checked T when known. Do not infer T
+        // again from a snapshot's first value (notably nullable/empty Views).
+        let element = actual
+            .params
+            .last()
+            .map(|param| param.ty.clone())
+            .unwrap_or(Type::Infer);
+        let seed = if call == H::CollectionFold {
+            let seed = self.value_type(&args[1].value);
+            Some(if self.concrete_type(&seed) {
+                seed
+            } else {
+                actual
+                    .params
+                    .first()
+                    .map(|param| param.ty.clone())
+                    .unwrap_or(seed)
+            })
+        } else {
+            None
+        };
+        let expected = call.contract().parameters[callback_index]
+            .callback_hint(&element, seed.as_ref())
+            .expect("collection callable contract");
+        let Type::Function(expected) = expected else {
+            unreachable!("callback function hint")
+        };
+        if !Self::callable_signature_compatible(&expected, &actual) {
+            return Err(self.error("collection callback signature/type/ref mode mismatch", span));
+        }
+        match call {
+            H::CollectionAny => algorithms::any(&values, |value| {
+                self.collection_predicate(&callback, &[value], span)
+            })
+            .map(Value::Bool),
+            H::CollectionAll => algorithms::all(&values, |value| {
+                self.collection_predicate(&callback, &[value], span)
+            })
+            .map(Value::Bool),
+            H::CollectionFind => {
+                let index = algorithms::find_index(&values, |value| {
+                    self.collection_predicate(&callback, &[value], span)
+                })?;
+                Ok(index
+                    .map(|index| values.swap_remove(index))
+                    .unwrap_or(Value::Null))
+            }
+            H::CollectionFold => {
+                let seed = self.host_copy_value(&args[1].value, span)?;
+                let result_type = self.value_type(&seed);
+                algorithms::fold(&values, seed, |seed, value| {
+                    let mut args = Vec::new();
+                    args.try_reserve_exact(2).map_err(|error| {
+                        self.host_failure(crate::stdlib::host::HostFailure::allocation(error), span)
+                    })?;
+                    args.push(CallArg {
+                        value: seed,
+                        place: None,
+                        mutable: false,
+                    });
+                    args.push(CallArg {
+                        value: self.host_copy_value(value, span)?,
+                        place: None,
+                        mutable: false,
+                    });
+                    let callback = self.host_copy_value(&callback, span)?;
+                    let result = self.call_value(callback, args, span)?;
+                    self.coerce(result, &result_type, span)
+                })
+            }
+            H::CollectionSorted => {
+                let element = actual
+                    .params
+                    .first()
+                    .map(|param| param.ty.clone())
+                    .filter(|ty| self.concrete_type(ty))
+                    .or_else(|| values.first().map(|value| self.value_type(value)));
+                let mut order = algorithms::sorted_indices(values.len(), |left, right| {
+                    self.collection_predicate(&callback, &[&values[left], &values[right]], span)
+                })
+                .map_err(|failure| match failure {
+                    algorithms::SortFailure::Host(failure) => self.host_failure(failure, span),
+                    algorithms::SortFailure::Callback(signal) => signal,
+                })?;
+                algorithms::apply_order(&mut values, &mut order, |value| {
+                    std::mem::replace(value, Value::Unit)
+                })
+                .map_err(|error| self.host_failure(error, span))?;
+                let vector = VectorValue::new(values);
+                vector.inner.borrow_mut().element_type = element;
+                Ok(Value::Vec(vector))
+            }
+            _ => unreachable!("collection helper opcode"),
+        }
+    }
+    fn collection_predicate(
+        &mut self,
+        callback: &Value,
+        values: &[&Value],
+        span: Span,
+    ) -> Eval<bool> {
+        self.tick(span)?;
+        let mut args = Vec::new();
+        args.try_reserve_exact(values.len()).map_err(|error| {
+            self.host_failure(crate::stdlib::host::HostFailure::allocation(error), span)
+        })?;
+        for value in values {
+            args.push(CallArg {
+                value: self.host_copy_value(value, span)?,
+                place: None,
+                mutable: false,
+            });
+        }
+        let callback = self.host_copy_value(callback, span)?;
+        let result = self.call_value(callback, args, span)?;
+        match result {
+            Value::Bool(result) => Ok(result),
+            _ => Err(self.error("collection predicate/comparator must return bool", span)),
+        }
+    }
+    fn host_failure(&self, failure: crate::stdlib::host::HostFailure, span: Span) -> Signal {
+        match failure {
+            crate::stdlib::host::HostFailure::Business(message) => Signal::Throw(
+                Value::Struct {
+                    name: "Error".into(),
+                    fields: BTreeMap::from([("message".into(), Value::String(message))]),
+                },
+                span,
+            ),
+            crate::stdlib::host::HostFailure::Diagnostic(message) => self.error(message, span),
         }
     }
     fn standard_builtin(
@@ -3965,9 +4717,14 @@ impl<'a> Runtime<'a> {
         };
         Ok(match builtin {
             B::Print | B::Println => {
-                self.stdout.push_str(&first.to_string());
-                if builtin == B::Println {
-                    self.stdout.push('\n');
+                let result = self.output.write_display(
+                    crate::output::OutputStream::Stdout,
+                    first,
+                    builtin == B::Println,
+                    None,
+                );
+                if let Err(failure) = result {
+                    return Err(self.error(failure.message(), span));
                 }
                 Value::Unit
             }
@@ -4046,32 +4803,17 @@ impl<'a> Runtime<'a> {
             }
             B::IsFinite => Value::Bool(number(first)?.is_finite()),
             B::IsNaN => Value::Bool(number(first)?.is_nan()),
-            B::Sqrt
-            | B::Floor
-            | B::Ceil
-            | B::Round
-            | B::Pow
-            | B::Sin
-            | B::Cos
-            | B::Exp
-            | B::Log => {
-                let x = number(first)?;
-                Value::Float(match builtin {
-                    B::Sqrt => x.sqrt(),
-                    B::Floor => x.floor(),
-                    B::Ceil => x.ceil(),
-                    B::Round => x.round(),
-                    B::Pow => x.powf(number(&args[1].value)?),
-                    B::Sin => x.sin(),
-                    B::Cos => x.cos(),
-                    B::Exp => x.exp(),
-                    B::Log => x.ln(),
-                    _ => unreachable!(),
-                })
+            B::Pow => Value::Float(number(first)?.powf(number(&args[1].value)?)),
+            B::Sqrt | B::Floor | B::Ceil | B::Round | B::Sin | B::Cos | B::Exp | B::Log => {
+                let op = crate::stdlib::scalar::FloatUnary::from_builtin(builtin)
+                    .expect("unary float builtin");
+                Value::Float(op.apply(number(first)?))
             }
-            B::Contains => Value::Bool(text(0)?.contains(text(1)?)),
-            B::StartsWith => Value::Bool(text(0)?.starts_with(text(1)?)),
-            B::EndsWith => Value::Bool(text(0)?.ends_with(text(1)?)),
+            B::Contains | B::StartsWith | B::EndsWith => {
+                let op = crate::stdlib::scalar::TextPredicate::from_builtin(builtin)
+                    .expect("text predicate builtin");
+                Value::Bool(op.apply(text(0)?, text(1)?))
+            }
             B::Trim => Value::String(text(0)?.trim().into()),
             B::ToLower => Value::String(text(0)?.to_lowercase()),
             B::ToUpper => Value::String(text(0)?.to_uppercase()),
@@ -4162,23 +4904,34 @@ impl<'a> Runtime<'a> {
                 let mut result = Vec::new();
                 for value in values {
                     self.tick(span)?;
-                    let mapped = self.call_value(
-                        callback.clone(),
-                        vec![CallArg {
-                            value: value.clone(),
-                            place: None,
-                            mutable: false,
-                        }],
-                        span,
-                    )?;
                     if name == "map" {
+                        let mapped = self.call_value(
+                            callback.clone(),
+                            vec![CallArg {
+                                value,
+                                place: None,
+                                mutable: false,
+                            }],
+                            span,
+                        )?;
                         result.push(mapped);
-                    } else if let Value::Bool(keep) = mapped {
-                        if keep {
-                            result.push(value);
-                        }
                     } else {
-                        return Err(self.error("filter callback must return bool", span));
+                        let mapped = self.call_value(
+                            callback.clone(),
+                            vec![CallArg {
+                                value: value.clone(),
+                                place: None,
+                                mutable: false,
+                            }],
+                            span,
+                        )?;
+                        if let Value::Bool(keep) = mapped {
+                            if keep {
+                                result.push(value);
+                            }
+                        } else {
+                            return Err(self.error("filter callback must return bool", span));
+                        }
                     }
                 }
                 let vector = VectorValue::new(result);
@@ -4279,7 +5032,7 @@ impl<'a> Runtime<'a> {
             }
             "get" => {
                 self.arity(&args, 1, span)?;
-                let i = self.integer_index(args[0].value.clone(), span)?;
+                let i = self.integer_index(&args[0].value, span)?;
                 let len = self.length(&v, span)?.as_int().unwrap_or(0);
                 if i as u128 >= len as u128 {
                     Ok(Value::Null)

@@ -122,6 +122,7 @@ pub struct Dispatcher<'m> {
     api: std::sync::Arc<Api>,
     jit: Handle,
     kernels: BTreeMap<FunctionId, Kernel>,
+    arguments: Vec<u64>,
     pub native_calls: u64,
 }
 impl Drop for Dispatcher<'_> {
@@ -177,6 +178,7 @@ impl<'m> Dispatcher<'m> {
             api,
             jit,
             kernels: BTreeMap::new(),
+            arguments: Vec::new(),
             native_calls: 0,
         };
         {
@@ -321,10 +323,18 @@ impl NativeDispatcher for Dispatcher<'_> {
                 return Err(error("native argument type mismatch"));
             }
         }
-        let arguments: Vec<u64> = args.iter().map(encode).collect::<Result<_, _>>()?;
+        // Reuse one argument buffer across native calls; the kernel only reads
+        // it during this synchronous invocation.
+        self.arguments.clear();
+        self.arguments
+            .try_reserve(args.len())
+            .map_err(|_| error("native argument allocation failed"))?;
+        for value in args {
+            self.arguments.push(encode(value)?);
+        }
         let mut out = 0;
         self.native_calls = self.native_calls.saturating_add(1);
-        let status = unsafe { kernel(arguments.as_ptr(), &mut out, executed_steps) };
+        let status = unsafe { kernel(self.arguments.as_ptr(), &mut out, executed_steps) };
         match status {
             0 => Ok(Some(decode(out, &f.return_type)?)),
             2 => {
@@ -381,6 +391,7 @@ pub fn execute_report_with_resources(
         if let Some(value) = dispatcher.call(module, module.entry, &[], &mut executed_steps)? {
             Execution {
                 stdout: String::new(),
+                stderr: String::new(),
                 value,
                 steps: executed_steps,
             }

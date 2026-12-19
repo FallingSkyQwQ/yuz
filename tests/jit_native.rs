@@ -67,7 +67,8 @@ fn llvm_errors_are_terminal_and_finite_loops_complete_normally() {
     let actual = native::execute_report(
         &m,
         &Options {
-            call_depth_limit: 16,
+            call_depth_limit: Some(16),
+            ..Default::default()
         },
     )
     .unwrap();

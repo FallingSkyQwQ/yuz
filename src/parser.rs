@@ -588,6 +588,7 @@ impl Parser {
             }
         };
         Ok(Stmt {
+            id: Default::default(),
             kind,
             span: Span::new(start, self.end()),
         })
@@ -669,6 +670,7 @@ impl Parser {
             StmtKind::Expr(target)
         };
         Ok(Stmt {
+            id: Default::default(),
             kind,
             span: Span::new(start, self.end()),
         })
@@ -683,6 +685,7 @@ impl Parser {
                 let start = self.current().span.start;
                 let nested = self.nested(Self::if_statement)?;
                 vec![Stmt {
+                    id: Default::default(),
                     kind: nested,
                     span: Span::new(start, self.end()),
                 }]
@@ -851,6 +854,7 @@ impl Parser {
                     let (name, span) = self.ident()?;
                     let start = left.span.start;
                     left = Expr {
+                        id: Default::default(),
                         kind: ExprKind::Field {
                             base: Box::new(left),
                             name,
@@ -862,6 +866,7 @@ impl Parser {
                             .ok_or_else(|| self.error("expected a type path before constructor"))?;
                         self.bump();
                         left = Expr {
+                            id: Default::default(),
                             kind: ExprKind::Struct {
                                 name,
                                 fields: self.constructor_fields()?,
@@ -879,6 +884,7 @@ impl Parser {
                         .end;
                     let start = left.span.start;
                     left = Expr {
+                        id: Default::default(),
                         kind: ExprKind::Index {
                             base: Box::new(left),
                             index: Box::new(index),
@@ -891,6 +897,7 @@ impl Parser {
                     let (name, span) = self.ident()?;
                     let start = left.span.start;
                     left = Expr {
+                        id: Default::default(),
                         kind: ExprKind::SafeField {
                             base: Box::new(left),
                             name,
@@ -905,6 +912,7 @@ impl Parser {
                 let right = self.expression_bp(0, structs)?;
                 let span = Span::new(left.span.start, right.span.end);
                 left = Expr {
+                    id: Default::default(),
                     kind: ExprKind::Coalesce {
                         left: Box::new(left),
                         right: Box::new(right),
@@ -928,6 +936,7 @@ impl Parser {
                 }
                 let start = left.span.start;
                 left = Expr {
+                    id: Default::default(),
                     kind: ExprKind::Range {
                         start: Some(Box::new(left)),
                         end,
@@ -950,6 +959,7 @@ impl Parser {
             let right = self.expression_bp(bp + 1, structs)?;
             let span = Span::new(left.span.start, right.span.end);
             left = Expr {
+                id: Default::default(),
                 kind: ExprKind::Binary {
                     op,
                     left: Box::new(left),
@@ -995,6 +1005,7 @@ impl Parser {
             return Err(self.error("cannot mix ':' and '..' slice syntax"));
         }
         Ok(Expr {
+            id: Default::default(),
             kind: ExprKind::Range {
                 start,
                 end,
@@ -1241,6 +1252,7 @@ impl Parser {
             _ => return Err(self.error(format!("expected expression, found {}", self.describe()))),
         };
         Ok(Expr {
+            id: Default::default(),
             kind,
             span: Span::new(start, self.end()),
         })
@@ -1284,6 +1296,7 @@ impl Parser {
             .end;
         let start = callee.span.start;
         Ok(Expr {
+            id: Default::default(),
             kind: ExprKind::Call {
                 callee: Box::new(callee),
                 type_args,
@@ -1464,10 +1477,12 @@ impl Parser {
         let value = self.expression_bp(0, structs)?;
         let span = value.span;
         let body = vec![Stmt {
+            id: Default::default(),
             kind: StmtKind::Return(Some(value)),
             span,
         }];
         Ok(Expr {
+            id: Default::default(),
             kind: ExprKind::Closure {
                 params,
                 return_type: Type::Infer,

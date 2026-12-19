@@ -5,6 +5,7 @@ pub mod verify;
 
 pub mod lifetime;
 
+mod host;
 mod specialize;
 
 pub(crate) mod control;

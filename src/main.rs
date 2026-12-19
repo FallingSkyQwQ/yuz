@@ -151,12 +151,26 @@ fn entry() -> Result<(), String> {
         _ => Err(format!("unknown command `{command}`; use yuz --help")),
     }
 }
+fn lower_package(
+    package: &Package,
+    entry: &str,
+) -> Result<yuz::vm::ir::Module, yuz::vm::ir::LowerError> {
+    match package
+        .checked
+        .as_ref()
+        .filter(|c| c.program() == &package.program)
+    {
+        Some(checked) => yuz::vm::lower::lower_checked(checked, entry),
+        None => yuz::vm::lower::lower(&package.program, entry),
+    }
+}
 fn run(
     package: &Package,
     function: Option<&str>,
     engine: Engine,
     statistics: bool,
 ) -> Result<(), String> {
+    let _realtime = yuz::execution::install_realtime_output();
     let entry = function.unwrap_or("main");
     let mut stats = yuz::execution::Statistics {
         entry: entry.into(),
@@ -168,9 +182,9 @@ fn run(
                 .bytecode
                 .clone()
                 .map(Ok)
-                .unwrap_or_else(|| yuz::vm::lower::lower(&package.program, entry))
+                .unwrap_or_else(|| lower_package(package, entry))
         } else {
-            yuz::vm::lower::lower(&package.program, entry)
+            lower_package(package, entry)
         };
         match lowered {
             Ok(module) => {
@@ -241,7 +255,7 @@ fn run(
                     }
                 };
                 stats.steps = execution.steps;
-                print!("{}", execution.stdout);
+                emit_buffered_output(&execution.stdout, &execution.stderr);
                 report_statistics(&stats, statistics)?;
                 return Ok(());
             }
@@ -265,7 +279,7 @@ fn run(
     .map_err(|e| package.render(&e))?;
     stats.engine = "reference".into();
     stats.steps = execution.steps;
-    print!("{}", execution.stdout);
+    emit_buffered_output(&execution.stdout, &execution.stderr);
     report_statistics(&stats, statistics)?;
     if let yuz::runtime::Value::Variant {
         enum_name,
@@ -295,6 +309,17 @@ fn report_statistics(stats: &yuz::execution::Statistics, enabled: bool) -> Resul
         );
     }
     Ok(())
+}
+fn emit_buffered_output(stdout: &str, stderr: &str) {
+    if yuz::execution::realtime_output_active() {
+        return;
+    }
+    if !stdout.is_empty() {
+        print!("{stdout}");
+    }
+    if !stderr.is_empty() {
+        eprint!("{stderr}");
+    }
 }
 fn load(input: Option<&str>) -> Result<Package, String> {
     if let Some(path) = input {
@@ -340,8 +365,8 @@ fn load(input: Option<&str>) -> Result<Package, String> {
         package_name,
         roots,
     )?;
-    let program = loaded.program;
-    yuz::check::check(&program).map_err(|e| loaded.sources.render(&e))?;
+    let checked = yuz::check::checked(loaded.program).map_err(|e| loaded.sources.render(&e))?;
+    let program = checked.program().clone();
     let root = current.canonicalize().map_err(|e| e.to_string())?;
     let mut resources = BTreeMap::new();
     for (key, path) in manifest.resources {
@@ -363,6 +388,7 @@ fn load(input: Option<&str>) -> Result<Package, String> {
     }
     let mut package = Package::new(program, entry.display().to_string(), source, resources);
     package.sources = loaded.sources;
+    package.checked = Some(checked);
     Ok(package)
 }
 fn build(args: &[String]) -> Result<(), String> {
@@ -397,7 +423,7 @@ fn build(args: &[String]) -> Result<(), String> {
         return Err("--release requires cargo build --release".into());
     }
     let mut package = load(input.as_deref())?;
-    match yuz::vm::lower::lower(&package.program, "main") {
+    match lower_package(&package, "main") {
         Ok(module) => {
             yuz::vm::verify::verify(&module).map_err(|e| e.message)?;
             package.version = 3;

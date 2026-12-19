@@ -15,6 +15,8 @@ pub struct Package {
     pub version: u32,
     pub representation: String,
     pub program: Program,
+    #[serde(skip)]
+    pub checked: Option<crate::hir::CheckedProgram>,
     #[serde(default)]
     pub bytecode: Option<crate::vm::ir::Module>,
     pub source_name: String,
@@ -34,6 +36,7 @@ impl Package {
             version: 3,
             representation: "source-ir".into(),
             program,
+            checked: None,
             bytecode: None,
             source_name,
             source,

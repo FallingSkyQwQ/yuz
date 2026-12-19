@@ -4,20 +4,46 @@ use serde::{Deserialize, Serialize};
 
 pub type Register = u32;
 pub type FunctionId = u32;
-pub const FORMAT_VERSION: u32 = 3;
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub const FORMAT_VERSION: u32 = 7;
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ValueType {
     Unit,
     Nullable(Box<ValueType>),
     Bool,
     Char,
-    Int { bits: u8, signed: bool },
-    Float { bits: u8 },
+    Int {
+        bits: u8,
+        signed: bool,
+    },
+    Float {
+        bits: u8,
+    },
     String,
     Error,
-    List { element: Box<ValueType> },
-    Array { element: Box<ValueType>, len: usize },
-    Slice { element: Box<ValueType> },
+    Struct {
+        symbol: u32,
+        name: String,
+        arguments: Vec<ValueType>,
+        fields: Vec<StructField>,
+    },
+    Enum {
+        symbol: u32,
+        name: String,
+        arguments: Vec<ValueType>,
+        variants: Vec<EnumVariant>,
+    },
+    List {
+        element: Box<ValueType>,
+    },
+    Array {
+        element: Box<ValueType>,
+        len: usize,
+    },
+    Slice {
+        element: Box<ValueType>,
+    },
+    /// Top-level storage location handle. Only valid for parameters and registers.
+    Place(Box<ValueType>),
 }
 impl ValueType {
     pub fn int() -> Self {
@@ -34,20 +60,23 @@ impl ValueType {
     }
     pub fn payload(&self) -> &Self {
         let mut ty = self;
-        while let Self::Nullable(inner) = ty {
+        while let Self::Nullable(inner) | Self::Place(inner) = ty {
             ty = inner;
         }
         ty
     }
     pub fn is_reference(&self) -> bool {
-        matches!(
-            self.payload(),
-            Self::String
-                | Self::Error
-                | Self::List { .. }
-                | Self::Array { .. }
-                | Self::Slice { .. }
-        )
+        matches!(self, Self::Place(_))
+            || matches!(
+                self.payload(),
+                Self::String
+                    | Self::Error
+                    | Self::List { .. }
+                    | Self::Array { .. }
+                    | Self::Slice { .. }
+                    | Self::Struct { .. }
+                    | Self::Enum { .. }
+            )
     }
     pub fn element(&self) -> Option<&Self> {
         match self {
@@ -57,6 +86,16 @@ impl ValueType {
             _ => None,
         }
     }
+}
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct StructField {
+    pub name: String,
+    pub ty: ValueType,
+}
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct EnumVariant {
+    pub name: String,
+    pub payload: Vec<ValueType>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Constant {
@@ -76,6 +115,87 @@ pub struct Parameter {
 pub use crate::stdlib::Builtin;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Op {
+    /// Method receiver ABI marker, at entry (after Throws, if present).
+    /// Parameter 0 is a mutable Place(Struct) location handle.
+    Method,
+    MethodCall {
+        dst: Register,
+        function: FunctionId,
+        receiver: Register,
+        args: Vec<Register>,
+    },
+    /// Construct the selected declaration-order discriminant and typed payload.
+    Enum {
+        dst: Register,
+        tag: u32,
+        values: Vec<Register>,
+    },
+    EnumTag {
+        dst: Register,
+        src: Register,
+    },
+    /// Copy a payload value. The runtime checks the actual tag, even for
+    /// malformed decision chains; this is never an unchecked union projection.
+    EnumPayload {
+        dst: Register,
+        src: Register,
+        tag: u32,
+        index: u32,
+    },
+    /// Values are in declaration order; source evaluation order was preserved by lowering.
+    Struct {
+        dst: Register,
+        values: Vec<Register>,
+    },
+    Field {
+        dst: Register,
+        base: Register,
+        field: u32,
+    },
+    /// Compiler-only backing alias for nested aggregate receiver locations.
+    ProjectField {
+        dst: Register,
+        base: Register,
+        field: u32,
+    },
+    StoreField {
+        base: Register,
+        field: u32,
+        value: Register,
+    },
+    /// Move a value into a fresh root location cell.
+    PlaceNew {
+        dst: Register,
+        src: Register,
+    },
+    /// Copy the current value out of a location.
+    LoadPlace {
+        dst: Register,
+        place: Register,
+    },
+    /// Replace the current value stored in a location.
+    StorePlace {
+        place: Register,
+        src: Register,
+    },
+    /// Resolve a struct field dynamically through a location handle.
+    PlaceField {
+        dst: Register,
+        base: Register,
+        field: u32,
+    },
+    /// Resolve a collection element dynamically through a location handle.
+    PlaceIndex {
+        dst: Register,
+        base: Register,
+        index: Register,
+    },
+    /// Compiler-only backing alias; ordinary Index still copies aggregate values.
+    ProjectIndex {
+        dst: Register,
+        base: Register,
+        index: Register,
+    },
     /// Effect marker: a fallible function stays on the managed VM ABI.
     Throws,
     Panic {
@@ -96,6 +216,13 @@ pub enum Op {
         dst: Register,
         key: Register,
         resource: bool,
+    },
+    /// Direct typed standard helper, using the VM managed/Error cleanup ABI.
+    /// Callback helpers are rejected until a real callable ABI is available.
+    HostCall {
+        dst: Register,
+        call: crate::stdlib::HostCall,
+        args: Vec<Register>,
     },
     /// Paired lexical region; owners are released only after its defers.
     ScopeEnter {

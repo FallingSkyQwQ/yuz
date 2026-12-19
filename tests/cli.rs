@@ -270,16 +270,16 @@ fn compiler_smoke_runs_as_source_and_verified_package_without_ast_fallback() {
 }
 
 #[test]
-fn unsigned_context_from_an_unsupported_receiver_is_not_an_invalid_program() {
+fn unsigned_context_with_temporary_method_receiver_runs_in_bytecode() {
     let d = dir();
     std::fs::write(d.join("main.yuz"),"struct S{func value() uint64{return 1;}}func main(){std.io.println(18446744073709551615>S{}.value());}").unwrap();
     let output = tool(&d, &["run", "main.yuz", "--stats"]);
     ok(&output);
     assert_eq!(output.stdout, b"true\n");
     let stats: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
-    assert_eq!(stats["reference_fallback"], true);
-    assert_eq!(stats["engine"], "reference");
+    assert_eq!(stats["reference_fallback"], false);
+    assert_eq!(stats["engine"], "vm");
     let forced = tool(&d, &["run", "main.yuz", "--engine", "vm"]);
-    assert!(!forced.status.success());
-    assert!(String::from_utf8_lossy(&forced.stderr).contains("unsupported VM expression"));
+    ok(&forced);
+    assert_eq!(forced.stdout, b"true\n");
 }

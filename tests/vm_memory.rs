@@ -1,6 +1,7 @@
+mod support;
 use yuz::ast::{BinaryOp, Diagnostic, Span};
 use yuz::vm::{
-    execute::{self, MemoryStats, NativeDispatcher, Options, Value},
+    execute::{self, MemoryStats, NativeDispatcher, Value},
     ir::*,
 };
 
@@ -48,7 +49,7 @@ fn text(dst: Register, value: String) -> Op {
     }
 }
 fn run(m: &Module, stats: &MemoryStats) -> execute::Execution {
-    execute::execute_with_memory_stats(m, &Options::default(), stats).unwrap()
+    execute::execute_with_memory_stats(m, &support::bounded_options(), stats).unwrap()
 }
 
 #[test]
@@ -177,7 +178,7 @@ fn aliases_array_value_copies_and_returned_values_keep_exact_owners() {
         let mut observer = Observe(stats.clone());
         let result = execute::execute_with_native_and_memory_stats(
             &m,
-            &Options::default(),
+            &support::bounded_options(),
             &mut observer,
             &stats,
         )
@@ -325,7 +326,7 @@ fn live_cap_rejects_without_charging_failure_and_releases_partial_execution() {
     };
     let error = execute::execute_with_native_and_memory_stats(
         &m,
-        &Options::default(),
+        &support::bounded_options(),
         &mut observer,
         &stats,
     )
@@ -333,7 +334,7 @@ fn live_cap_rejects_without_charging_failure_and_releases_partial_execution() {
     assert!(
         error
             .message
-            .contains("live heap allocation exceeds 64 MiB"),
+            .contains("live heap allocation exceeds configured limit 67108864"),
         "{error}"
     );
     assert_eq!(observer.calls, 7);
@@ -432,7 +433,7 @@ fn nullable_reference_temporaries_and_lexical_bindings_release_before_next_call(
     let mut hook = Observe(stats.clone());
     yuz::vm::execute::execute_with_native_and_memory_stats(
         &module,
-        &Options::default(),
+        &support::bounded_options(),
         &mut hook,
         &stats,
     )
@@ -503,7 +504,7 @@ fn nullable_pop_get_old_backing_and_array_copies_release_on_every_diagnostic_sta
         };
         let error = execute::execute_with_native_and_memory_stats(
             &module,
-            &Options::default(),
+            &support::bounded_options(),
             &mut native,
             &stats,
         )
@@ -532,9 +533,12 @@ fn nullable_live_heap_failure_and_checked_unwrap_refund_all_receipts() {
     );
     let bytecode = nullable_module(&source);
     let stats = MemoryStats::default();
-    let error =
-        execute::execute_with_memory_stats(&bytecode, &Options::default(), &stats).unwrap_err();
-    assert!(error.message.contains("64 MiB"), "{error}");
+    let error = execute::execute_with_memory_stats(&bytecode, &support::bounded_options(), &stats)
+        .unwrap_err();
+    assert!(
+        error.message.contains("configured limit 67108864"),
+        "{error}"
+    );
     assert_eq!((stats.live_bytes(), stats.live_allocations()), (0, 0));
     let m = module(function(
         vec![
@@ -554,7 +558,7 @@ fn nullable_live_heap_failure_and_checked_unwrap_refund_all_receipts() {
     ));
     let stats = MemoryStats::default();
     assert!(
-        execute::execute_with_memory_stats(&m, &Options::default(), &stats)
+        execute::execute_with_memory_stats(&m, &support::bounded_options(), &stats)
             .unwrap_err()
             .message
             .contains("checked unwrap")

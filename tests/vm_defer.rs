@@ -1,3 +1,4 @@
+mod support;
 use yuz::ast::Diagnostic;
 use yuz::vm::{
     execute::{self, MemoryStats, NativeDispatcher, Options, Value},
@@ -204,7 +205,7 @@ fn call_depth_failure_runs_cleanup_and_releases_every_owner() {
     let error = execute::execute_with_native_and_memory_stats(
         &m,
         &Options {
-            call_depth_limit: 4,
+            call_depth_limit: Some(4),
             ..Default::default()
         },
         &mut observer,
@@ -330,9 +331,7 @@ fn malformed_control_registers_spans_targets_text_reject_before_effects() {
                 }
             }
             7 => {
-                f.code.last_mut().unwrap().op = Op::Trap {
-                    message: "x".repeat(16 * 1024 * 1024 + 1),
-                };
+                f.code.last_mut().unwrap().span = yuz::ast::Span::new(2, 1);
             }
             _ => {
                 if let Op::Defer { captures, .. } = &mut f
@@ -460,7 +459,7 @@ fn structured_verification_and_dynamic_defer_registration_are_bounded() {
     verify::verify(&m).unwrap();
     let stats = MemoryStats::default();
     let diagnostic =
-        execute::execute_with_memory_stats(&m, &Options::default(), &stats).unwrap_err();
+        execute::execute_with_memory_stats(&m, &support::bounded_options(), &stats).unwrap_err();
     assert!(diagnostic.message.contains("control record"));
     assert_eq!((stats.live_bytes(), stats.live_allocations()), (0, 0));
 }

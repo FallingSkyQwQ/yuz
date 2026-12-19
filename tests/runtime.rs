@@ -32,7 +32,9 @@ fn public_entrypoints_and_new_function_ast() {
             return_type: Type::named("int32"),
             throws: false,
             body: vec![Stmt {
+                id: Default::default(),
                 kind: StmtKind::Return(Some(Expr {
+                    id: Default::default(),
                     kind: ExprKind::Int(42),
                     span,
                 })),

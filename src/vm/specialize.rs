@@ -14,6 +14,7 @@ pub(super) fn ty(value: &Type, bindings: &BTreeMap<String, Type>) -> Type {
         Type::Array(t, n) => Type::Array(Box::new(ty(t, bindings)), *n),
         Type::Slice(t) => Type::Slice(Box::new(ty(t, bindings))),
         Type::Nullable(t) => Type::Nullable(Box::new(ty(t, bindings))),
+        Type::Function(f) => Type::Function(f.map_types(|t| ty(t, bindings))),
         other => other.clone(),
     }
 }

@@ -2,11 +2,41 @@
 //! Unsupported is safe for fallback; Invalid identifies malformed compiler state.
 use super::ir::{self, Builtin, Constant, Instruction, LowerError, Op, Register, ValueType};
 use crate::ast::{self, BinaryOp, Expr, ExprKind, Span, Stmt, StmtKind, Type, UnaryOp};
+use crate::hir::{BindingId, BindingMode, Resolution, SymbolId};
 use std::collections::{BTreeMap, BTreeSet};
 type Result<T> = std::result::Result<T, LowerError>;
 
 pub fn lower(program: &ast::Program, entry: &str) -> Result<ir::Module> {
+    let checked = crate::check::checked(program.clone()).map_err(LowerError::Invalid)?;
+    lower_checked(&checked, entry)
+}
+/// Consume the checker's immutable semantic snapshot instead of checking again.
+pub fn lower_checked(checked: &crate::hir::CheckedProgram, entry: &str) -> Result<ir::Module> {
+    lower_inner(checked.program(), checked.semantics(), true, entry)
+}
+/// Low-level compiler regression hook for trusted AST fixtures that deliberately
+/// bypass conservative frontend flow checks. Never used by CLI/package execution.
+#[doc(hidden)]
+pub fn lower_unchecked(program: &ast::Program, entry: &str) -> Result<ir::Module> {
+    let mut program = program.clone();
+    crate::hir::identify(&mut program).map_err(LowerError::Invalid)?;
+    let semantics =
+        crate::hir::SemanticModel::declarations(&program).map_err(LowerError::Invalid)?;
+    lower_inner(&program, &semantics, false, entry)
+}
+fn lower_inner(
+    program: &ast::Program,
+    semantics: &crate::hir::SemanticModel,
+    checked: bool,
+    entry: &str,
+) -> Result<ir::Module> {
     let mut cx = Context {
+        semantics,
+        checked,
+        active_symbol: None,
+        instance_symbols: Vec::new(),
+        active_bindings: BTreeMap::new(),
+        instance_bindings: Vec::new(),
         declarations: BTreeMap::new(),
         unsupported_names: BTreeSet::new(),
         aliases: BTreeMap::new(),
@@ -17,7 +47,7 @@ pub fn lower(program: &ast::Program, entry: &str) -> Result<ir::Module> {
     for item in &program.items {
         match item {
             ast::Item::Function(f) => {
-                if cx.declarations.insert(f.name.clone(), f).is_some() {
+                if cx.declarations.insert(f.name.clone(), f.clone()).is_some() {
                     return Err(LowerError::invalid(
                         format!("duplicate function `{}`", f.name),
                         f.span,
@@ -46,7 +76,20 @@ pub fn lower(program: &ast::Program, entry: &str) -> Result<ir::Module> {
             ast::Item::Interface(i) => {
                 cx.unsupported_names.insert(i.name.clone());
             }
-            ast::Item::Impl(_) => {} // Unreachable declarations do not disqualify a module.
+            ast::Item::Impl(owner) => {
+                let Type::Named(name, _) = &owner.target else {
+                    continue;
+                };
+                for source in &owner.methods {
+                    let mut method = source.clone();
+                    method.name = format!("{name}::{}", source.name);
+                    method.generics.splice(0..0, owner.generics.clone());
+                    if method.params.first().is_some_and(|p| p.name == "this") {
+                        method.params[0].ty = owner.target.clone();
+                    }
+                    cx.declarations.insert(method.name.clone(), method);
+                }
+            }
         }
     }
     let entry_id = cx.function(entry, Span::default())?;
@@ -61,6 +104,8 @@ pub fn lower(program: &ast::Program, entry: &str) -> Result<ir::Module> {
         let id = functions.len();
         let source = cx.pending[id].clone();
         let signature = cx.signatures[id].clone();
+        cx.active_bindings = cx.instance_bindings[id].clone();
+        cx.active_symbol = Some(cx.instance_symbols[id]);
         functions.push(Builder::new(&mut cx, &source, signature)?.build(&source)?);
     }
     let mut module = ir::Module {
@@ -73,14 +118,21 @@ pub fn lower(program: &ast::Program, entry: &str) -> Result<ir::Module> {
 }
 #[derive(Clone)]
 struct Signature {
+    receiver: bool,
     params: Vec<ValueType>,
     ret: ValueType,
 }
 struct Context<'a> {
-    declarations: BTreeMap<String, &'a ast::Function>,
+    checked: bool,
+    active_symbol: Option<SymbolId>,
+    instance_symbols: Vec<SymbolId>,
+    semantics: &'a crate::hir::SemanticModel,
+    active_bindings: BTreeMap<String, Type>,
+    instance_bindings: Vec<BTreeMap<String, Type>>,
+    declarations: BTreeMap<String, ast::Function>,
     unsupported_names: BTreeSet<String>,
     aliases: BTreeMap<String, Vec<String>>,
-    ids: BTreeMap<String, ir::FunctionId>,
+    ids: BTreeMap<(crate::hir::SymbolId, Vec<Type>), ir::FunctionId>,
     pending: Vec<ast::Function>,
     signatures: Vec<Signature>,
 }
@@ -99,12 +151,10 @@ impl<'a> Context<'a> {
         } else {
             format!("{name}${bindings:?}")
         };
-        if let Some(id) = self.ids.get(&key) {
-            return Ok(*id);
-        }
-        let declaration = *self
+        let declaration = self
             .declarations
             .get(name)
+            .cloned()
             .ok_or_else(|| LowerError::invalid(format!("unknown function `{name}`"), span))?;
         if declaration
             .generics
@@ -116,27 +166,183 @@ impl<'a> Context<'a> {
                 declaration.span,
             ));
         }
-        if self.pending.len() >= 4096 {
-            return Err(LowerError::invalid("too many function instances", span));
+        let symbol = self
+            .semantics
+            .symbol(name)
+            .ok_or_else(|| LowerError::invalid("function has no checked symbol", span))?;
+        let identity = (
+            symbol,
+            declaration
+                .generics
+                .iter()
+                .map(|g| bindings[&g.name].clone())
+                .collect(),
+        );
+        if let Some(id) = self.ids.get(&identity) {
+            return Ok(*id);
         }
-        let mut f = super::specialize::function(declaration, bindings);
+        let method = self.semantics.methods.get(&symbol);
+        let receiver = method.is_some_and(|m| m.receiver);
+        let mut specialized = bindings.clone();
+        if let Some(method) = method {
+            specialized.insert(
+                "Self".into(),
+                super::specialize::ty(&method.target, bindings),
+            );
+        }
+        let mut f = super::specialize::function(&declaration, &specialized);
         f.name = key.clone();
         let mut params = Vec::new();
-        for p in &f.params {
-            if p.mutable {
-                return Err(LowerError::unsupported(
-                    "mut parameters are not supported by bytecode",
-                    p.span,
-                ));
+        for (index, p) in f.params.iter().enumerate() {
+            let ty = self.value_type(&p.ty, p.span)?;
+            if (receiver && index == 0) || p.mutable {
+                params.push(ValueType::Place(Box::new(ty)));
+            } else {
+                params.push(ty);
             }
-            params.push(value_type(&p.ty, p.span)?);
         }
-        let ret = value_type(&f.return_type, f.span)?;
-        let id = self.pending.len() as ir::FunctionId;
-        self.ids.insert(key, id);
+        let ret = self.value_type(&f.return_type, f.span)?;
+        let id = ir::FunctionId::try_from(self.pending.len())
+            .map_err(|_| LowerError::invalid("function ID overflow", span))?;
+        self.ids.insert(identity, id);
+        self.instance_symbols.push(symbol);
+        self.instance_bindings.push(specialized);
         self.pending.push(f);
-        self.signatures.push(Signature { params, ret });
+        self.signatures.push(Signature {
+            receiver,
+            params,
+            ret,
+        });
         Ok(id)
+    }
+    fn value_type(&self, ty: &Type, span: Span) -> Result<ValueType> {
+        self.convert_type(ty, span, 0, &mut BTreeSet::new())
+    }
+    fn convert_type(
+        &self,
+        ty: &Type,
+        span: Span,
+        depth: usize,
+        path: &mut BTreeSet<Type>,
+    ) -> Result<ValueType> {
+        // Reuse the existing verifier's host-recursive type safety boundary.
+        if depth > super::verify::MAX_TYPE_DEPTH {
+            return Err(LowerError::unsupported(
+                "VM structural type safety depth exceeded",
+                span,
+            ));
+        }
+        Ok(match ty {
+            Type::Nullable(t) => {
+                ValueType::Nullable(Box::new(self.convert_type(t, span, depth + 1, path)?))
+            }
+            Type::Slice(t) => ValueType::Slice {
+                element: Box::new(self.convert_type(t, span, depth + 1, path)?),
+            },
+            Type::Array(t, len) => ValueType::Array {
+                element: Box::new(self.convert_type(t, span, depth + 1, path)?),
+                len: *len,
+            },
+            Type::Named(n, args) if n == "List" && args.len() == 1 => ValueType::List {
+                element: Box::new(self.convert_type(&args[0], span, depth + 1, path)?),
+            },
+            Type::Named(n, args) if value_type(ty, span).is_err() => {
+                let symbol = self
+                    .semantics
+                    .type_symbol(n)
+                    .ok_or_else(|| LowerError::unsupported("type has no VM layout", span))?;
+                let structure = self.semantics.structs.get(&symbol);
+                let enumeration = self.semantics.enums.get(&symbol);
+                let (name, generics) = if let Some(declaration) = structure {
+                    (&declaration.name, &declaration.generics)
+                } else if let Some(declaration) = enumeration {
+                    (&declaration.name, &declaration.generics)
+                } else {
+                    return Err(LowerError::unsupported(
+                        "type has no aggregate VM layout",
+                        span,
+                    ));
+                };
+                if args.len() != generics.len() {
+                    return Err(LowerError::invalid(
+                        "checked aggregate type argument count mismatch",
+                        span,
+                    ));
+                }
+                if !path.insert(ty.clone()) {
+                    return Err(LowerError::unsupported(
+                        "recursive aggregate layouts require an indirect layout table",
+                        span,
+                    ));
+                }
+                let arguments = args
+                    .iter()
+                    .map(|arg| self.convert_type(arg, span, depth + 1, path))
+                    .collect::<Result<Vec<_>>>()?;
+                let mut bindings: BTreeMap<_, _> = generics
+                    .iter()
+                    .cloned()
+                    .zip(arguments.iter().map(source_type))
+                    .collect();
+                bindings.insert("Self".into(), ty.clone());
+                let result = if let Some(declaration) = structure {
+                    let fields = declaration
+                        .fields
+                        .iter()
+                        .map(|field| {
+                            Ok(ir::StructField {
+                                name: field.name.clone(),
+                                ty: self.convert_type(
+                                    &super::specialize::ty(&field.ty, &bindings),
+                                    span,
+                                    depth + 1,
+                                    path,
+                                )?,
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    ValueType::Struct {
+                        symbol: symbol.0,
+                        name: name.clone(),
+                        arguments,
+                        fields,
+                    }
+                } else {
+                    let declaration = enumeration.expect("selected enum declaration");
+                    let variants = declaration
+                        .variants
+                        .iter()
+                        .map(|variant| {
+                            let payload = variant
+                                .payload
+                                .iter()
+                                .map(|ty| {
+                                    self.convert_type(
+                                        &super::specialize::ty(ty, &bindings),
+                                        span,
+                                        depth + 1,
+                                        path,
+                                    )
+                                })
+                                .collect::<Result<Vec<_>>>()?;
+                            Ok(ir::EnumVariant {
+                                name: variant.name.clone(),
+                                payload,
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    ValueType::Enum {
+                        symbol: symbol.0,
+                        name: name.clone(),
+                        arguments,
+                        variants,
+                    }
+                };
+                path.remove(ty);
+                result
+            }
+            _ => value_type(ty, span)?,
+        })
     }
     fn canonical(&self, path: &[String]) -> String {
         let mut expanded = path.to_vec();
@@ -166,6 +372,13 @@ fn source_type(ty: &ValueType) -> Type {
         ValueType::List { element } => Type::Named("List".into(), vec![source_type(element)]),
         ValueType::Array { element, len } => Type::Array(Box::new(source_type(element)), *len),
         ValueType::Slice { element } => Type::Slice(Box::new(source_type(element))),
+        ValueType::Struct {
+            name, arguments, ..
+        }
+        | ValueType::Enum {
+            name, arguments, ..
+        } => Type::Named(name.clone(), arguments.iter().map(source_type).collect()),
+        ValueType::Place(inner) => source_type(inner),
     }
 }
 fn infer_instance(
@@ -294,11 +507,13 @@ fn value_type(ty: &Type, span: Span) -> Result<ValueType> {
 struct Local {
     reg: Register,
     mutable: bool,
+    place: bool,
 }
 #[derive(Default)]
 struct Scope {
     entry: Option<usize>,
     locals: BTreeMap<String, Local>,
+    by_id: BTreeMap<BindingId, Local>,
     // Includes hidden iterator snapshots as well as named bindings.
     owned: Vec<Register>,
 }
@@ -311,6 +526,7 @@ struct Loop {
 }
 struct Builder<'a, 'b> {
     structured: bool,
+    receiver: bool,
     cx: &'b mut Context<'a>,
     registers: Vec<ValueType>,
     code: Vec<Instruction>,
@@ -319,19 +535,317 @@ struct Builder<'a, 'b> {
     ret: ValueType,
     preserve: BTreeSet<Register>,
     refinements: Vec<BTreeMap<Register, ValueType>>,
+    entry_wraps: Vec<(Register, Register, Span)>,
+    place_bindings: BTreeSet<BindingId>,
+    place_names: BTreeSet<String>,
+}
+fn ast_root_name(e: &Expr) -> Option<&str> {
+    match &e.kind {
+        ExprKind::Path(path) if path.len() == 1 => Some(&path[0]),
+        ExprKind::Field { base, .. }
+        | ExprKind::SafeField { base, .. }
+        | ExprKind::Index { base, .. } => ast_root_name(base),
+        _ => None,
+    }
+}
+fn checked_root_binding(e: &Expr, semantics: &crate::hir::SemanticModel) -> Option<BindingId> {
+    if let Some(root) = semantics
+        .expressions
+        .get(&e.id)
+        .and_then(|checked| checked.place.as_ref())
+        .map(|place| place.root)
+    {
+        return Some(root);
+    }
+    match &e.kind {
+        ExprKind::Path(_) => match semantics
+            .expressions
+            .get(&e.id)
+            .and_then(|checked| checked.resolution.as_ref())
+        {
+            Some(Resolution::Binding(id)) => Some(*id),
+            _ => None,
+        },
+        ExprKind::Field { base, .. }
+        | ExprKind::SafeField { base, .. }
+        | ExprKind::Index { base, .. } => checked_root_binding(base, semantics),
+        _ => None,
+    }
+}
+fn record_place_root(
+    e: &Expr,
+    semantics: &crate::hir::SemanticModel,
+    checked: bool,
+    ids: &mut BTreeSet<BindingId>,
+    names: &mut BTreeSet<String>,
+) {
+    if checked {
+        if let Some(root) = checked_root_binding(e, semantics) {
+            ids.insert(root);
+        }
+    } else if let Some(name) = ast_root_name(e) {
+        names.insert(name.to_owned());
+    }
+}
+fn scan_place_expr(
+    e: &Expr,
+    semantics: &crate::hir::SemanticModel,
+    checked: bool,
+    ids: &mut BTreeSet<BindingId>,
+    names: &mut BTreeSet<String>,
+) {
+    match &e.kind {
+        ExprKind::Call { callee, args, .. } => {
+            if !checked
+                && let ExprKind::Field { base, .. } = &callee.kind
+                && let Some(name) = ast_root_name(base)
+            {
+                names.insert(name.to_owned());
+            }
+            for argument in args {
+                if argument.mutable {
+                    record_place_root(&argument.value, semantics, checked, ids, names);
+                }
+                scan_place_expr(&argument.value, semantics, checked, ids, names);
+            }
+            scan_place_expr(callee, semantics, checked, ids, names);
+        }
+        ExprKind::Field { base, .. } | ExprKind::SafeField { base, .. } => {
+            scan_place_expr(base, semantics, checked, ids, names);
+        }
+        ExprKind::Index { base, index } => {
+            scan_place_expr(base, semantics, checked, ids, names);
+            scan_place_expr(index, semantics, checked, ids, names);
+        }
+        ExprKind::Array(values) | ExprKind::Vec(values) => {
+            for value in values {
+                scan_place_expr(value, semantics, checked, ids, names);
+            }
+        }
+        ExprKind::Struct { fields, .. } => {
+            for (_, value) in fields {
+                scan_place_expr(value, semantics, checked, ids, names);
+            }
+        }
+        ExprKind::Unary { expr, .. } | ExprKind::Try(expr) | ExprKind::Cast { expr, .. } => {
+            scan_place_expr(expr, semantics, checked, ids, names);
+        }
+        ExprKind::Binary { left, right, .. } | ExprKind::Coalesce { left, right } => {
+            scan_place_expr(left, semantics, checked, ids, names);
+            scan_place_expr(right, semantics, checked, ids, names);
+        }
+        ExprKind::Range { start, end, .. } => {
+            for value in start.iter().chain(end) {
+                scan_place_expr(value, semantics, checked, ids, names);
+            }
+        }
+        ExprKind::Closure { body, .. } | ExprKind::Spawn(body) => {
+            for stmt in body {
+                scan_place_stmt(stmt, semantics, checked, ids, names);
+            }
+        }
+        _ => {}
+    }
+}
+fn scan_place_stmt(
+    s: &Stmt,
+    semantics: &crate::hir::SemanticModel,
+    checked: bool,
+    ids: &mut BTreeSet<BindingId>,
+    names: &mut BTreeSet<String>,
+) {
+    match &s.kind {
+        StmtKind::Let { value, .. } => {
+            scan_place_expr(value, semantics, checked, ids, names);
+        }
+        StmtKind::Assign { target, value, .. } => {
+            if matches!(target.kind, ExprKind::Field { .. } | ExprKind::Index { .. }) {
+                record_place_root(target, semantics, checked, ids, names);
+            }
+            scan_place_expr(target, semantics, checked, ids, names);
+            scan_place_expr(value, semantics, checked, ids, names);
+        }
+        StmtKind::Expr(e) | StmtKind::Throw(e) => {
+            scan_place_expr(e, semantics, checked, ids, names);
+        }
+        StmtKind::Return(Some(e)) => {
+            scan_place_expr(e, semantics, checked, ids, names);
+        }
+        StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => {}
+        StmtKind::TryCatch {
+            body, catch_body, ..
+        } => {
+            for stmt in body.iter().chain(catch_body) {
+                scan_place_stmt(stmt, semantics, checked, ids, names);
+            }
+        }
+        StmtKind::If {
+            condition,
+            then_body,
+            else_body,
+        } => {
+            scan_place_expr(condition, semantics, checked, ids, names);
+            for stmt in then_body.iter().chain(else_body) {
+                scan_place_stmt(stmt, semantics, checked, ids, names);
+            }
+        }
+        StmtKind::While { condition, body } => {
+            scan_place_expr(condition, semantics, checked, ids, names);
+            for stmt in body {
+                scan_place_stmt(stmt, semantics, checked, ids, names);
+            }
+        }
+        StmtKind::For { iterable, body, .. } => {
+            scan_place_expr(iterable, semantics, checked, ids, names);
+            for stmt in body {
+                scan_place_stmt(stmt, semantics, checked, ids, names);
+            }
+        }
+        StmtKind::CFor {
+            init,
+            condition,
+            step,
+            body,
+        } => {
+            if let Some(init) = init {
+                scan_place_stmt(init, semantics, checked, ids, names);
+            }
+            if let Some(condition) = condition {
+                scan_place_expr(condition, semantics, checked, ids, names);
+            }
+            if let Some(step) = step {
+                scan_place_stmt(step, semantics, checked, ids, names);
+            }
+            for stmt in body {
+                scan_place_stmt(stmt, semantics, checked, ids, names);
+            }
+        }
+        StmtKind::Loop(body)
+        | StmtKind::Block(body)
+        | StmtKind::Scope(body)
+        | StmtKind::Defer(body) => {
+            for stmt in body {
+                scan_place_stmt(stmt, semantics, checked, ids, names);
+            }
+        }
+        StmtKind::Match { value, arms } => {
+            scan_place_expr(value, semantics, checked, ids, names);
+            for arm in arms {
+                for stmt in &arm.body {
+                    scan_place_stmt(stmt, semantics, checked, ids, names);
+                }
+            }
+        }
+    }
+}
+fn analyze_place_targets(
+    semantics: &crate::hir::SemanticModel,
+    f: &ast::Function,
+    checked: bool,
+    receiver: bool,
+    checked_params: Option<&[BindingId]>,
+) -> (BTreeSet<BindingId>, BTreeSet<String>) {
+    let mut ids = BTreeSet::new();
+    let mut names = BTreeSet::new();
+    if checked {
+        if let Some(params) = checked_params {
+            for &id in params {
+                if semantics
+                    .bindings
+                    .get(id.0 as usize)
+                    .is_some_and(|binding| binding.mode != BindingMode::Value)
+                {
+                    ids.insert(id);
+                }
+            }
+        }
+        for call in semantics.method_calls.values() {
+            if let Some(node) = call.receiver
+                && let Some(root) = semantics
+                    .expressions
+                    .get(&node)
+                    .and_then(|checked| checked.place.as_ref())
+                    .map(|place| place.root)
+            {
+                ids.insert(root);
+            }
+        }
+    }
+    for (index, p) in f.params.iter().enumerate() {
+        if p.mutable || (receiver && index == 0) {
+            if !checked {
+                names.insert(p.name.clone());
+            } else if let Some(params) = checked_params {
+                ids.insert(params[index]);
+            }
+        }
+    }
+    for stmt in &f.body {
+        scan_place_stmt(stmt, semantics, checked, &mut ids, &mut names);
+    }
+    (ids, names)
 }
 impl<'a, 'b> Builder<'a, 'b> {
     fn new(cx: &'b mut Context<'a>, f: &ast::Function, sig: Signature) -> Result<Self> {
         let mut scope = BTreeMap::new();
+        let mut by_id = BTreeMap::new();
+        let checked_params: Option<Vec<BindingId>> = if cx.checked {
+            let symbol = cx
+                .active_symbol
+                .ok_or_else(|| LowerError::invalid("missing active function symbol", f.span))?;
+            let function = cx.semantics.functions.get(&symbol).ok_or_else(|| {
+                LowerError::invalid("missing checked function parameters", f.span)
+            })?;
+            if function.params.len() != f.params.len() {
+                return Err(LowerError::invalid(
+                    "checked parameter count mismatch",
+                    f.span,
+                ));
+            }
+            Some(function.params.clone())
+        } else {
+            None
+        };
+        let checked_mutables: Vec<bool> = checked_params
+            .as_ref()
+            .map(|params| {
+                params
+                    .iter()
+                    .map(|id| cx.semantics.bindings[id.0 as usize].mutable)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let (place_bindings, place_names) = analyze_place_targets(
+            cx.semantics,
+            f,
+            cx.checked,
+            sig.receiver,
+            checked_params.as_deref(),
+        );
+        let mut param_place = Vec::with_capacity(f.params.len());
         for (i, p) in f.params.iter().enumerate() {
+            let reg = i as Register;
+            let place = matches!(sig.params.get(i), Some(ValueType::Place(_)));
+            param_place.push(place);
+            if let Some(params) = &checked_params {
+                by_id.insert(
+                    params[i],
+                    Local {
+                        reg,
+                        mutable: checked_mutables[i],
+                        place,
+                    },
+                );
+            }
             if scope
                 .insert(
                     p.name.clone(),
                     Local {
-                        reg: i as Register,
+                        reg,
                         // Ordinary parameters may reassign their own value.
                         // Parameter.mutable describes ref mode, not this local.
-                        mutable: true,
+                        mutable: p.name != "this",
+                        place,
                     },
                 )
                 .is_some()
@@ -339,8 +853,9 @@ impl<'a, 'b> Builder<'a, 'b> {
                 return Err(LowerError::invalid("duplicate parameter", p.span));
             }
         }
-        Ok(Self {
+        let mut builder = Self {
             structured: f.throws || control_body(&f.body),
+            receiver: sig.receiver,
             cx,
             registers: sig.params,
             code: Vec::new(),
@@ -348,16 +863,59 @@ impl<'a, 'b> Builder<'a, 'b> {
                 entry: None,
                 owned: scope.values().map(|local| local.reg).collect(),
                 locals: scope,
+                by_id,
             }],
             loops: Vec::new(),
             ret: sig.ret,
             refinements: Vec::new(),
             preserve: (0..f.params.len() as Register).collect(),
-        })
+            entry_wraps: Vec::new(),
+            place_bindings,
+            place_names,
+        };
+        // Ordinary value parameters that are addressed get a fresh root cell at
+        // entry; the parameter slot itself keeps its original by-value ABI.
+        for (i, p) in f.params.iter().enumerate() {
+            if param_place[i] {
+                continue;
+            }
+            let identity = checked_params.as_ref().map(|params| params[i]);
+            if !builder.addressed(identity, &p.name) {
+                continue;
+            }
+            let reg = i as Register;
+            let ty = builder.ty(reg).clone();
+            let place_reg = builder.alloc(ValueType::Place(Box::new(ty)), p.span)?;
+            if let Some(local) = builder.scopes[0].locals.get_mut(&p.name) {
+                local.reg = place_reg;
+                local.place = true;
+            }
+            if let Some(id) = identity
+                && let Some(local) = builder.scopes[0].by_id.get_mut(&id)
+            {
+                local.reg = place_reg;
+                local.place = true;
+            }
+            builder.preserve.insert(place_reg);
+            builder.entry_wraps.push((place_reg, reg, p.span));
+        }
+        let owned: Vec<Register> = builder.scopes[0]
+            .locals
+            .values()
+            .map(|local| local.reg)
+            .collect();
+        builder.scopes[0].owned = owned;
+        Ok(builder)
     }
     fn build(mut self, f: &ast::Function) -> Result<ir::Function> {
         if f.throws {
             self.emit(Op::Throws, f.span);
+        }
+        if self.receiver {
+            self.emit(Op::Method, f.span);
+        }
+        for (dst, src, span) in std::mem::take(&mut self.entry_wraps) {
+            self.emit(Op::PlaceNew { dst, src }, span);
         }
         let falls = self.block(&f.body, true)?;
         if self.ret == ValueType::Unit {
@@ -384,7 +942,10 @@ impl<'a, 'b> Builder<'a, 'b> {
             params: self.registers[..f.params.len()]
                 .iter()
                 .cloned()
-                .map(|ty| ir::Parameter { ty, mutable: false })
+                .map(|ty| {
+                    let mutable = matches!(ty, ValueType::Place(_));
+                    ir::Parameter { ty, mutable }
+                })
                 .collect(),
             return_type: self.ret,
             registers: self.registers,
@@ -464,7 +1025,75 @@ impl<'a, 'b> Builder<'a, 'b> {
             .find_map(|scope| scope.locals.get(name))
             .cloned()
     }
-    fn bind(&mut self, name: &str, reg: Register, mutable: bool, span: Span) -> Result<()> {
+    fn lookup_expr(&self, e: &Expr) -> Result<Option<Local>> {
+        // Call resolution may name a callable binding, but its returned value
+        // is not that binding's cell. Only source paths read local storage.
+        if !matches!(e.kind, ExprKind::Path(_)) {
+            return Ok(None);
+        }
+        if let Some(Resolution::Binding(id)) = self
+            .cx
+            .semantics
+            .expressions
+            .get(&e.id)
+            .and_then(|e| e.resolution.as_ref())
+        {
+            return self
+                .scopes
+                .iter()
+                .rev()
+                .find_map(|s| s.by_id.get(id))
+                .cloned()
+                .map(Some)
+                .ok_or_else(|| {
+                    LowerError::invalid(
+                        "checked binding is not in the active lexical scope",
+                        e.span,
+                    )
+                });
+        }
+        if !self.cx.checked
+            && let ExprKind::Path(path) = &e.kind
+            && let [name] = path.as_slice()
+        {
+            return Ok(self.lookup(name));
+        }
+        Ok(None)
+    }
+    fn statement_binding(&self, node: ast::NodeId, span: Span) -> Result<Option<BindingId>> {
+        if !self.cx.checked {
+            return Ok(None);
+        }
+        let ids = self
+            .cx
+            .semantics
+            .statement_bindings
+            .get(&node)
+            .ok_or_else(|| LowerError::invalid("statement has no checked binding", span))?;
+        if ids.len() != 1 {
+            return Err(LowerError::invalid(
+                "statement binding count mismatch",
+                span,
+            ));
+        }
+        Ok(Some(ids[0]))
+    }
+    fn addressed(&self, identity: Option<BindingId>, name: &str) -> bool {
+        if self.cx.checked {
+            identity.is_some_and(|id| self.place_bindings.contains(&id))
+        } else {
+            self.place_names.contains(name)
+        }
+    }
+    fn bind(
+        &mut self,
+        name: &str,
+        reg: Register,
+        mutable: bool,
+        identity: Option<BindingId>,
+        place: bool,
+        span: Span,
+    ) -> Result<()> {
         if self
             .scopes
             .last()
@@ -484,10 +1113,66 @@ impl<'a, 'b> Builder<'a, 'b> {
             scope.owned.retain(|&r| r != reg);
         }
         let scope = self.scopes.last_mut().expect("function scope");
-        scope.locals.insert(name.to_owned(), Local { reg, mutable });
+        if let Some(id) = identity {
+            if scope
+                .by_id
+                .insert(
+                    id,
+                    Local {
+                        reg,
+                        mutable,
+                        place,
+                    },
+                )
+                .is_some()
+            {
+                return Err(LowerError::invalid(
+                    "duplicate checked binding identity",
+                    span,
+                ));
+            }
+        }
+        scope.locals.insert(
+            name.to_owned(),
+            Local {
+                reg,
+                mutable,
+                place,
+            },
+        );
         scope.owned.push(reg);
         self.preserve.insert(reg);
         Ok(())
+    }
+    // Bind a freshly materialized value. Addressed bindings own a root location
+    // cell instead of storing their value directly in the binding register.
+    fn bind_value(
+        &mut self,
+        name: &str,
+        value: Register,
+        mutable: bool,
+        identity: Option<BindingId>,
+        span: Span,
+    ) -> Result<()> {
+        if !self.addressed(identity, name) {
+            return self.bind(name, value, mutable, identity, false, span);
+        }
+        let ty = self.ty(value).clone();
+        if matches!(ty, ValueType::Place(_)) {
+            return Err(LowerError::invalid(
+                "binding value cannot already be a location",
+                span,
+            ));
+        }
+        let place = self.alloc(ValueType::Place(Box::new(ty)), span)?;
+        self.emit(
+            Op::PlaceNew {
+                dst: place,
+                src: value,
+            },
+            span,
+        );
+        self.bind(name, place, mutable, identity, true, span)
     }
     fn coerce(
         &mut self,
@@ -516,6 +1201,24 @@ impl<'a, 'b> Builder<'a, 'b> {
             let dst = self.alloc(expected.clone(), span)?;
             self.emit(Op::Cast { dst, src }, span);
             return Ok(dst);
+        }
+        if let (ValueType::Nullable(source), ValueType::Nullable(target)) = (self.ty(src), expected)
+            && let (
+                ValueType::Array { element: a, .. } | ValueType::List { element: a },
+                ValueType::Slice { element: b },
+            ) = (source.as_ref(), target.as_ref())
+            && a == b
+        {
+            return Err(LowerError::unsupported(
+                "nullable collection-to-View conversion needs a lifted storage projection",
+                span,
+            ));
+        }
+        if matches!(self.ty(src), ValueType::Struct { .. }) && *expected == ValueType::Error {
+            return Err(LowerError::unsupported(
+                "custom Error dispatch requires the managed Error ABI",
+                span,
+            ));
         }
         Err(LowerError::invalid(
             format!(
@@ -574,12 +1277,24 @@ impl<'a, 'b> Builder<'a, 'b> {
         );
         Ok(dst)
     }
+    fn local_storage_type(&self, local: &Local) -> &ValueType {
+        let ty = self.ty(local.reg);
+        if local.place {
+            if let ValueType::Place(inner) = ty {
+                inner.as_ref()
+            } else {
+                ty
+            }
+        } else {
+            ty
+        }
+    }
     fn local_type(&self, local: &Local) -> &ValueType {
         self.refinements
             .iter()
             .rev()
             .find_map(|frame| frame.get(&local.reg))
-            .unwrap_or(self.ty(local.reg))
+            .unwrap_or_else(|| self.local_storage_type(local))
     }
     fn unwrap(&mut self, src: Register, span: Span) -> Result<Register> {
         let ValueType::Nullable(inner) = self.ty(src) else {
@@ -594,7 +1309,26 @@ impl<'a, 'b> Builder<'a, 'b> {
     }
     fn local_read(&mut self, local: &Local, snapshot: bool, span: Span) -> Result<Register> {
         let target = self.local_type(local).clone();
-        let mut reg = local.reg;
+        let mut reg = if local.place {
+            let ValueType::Place(inner) = self.ty(local.reg) else {
+                return Err(LowerError::invalid(
+                    "place local has a non-place register type",
+                    span,
+                ));
+            };
+            let inner = (**inner).clone();
+            let dst = self.alloc(inner, span)?;
+            self.emit(
+                Op::LoadPlace {
+                    dst,
+                    place: local.reg,
+                },
+                span,
+            );
+            dst
+        } else {
+            local.reg
+        };
         while *self.ty(reg) != target {
             let ValueType::Nullable(inner) = self.ty(reg) else {
                 return Err(LowerError::invalid("invalid local refinement", span));
@@ -627,9 +1361,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                     None
                 };
                 if let Some(value) = value
-                    && let ExprKind::Path(path) = &value.kind
-                    && let [name] = path.as_slice()
-                    && let Some(local) = self.lookup(name)
+                    && let Some(local) = self.lookup_expr(value).ok().flatten()
                     && let ValueType::Nullable(inner) = self.local_type(&local)
                 {
                     out.insert(local.reg, *inner.clone());
@@ -654,6 +1386,18 @@ impl<'a, 'b> Builder<'a, 'b> {
         )
     }
     fn operand_hint(&self, e: &Expr) -> Option<ValueType> {
+        if let Some(checked) = self.cx.semantics.expressions.get(&e.id)
+            && let Ok(ty) = self.cx.value_type(
+                &super::specialize::ty(&checked.ty, &self.cx.active_bindings),
+                e.span,
+            )
+        {
+            return Some(ty);
+        }
+
+        if self.cx.checked {
+            return None;
+        }
         match &e.kind {
             ExprKind::Vec(values) => Some(ValueType::List {
                 element: Box::new(self.collection_hint(values)?),
@@ -676,7 +1420,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             ExprKind::Path(path) if path.len() == 1 => self
                 .lookup(&path[0])
                 .map(|local| self.local_type(&local).clone()),
-            ExprKind::Cast { ty, .. } => value_type(ty, e.span).ok(),
+            ExprKind::Cast { ty, .. } => self.cx.value_type(ty, e.span).ok(),
             ExprKind::Unary { expr, .. } => self.operand_hint(expr),
             ExprKind::Binary { op, left, right } => {
                 if matches!(
@@ -732,7 +1476,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                         _ => {}
                     }
                 }
-                let path = self.call_path(callee)?;
+                let path = self.call_path(callee).ok()??;
                 let canonical = self.cx.canonical(&path);
                 if canonical == "Error" {
                     return Some(ValueType::Error);
@@ -741,7 +1485,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                     return Some(ValueType::String);
                 }
                 if path.len() == 1
-                    && let Ok(ty) = value_type(&Type::named(&path[0]), e.span)
+                    && let Ok(ty) = self.cx.value_type(&Type::named(&path[0]), e.span)
                     && ty.is_numeric()
                 {
                     return Some(ty);
@@ -758,7 +1502,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                     .zip(type_args)
                     .map(|(g, ty)| (g.name.clone(), ty.clone()))
                     .collect();
-                if let Ok(ty) = value_type(
+                if let Ok(ty) = self.cx.value_type(
                     &super::specialize::ty(&declaration.return_type, &bindings),
                     e.span,
                 ) {
@@ -769,17 +1513,46 @@ impl<'a, 'b> Builder<'a, 'b> {
                         infer_instance(&param.ty, &actual, &names, &mut bindings, e.span).ok()?;
                     }
                 }
-                value_type(
-                    &super::specialize::ty(&declaration.return_type, &bindings),
-                    e.span,
-                )
-                .ok()
+                self.cx
+                    .value_type(
+                        &super::specialize::ty(&declaration.return_type, &bindings),
+                        e.span,
+                    )
+                    .ok()
             }
             _ => None,
         }
     }
     fn expr(&mut self, e: &Expr, expected: Option<&ValueType>) -> Result<Register> {
         let span = e.span;
+        if let Some(Resolution::Variant { owner, tag }) = self
+            .cx
+            .semantics
+            .expressions
+            .get(&e.id)
+            .and_then(|e| e.resolution.clone())
+            && matches!(
+                e.kind,
+                ExprKind::Path(_) | ExprKind::Field { .. } | ExprKind::Call { .. }
+            )
+        {
+            let value = self.enum_construct(e, owner, tag)?;
+            return self.coerce(value, expected, span);
+        }
+        let checked_hint = if expected.is_none()
+            && matches!(
+                e.kind,
+                ExprKind::Int(_)
+                    | ExprKind::UInt(_)
+                    | ExprKind::Float(_)
+                    | ExprKind::Array(_)
+                    | ExprKind::Vec(_)
+            ) {
+            self.operand_hint(e)
+        } else {
+            None
+        };
+        let expected = expected.or(checked_hint.as_ref());
         // A declared View aliases its receiver's backing, not an Array value
         // snapshot. In narrowed nullable receivers this still checks null first.
         if let Some(ty @ ValueType::Slice { element }) = expected
@@ -851,7 +1624,17 @@ impl<'a, 'b> Builder<'a, 'b> {
                 self.constant(ty.clone(), Constant::Null, span)?
             }
             ExprKind::Coalesce { left, right } => {
-                let l = self.expr(left, None)?;
+                let storage_hint = if let Some(local) = self.lookup_expr(left)? {
+                    let ty = self.local_storage_type(&local);
+                    if matches!(ty, ValueType::Nullable(_)) {
+                        Some(ty.clone())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let l = self.expr(left, storage_hint.as_ref())?;
                 let ValueType::Nullable(inner) = self.ty(l) else {
                     return Err(LowerError::invalid(
                         "?? requires nullable left operand",
@@ -882,9 +1665,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                 dst
             }
             ExprKind::Path(path) => {
-                if let [name] = path.as_slice()
-                    && let Some(local) = self.lookup(name)
-                {
+                if let Some(local) = self.lookup_expr(e)? {
                     // Snapshot value reads before later operands/arguments run.
                     self.local_read(&local, true, span)?
                 } else if path
@@ -1084,7 +1865,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                 self.binary(*op, l, r, span)?
             }
             ExprKind::Cast { expr, ty } => {
-                let ty = value_type(ty, span)?;
+                let ty = self.cx.value_type(ty, span)?;
                 if matches!(ty, ValueType::Array { .. }) {
                     self.expr(expr, Some(&ty))?
                 } else {
@@ -1108,13 +1889,83 @@ impl<'a, 'b> Builder<'a, 'b> {
                 type_args,
                 args,
             } => {
-                if args.iter().any(|arg| arg.mutable) {
+                if let Some(reg) = self.checked_method_call(e, callee, args)? {
+                    reg
+                } else if let Some(reg) = self.checked_call(e, args)? {
+                    reg
+                } else {
+                    self.call(callee, type_args, args, span, expected)?
+                }
+            }
+            ExprKind::Struct { fields, .. }
+                if self.cx.semantics.struct_constructions.contains_key(&e.id) =>
+            {
+                let checked = self.cx.semantics.expressions.get(&e.id).ok_or_else(|| {
+                    LowerError::invalid("missing checked struct expression", span)
+                })?;
+                let ty = self.cx.value_type(
+                    &super::specialize::ty(&checked.ty, &self.cx.active_bindings),
+                    span,
+                )?;
+                let ValueType::Struct {
+                    symbol,
+                    fields: layout,
+                    ..
+                } = &ty
+                else {
                     return Err(LowerError::unsupported(
-                        "mut call arguments are not supported by bytecode",
+                        "struct constructor collides with a builtin type",
+                        span,
+                    ));
+                };
+                let construction = self.cx.semantics.struct_constructions[&e.id].clone();
+                if construction.owner.0 != *symbol || construction.fields.len() != fields.len() {
+                    return Err(LowerError::invalid(
+                        "checked struct constructor layout mismatch",
                         span,
                     ));
                 }
-                self.call(callee, type_args, args, span, expected)?
+                let mut values = vec![None; layout.len()];
+                for ((_, expression), (index, node)) in fields.iter().zip(&construction.fields) {
+                    if expression.id != *node {
+                        return Err(LowerError::invalid(
+                            "checked struct field identity mismatch",
+                            span,
+                        ));
+                    }
+                    let field = layout.get(*index).ok_or_else(|| {
+                        LowerError::invalid("checked struct field index out of bounds", span)
+                    })?;
+                    let value = self.expr(expression, Some(&field.ty))?;
+                    if values[*index].replace(value).is_some() {
+                        return Err(LowerError::invalid("duplicate checked struct field", span));
+                    }
+                }
+                let values = values
+                    .into_iter()
+                    .map(|v| {
+                        v.ok_or_else(|| LowerError::invalid("missing checked struct field", span))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let dst = self.alloc(ty, span)?;
+                self.emit(Op::Struct { dst, values }, span);
+                dst
+            }
+            ExprKind::Field { base, .. }
+                if matches!(
+                    self.cx
+                        .semantics
+                        .expressions
+                        .get(&e.id)
+                        .and_then(|e| e.resolution.as_ref()),
+                    Some(Resolution::Field { .. })
+                ) =>
+            {
+                let base = self.receiver(base)?;
+                let (field, ty) = self.struct_field(e, base)?;
+                let dst = self.alloc(ty, span)?;
+                self.emit(Op::Field { dst, base, field }, span);
+                dst
             }
             ExprKind::Struct { name, fields } if self.cx.canonical(name) == "Error" => {
                 if fields.len() != 1 || fields[0].0 != "message" {
@@ -1127,6 +1978,72 @@ impl<'a, 'b> Builder<'a, 'b> {
                 let dst = self.alloc(ValueType::Error, span)?;
                 self.emit(Op::ErrorNew { dst, message }, span);
                 dst
+            }
+            ExprKind::SafeField { base, .. }
+                if matches!(
+                    self.cx
+                        .semantics
+                        .expressions
+                        .get(&e.id)
+                        .and_then(|e| e.resolution.as_ref()),
+                    Some(Resolution::Field { .. })
+                ) =>
+            {
+                let src = self.expr(base, None)?;
+                let result = self.cx.value_type(
+                    &super::specialize::ty(
+                        &self.cx.semantics.expressions[&e.id].ty,
+                        &self.cx.active_bindings,
+                    ),
+                    span,
+                )?;
+                if let ValueType::Nullable(inner) = self.ty(src) {
+                    let inner = *inner.clone();
+                    let dst = self.alloc(result.clone(), span)?;
+                    let null = self.alloc(ValueType::Bool, span)?;
+                    self.emit(Op::IsNull { dst: null, src }, span);
+                    let branch = self.branch(null, span);
+                    let yes = self.pc();
+                    self.emit(
+                        Op::Constant {
+                            dst,
+                            value: Constant::Null,
+                        },
+                        span,
+                    );
+                    let skip = self.jump(span);
+                    let no = self.pc();
+                    let payload = self.alloc(inner, span)?;
+                    self.emit(Op::UnwrapAlias { dst: payload, src }, span);
+                    let (field, ty) = self.struct_field(e, payload)?;
+                    let value = self.alloc(ty, span)?;
+                    self.emit(
+                        Op::Field {
+                            dst: value,
+                            base: payload,
+                            field,
+                        },
+                        span,
+                    );
+                    let value = self.coerce(value, Some(&result), span)?;
+                    self.emit(Op::Copy { dst, src: value }, span);
+                    let end = self.pc();
+                    self.patch_branch(branch, yes, no);
+                    self.patch_jump(skip, end);
+                    dst
+                } else {
+                    let (field, ty) = self.struct_field(e, src)?;
+                    let value = self.alloc(ty, span)?;
+                    self.emit(
+                        Op::Field {
+                            dst: value,
+                            base: src,
+                            field,
+                        },
+                        span,
+                    );
+                    self.coerce(value, Some(&result), span)?
+                }
             }
             ExprKind::SafeField { base, name } if name == "message" => {
                 let src = self.expr(base, None)?;
@@ -1194,6 +2111,59 @@ impl<'a, 'b> Builder<'a, 'b> {
         };
         self.coerce(reg, expected, span)
     }
+    fn enum_construct(&mut self, e: &Expr, owner: SymbolId, tag: usize) -> Result<Register> {
+        let checked =
+            self.cx.semantics.expressions.get(&e.id).ok_or_else(|| {
+                LowerError::invalid("enum constructor has no checked type", e.span)
+            })?;
+        let ty = self.cx.value_type(
+            &super::specialize::ty(&checked.ty, &self.cx.active_bindings),
+            e.span,
+        )?;
+        let ValueType::Enum {
+            symbol, variants, ..
+        } = &ty
+        else {
+            return Err(LowerError::invalid(
+                "enum constructor must have an enum type",
+                e.span,
+            ));
+        };
+        if *symbol != owner.0 {
+            return Err(LowerError::invalid(
+                "checked enum constructor owner mismatch",
+                e.span,
+            ));
+        }
+        let variant = variants
+            .get(tag)
+            .ok_or_else(|| LowerError::invalid("checked enum tag out of bounds", e.span))?;
+        let args: &[ast::Argument] = match &e.kind {
+            ExprKind::Call { args, .. } => args,
+            ExprKind::Path(_) | ExprKind::Field { .. } => &[],
+            _ => {
+                return Err(LowerError::invalid(
+                    "invalid checked enum constructor",
+                    e.span,
+                ));
+            }
+        };
+        if args.len() != variant.payload.len() || args.iter().any(|a| a.mutable) {
+            return Err(LowerError::invalid(
+                "enum constructor payload count/mode mismatch",
+                e.span,
+            ));
+        }
+        let mut values = Vec::new();
+        for (arg, ty) in args.iter().zip(&variant.payload) {
+            values.push(self.expr(&arg.value, Some(ty))?);
+        }
+        let tag =
+            u32::try_from(tag).map_err(|_| LowerError::invalid("enum tag overflow", e.span))?;
+        let dst = self.alloc(ty, e.span)?;
+        self.emit(Op::Enum { dst, tag, values }, e.span);
+        Ok(dst)
+    }
     fn int_literal(&mut self, n: i64, ty: ValueType, span: Span) -> Result<Register> {
         let ValueType::Int { bits, signed } = ty else {
             unreachable!("integer literal type")
@@ -1211,13 +2181,235 @@ impl<'a, 'b> Builder<'a, 'b> {
         }
         self.constant(ty, Constant::Int(n as u64), span)
     }
+    fn struct_field(&self, expression: &Expr, base: Register) -> Result<(u32, ValueType)> {
+        let Some(Resolution::Field { owner, index }) = self
+            .cx
+            .semantics
+            .expressions
+            .get(&expression.id)
+            .and_then(|e| e.resolution.as_ref())
+        else {
+            return Err(LowerError::invalid(
+                "field has no checked declaration identity",
+                expression.span,
+            ));
+        };
+        let ValueType::Struct { symbol, fields, .. } = self.ty(base) else {
+            return Err(LowerError::unsupported(
+                "field receiver needs a struct layout",
+                expression.span,
+            ));
+        };
+        if *symbol != owner.0 {
+            return Err(LowerError::invalid(
+                "checked field owner does not match receiver",
+                expression.span,
+            ));
+        }
+        let field = fields.get(*index).ok_or_else(|| {
+            LowerError::invalid("checked field index out of bounds", expression.span)
+        })?;
+        let index = u32::try_from(*index)
+            .map_err(|_| LowerError::invalid("field index overflow", expression.span))?;
+        Ok((index, field.ty.clone()))
+    }
+    fn place_field_info(
+        &self,
+        expression: &Expr,
+        base_place: Register,
+    ) -> Result<(u32, ValueType)> {
+        let Some(Resolution::Field { owner, index }) = self
+            .cx
+            .semantics
+            .expressions
+            .get(&expression.id)
+            .and_then(|checked| checked.resolution.as_ref())
+        else {
+            return Err(LowerError::invalid(
+                "field has no checked declaration identity",
+                expression.span,
+            ));
+        };
+        let ValueType::Place(inner) = self.ty(base_place) else {
+            return Err(LowerError::invalid(
+                "field place base must be a place",
+                expression.span,
+            ));
+        };
+        let ValueType::Struct { symbol, fields, .. } = inner.as_ref() else {
+            return Err(LowerError::unsupported(
+                "field place base needs a struct layout",
+                expression.span,
+            ));
+        };
+        if *symbol != owner.0 {
+            return Err(LowerError::invalid(
+                "checked field owner does not match receiver",
+                expression.span,
+            ));
+        }
+        let field = fields.get(*index).ok_or_else(|| {
+            LowerError::invalid("checked field index out of bounds", expression.span)
+        })?;
+        let index = u32::try_from(*index)
+            .map_err(|_| LowerError::invalid("field index overflow", expression.span))?;
+        Ok((index, field.ty.clone()))
+    }
+    // Build a location handle for an addressable expression, evaluating any
+    // index expressions exactly once in source order. Temporary values become
+    // fresh root cells so callers can treat every location uniformly.
+    fn place(&mut self, e: &Expr) -> Result<Register> {
+        let span = e.span;
+        if let Some(local) = self.lookup_expr(e)? {
+            if local.place {
+                let narrowed = self.local_type(&local).clone();
+                let plain = matches!(
+                    self.ty(local.reg),
+                    ValueType::Place(inner) if inner.as_ref() == &narrowed
+                );
+                if plain {
+                    return Ok(local.reg);
+                }
+                // A nullable binding narrowed by a null check still needs a
+                // Place(Payload) handle. Loading the payload aliases its backing
+                // for reference payloads, so a fresh root cell preserves writes.
+                let src = self.local_read(&local, false, span)?;
+                let ty = self.ty(src).clone();
+                if matches!(ty, ValueType::Place(_)) {
+                    return Err(LowerError::invalid(
+                        "narrowed location value has a place type",
+                        span,
+                    ));
+                }
+                let dst = self.alloc(ValueType::Place(Box::new(ty)), span)?;
+                self.emit(Op::PlaceNew { dst, src }, span);
+                return Ok(dst);
+            }
+            let src = self.local_read(&local, true, span)?;
+            let ty = self.ty(src).clone();
+            let dst = self.alloc(ValueType::Place(Box::new(ty)), span)?;
+            self.emit(Op::PlaceNew { dst, src }, span);
+            return Ok(dst);
+        }
+        if let ExprKind::Field { base, .. } = &e.kind {
+            let is_field = matches!(
+                self.cx
+                    .semantics
+                    .expressions
+                    .get(&e.id)
+                    .and_then(|checked| checked.resolution.as_ref()),
+                Some(Resolution::Field { .. })
+            );
+            if is_field {
+                let base_place = self.place(base)?;
+                let (field, ty) = self.place_field_info(e, base_place)?;
+                let dst = self.alloc(ValueType::Place(Box::new(ty)), span)?;
+                self.emit(
+                    Op::PlaceField {
+                        dst,
+                        base: base_place,
+                        field,
+                    },
+                    span,
+                );
+                return Ok(dst);
+            }
+        }
+        if let ExprKind::Index { base, index } = &e.kind
+            && !matches!(index.kind, ExprKind::Range { .. })
+        {
+            let base_place = self.place(base)?;
+            let element = {
+                let ValueType::Place(inner) = self.ty(base_place) else {
+                    return Err(LowerError::invalid(
+                        "index place base must be a place",
+                        span,
+                    ));
+                };
+                match inner.as_ref() {
+                    ValueType::Array { element, .. }
+                    | ValueType::List { element }
+                    | ValueType::Slice { element } => (**element).clone(),
+                    ValueType::String => {
+                        return Err(LowerError::invalid(
+                            "string index locations are immutable",
+                            span,
+                        ));
+                    }
+                    _ => {
+                        return Err(LowerError::invalid(
+                            "index place base must be a collection",
+                            span,
+                        ));
+                    }
+                }
+            };
+            let index_reg = self.expr(index, None)?;
+            self.integer(index_reg, span)?;
+            let dst = self.alloc(ValueType::Place(Box::new(element)), span)?;
+            self.emit(
+                Op::PlaceIndex {
+                    dst,
+                    base: base_place,
+                    index: index_reg,
+                },
+                span,
+            );
+            return Ok(dst);
+        }
+        let mut value = self.expr(e, None)?;
+        if self.preserve.contains(&value) {
+            value = self.copy(value, span)?;
+        }
+        let ty = self.ty(value).clone();
+        if matches!(ty, ValueType::Place(_)) {
+            return Err(LowerError::invalid(
+                "expression produced a location where a value was expected",
+                span,
+            ));
+        }
+        let dst = self.alloc(ValueType::Place(Box::new(ty)), span)?;
+        self.emit(Op::PlaceNew { dst, src: value }, span);
+        Ok(dst)
+    }
     // Array receivers must not be Copy'd: slicing and updates refer to backing.
     fn receiver(&mut self, e: &Expr) -> Result<Register> {
-        if let ExprKind::Path(path) = &e.kind
-            && let [name] = path.as_slice()
-            && let Some(local) = self.lookup(name)
-        {
+        if let Some(local) = self.lookup_expr(e)? {
             return self.local_read(&local, false, e.span);
+        }
+        if let ExprKind::Field { base, .. } = &e.kind
+            && matches!(
+                self.cx
+                    .semantics
+                    .expressions
+                    .get(&e.id)
+                    .and_then(|e| e.resolution.as_ref()),
+                Some(Resolution::Field { .. })
+            )
+        {
+            let base = self.receiver(base)?;
+            let (field, ty) = self.struct_field(e, base)?;
+            let dst = self.alloc(ty, e.span)?;
+            self.emit(Op::ProjectField { dst, base, field }, e.span);
+            return Ok(dst);
+        }
+        if let ExprKind::Index { base, index } = &e.kind
+            && !matches!(index.kind, ExprKind::Range { .. })
+            && self
+                .operand_hint(e)
+                .is_some_and(|ty| matches!(ty, ValueType::Array { .. } | ValueType::Struct { .. }))
+        {
+            let base = self.receiver(base)?;
+            let ty = self.ty(base).element().cloned().ok_or_else(|| {
+                LowerError::invalid("projected receiver is not a collection", e.span)
+            })?;
+            if matches!(ty, ValueType::Array { .. } | ValueType::Struct { .. }) {
+                let index = self.expr(index, None)?;
+                self.integer(index, e.span)?;
+                let dst = self.alloc(ty, e.span)?;
+                self.emit(Op::ProjectIndex { dst, base, index }, e.span);
+                return Ok(dst);
+            }
         }
         let r = self.expr(e, None)?;
         if matches!(e.kind, ExprKind::Index { .. }) && matches!(self.ty(r), ValueType::Array { .. })
@@ -1294,18 +2486,265 @@ impl<'a, 'b> Builder<'a, 'b> {
         self.emit(Op::Cast { dst, src }, e.span);
         Ok(dst)
     }
-    fn call_path(&self, e: &Expr) -> Option<Vec<String>> {
-        match &e.kind {
-            ExprKind::Path(path) if !path.is_empty() && self.lookup(&path[0]).is_none() => {
+    fn call_path(&self, e: &Expr) -> Result<Option<Vec<String>>> {
+        Ok(match &e.kind {
+            ExprKind::Path(path) if !path.is_empty() && self.lookup_expr(e)?.is_none() => {
                 Some(path.clone())
             }
             ExprKind::Field { base, name } => {
-                let mut path = self.call_path(base)?;
+                let Some(mut path) = self.call_path(base)? else {
+                    return Ok(None);
+                };
                 path.push(name.clone());
                 Some(path)
             }
             _ => None,
+        })
+    }
+    fn checked_method_call(
+        &mut self,
+        e: &Expr,
+        callee: &Expr,
+        args: &[ast::Argument],
+    ) -> Result<Option<Register>> {
+        let Some(call) = self.cx.semantics.method_calls.get(&e.id).cloned() else {
+            return Ok(None);
+        };
+        let method = self
+            .cx
+            .semantics
+            .methods
+            .get(&call.method)
+            .cloned()
+            .ok_or_else(|| LowerError::invalid("method call has no checked declaration", e.span))?;
+        let name = self
+            .cx
+            .semantics
+            .symbols
+            .get(call.method.0 as usize)
+            .ok_or_else(|| LowerError::invalid("invalid checked method symbol", e.span))?
+            .name
+            .clone();
+        if method.owner_generics.len() != call.owner_args.len()
+            || method.generics.len() != call.method_args.len()
+        {
+            return Err(LowerError::invalid(
+                "checked method generic count mismatch",
+                e.span,
+            ));
         }
+        let mut bindings = BTreeMap::new();
+        for (name, argument) in method
+            .owner_generics
+            .iter()
+            .chain(&method.generics)
+            .zip(call.owner_args.iter().chain(&call.method_args))
+        {
+            let ty = super::specialize::ty(argument, &self.cx.active_bindings);
+            bindings.insert(name.clone(), source_type(&self.cx.value_type(&ty, e.span)?));
+        }
+        let function = self.cx.instance(&name, &bindings, e.span)?;
+        let signature = self.cx.signatures[function as usize].clone();
+        let mut skip = 0;
+        let receiver = if method.receiver {
+            let node = call
+                .receiver
+                .ok_or_else(|| LowerError::invalid("missing checked receiver", e.span))?;
+            let expression = if let ExprKind::Field { base, .. } = &callee.kind
+                && base.id == node
+            {
+                base.as_ref()
+            } else {
+                skip = 1;
+                &args
+                    .first()
+                    .filter(|a| a.value.id == node)
+                    .ok_or_else(|| {
+                        LowerError::invalid("static receiver identity/mode mismatch", e.span)
+                    })?
+                    .value
+            };
+            let r = self.place(expression)?;
+            if self.ty(r) != &signature.params[0] {
+                return Err(LowerError::invalid(
+                    "checked method receiver type mismatch",
+                    expression.span,
+                ));
+            }
+            Some(r)
+        } else {
+            // An instance spelling of a receiverless static declaration still
+            // evaluates the base once, before its ordinary arguments.
+            if let ExprKind::Field { base, .. } = &callee.kind
+                && self.cx.semantics.expressions.contains_key(&base.id)
+            {
+                self.expr(base, None)?;
+            }
+            None
+        };
+        let offset = usize::from(receiver.is_some());
+        if args.len() - skip != signature.params.len() - offset {
+            return Err(LowerError::invalid(
+                "checked method parameter count mismatch",
+                e.span,
+            ));
+        }
+        let mut values = Vec::new();
+        for (argument, ty) in args[skip..].iter().zip(&signature.params[offset..]) {
+            values.push(self.parameter_argument(argument, ty)?);
+        }
+        let dst = self.alloc(signature.ret, e.span)?;
+        self.emit(
+            if let Some(receiver) = receiver {
+                Op::MethodCall {
+                    dst,
+                    function,
+                    receiver,
+                    args: values,
+                }
+            } else {
+                Op::Call {
+                    dst,
+                    function,
+                    args: values,
+                }
+            },
+            e.span,
+        );
+        Ok(Some(dst))
+    }
+    fn place_for_expected(&mut self, e: &Expr, expected: &ValueType) -> Result<Register> {
+        if let Some(local) = self.lookup_expr(e)?
+            && local.place
+            && self.ty(local.reg) == expected
+        {
+            return Ok(local.reg);
+        }
+        self.place(e)
+    }
+    fn parameter_argument(
+        &mut self,
+        argument: &ast::Argument,
+        expected: &ValueType,
+    ) -> Result<Register> {
+        if argument.mutable {
+            if !matches!(expected, ValueType::Place(_)) {
+                return Err(LowerError::invalid(
+                    "checked call parameter is not a ref parameter",
+                    argument.value.span,
+                ));
+            }
+            let place = self.place_for_expected(&argument.value, expected)?;
+            if self.ty(place) != expected {
+                return Err(LowerError::invalid(
+                    "checked ref argument type mismatch",
+                    argument.value.span,
+                ));
+            }
+            Ok(place)
+        } else {
+            if matches!(expected, ValueType::Place(_)) {
+                return Err(LowerError::invalid(
+                    "ref parameter requires an explicit ref argument",
+                    argument.value.span,
+                ));
+            }
+            self.expr(&argument.value, Some(expected))
+        }
+    }
+    fn checked_call(&mut self, e: &Expr, args: &[ast::Argument]) -> Result<Option<Register>> {
+        let Some(info) = self.cx.semantics.expressions.get(&e.id).cloned() else {
+            return Ok(None);
+        };
+        if let Some(Resolution::Builtin(name)) = &info.resolution
+            && let Some(call) = crate::stdlib::HostCall::from_name(name)
+        {
+            let contract = call.contract();
+            if contract.callback_argument().is_some() {
+                return Err(LowerError::unsupported(
+                    "standard callback requires the callable VM ABI",
+                    e.span,
+                ));
+            }
+            contract
+                .check_shape(args.len(), args.iter().any(|a| a.mutable), 0)
+                .map_err(|message| LowerError::invalid(message.to_string(), e.span))?;
+            let result = self.cx.value_type(
+                &super::specialize::ty(&info.ty, &self.cx.active_bindings),
+                e.span,
+            )?;
+            let mut registers = Vec::new();
+            for (index, argument) in args.iter().enumerate() {
+                let hint = super::host::argument_hint(call, index);
+                registers.push(self.expr(&argument.value, hint.as_ref())?);
+            }
+            let types = registers
+                .iter()
+                .map(|r| self.ty(*r).clone())
+                .collect::<Vec<_>>();
+            super::host::validate(call, &types, &result)
+                .map_err(|message| LowerError::invalid(message, e.span))?;
+            let dst = self.alloc(result, e.span)?;
+            self.emit(
+                Op::HostCall {
+                    dst,
+                    call,
+                    args: registers,
+                },
+                e.span,
+            );
+            return Ok(Some(dst));
+        }
+        let Some(Resolution::Symbol(symbol)) = info.resolution else {
+            return Ok(None);
+        };
+        let name = self
+            .cx
+            .semantics
+            .symbols
+            .get(symbol.0 as usize)
+            .ok_or_else(|| LowerError::invalid("invalid checked call symbol", e.span))?
+            .name
+            .clone();
+        let Some(declaration) = self.cx.declarations.get(&name).cloned() else {
+            return Ok(None);
+        };
+        if declaration.generics.len() != info.generic_args.len() {
+            return Err(LowerError::invalid(
+                "checked call generic argument count mismatch",
+                e.span,
+            ));
+        }
+        let mut bindings = BTreeMap::new();
+        for (generic, argument) in declaration.generics.iter().zip(&info.generic_args) {
+            let concrete = super::specialize::ty(argument, &self.cx.active_bindings);
+            bindings.insert(
+                generic.name.clone(),
+                source_type(&self.cx.value_type(&concrete, e.span)?),
+            );
+        }
+        let function = self.cx.instance(&name, &bindings, e.span)?;
+        let signature = self.cx.signatures[function as usize].clone();
+        if signature.params.len() != args.len() {
+            return Err(LowerError::invalid(
+                "checked call parameter count mismatch",
+                e.span,
+            ));
+        }
+        let mut registers = Vec::new();
+        for (argument, ty) in args.iter().zip(&signature.params) {
+            registers.push(self.parameter_argument(argument, ty)?);
+        }
+        let dst = self.alloc(signature.ret, e.span)?;
+        self.emit(
+            Op::Call {
+                dst,
+                function,
+                args: registers,
+            },
+            e.span,
+        );
+        Ok(Some(dst))
     }
     fn call(
         &mut self,
@@ -1315,7 +2754,31 @@ impl<'a, 'b> Builder<'a, 'b> {
         span: Span,
         expected: Option<&ValueType>,
     ) -> Result<Register> {
-        if let Some(path) = self.call_path(callee) {
+        if self.cx.checked {
+            let resolution = self
+                .cx
+                .semantics
+                .expressions
+                .get(&callee.id)
+                .and_then(|e| e.resolution.as_ref());
+            let declared_method = match resolution {
+                Some(Resolution::Symbol(id)) => self
+                    .cx
+                    .semantics
+                    .symbols
+                    .get(id.0 as usize)
+                    .is_some_and(|s| s.kind == crate::hir::SymbolKind::Method),
+                Some(Resolution::InterfaceMethod { .. }) => true,
+                _ => false,
+            };
+            if declared_method {
+                return Err(LowerError::unsupported(
+                    "method/indirect calls are not supported by bytecode",
+                    span,
+                ));
+            }
+        }
+        if let Some(path) = self.call_path(callee)? {
             let name = self.cx.canonical(&path);
             if let Some(declaration) = self.cx.declarations.get(&name) {
                 if !declaration.generics.is_empty() {
@@ -1355,7 +2818,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                 };
                 let hint = matches!(args[0].value.kind, ExprKind::UInt(_)).then_some(&raw);
                 let src = self.expr(&args[0].value, hint)?;
-                let ty = value_type(&Type::named(&path[0]), span)?;
+                let ty = self.cx.value_type(&Type::named(&path[0]), span)?;
                 if !valid_scalar_cast(self.ty(src), &ty) {
                     return Err(LowerError::invalid("unsupported scalar conversion", span));
                 }
@@ -1373,7 +2836,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                 }
                 let mut regs = Vec::new();
                 for (arg, ty) in args.iter().zip(&sig.params) {
-                    regs.push(self.expr(&arg.value, Some(ty))?);
+                    regs.push(self.parameter_argument(arg, ty)?);
                 }
                 let dst = self.alloc(sig.ret, span)?;
                 self.emit(
@@ -1589,7 +3052,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             .collect();
         let mut bindings = BTreeMap::new();
         for (generic, t) in declaration.generics.iter().zip(type_args) {
-            let concrete = value_type(t, span)?;
+            let concrete = self.cx.value_type(t, span)?;
             bindings.insert(generic.name.clone(), source_type(&concrete));
         }
         // Resolve contextual arguments (notably null and empty collections)
@@ -1600,11 +3063,12 @@ impl<'a, 'b> Builder<'a, 'b> {
             let index = pending
                 .iter()
                 .position(|(parameter, argument)| {
-                    value_type(
-                        &super::specialize::ty(&parameter.ty, &bindings),
-                        argument.value.span,
-                    )
-                    .is_ok()
+                    self.cx
+                        .value_type(
+                            &super::specialize::ty(&parameter.ty, &bindings),
+                            argument.value.span,
+                        )
+                        .is_ok()
                         || self.operand_hint(&argument.value).is_some()
                 })
                 .ok_or_else(|| {
@@ -1614,18 +3078,20 @@ impl<'a, 'b> Builder<'a, 'b> {
                     )
                 })?;
             let (parameter, argument) = pending.remove(index);
-            let actual = value_type(
-                &super::specialize::ty(&parameter.ty, &bindings),
-                argument.value.span,
-            )
-            .ok()
-            .or_else(|| self.operand_hint(&argument.value))
-            .ok_or_else(|| {
-                LowerError::unsupported(
-                    "generic argument needs concrete context",
+            let actual = self
+                .cx
+                .value_type(
+                    &super::specialize::ty(&parameter.ty, &bindings),
                     argument.value.span,
                 )
-            })?;
+                .ok()
+                .or_else(|| self.operand_hint(&argument.value))
+                .ok_or_else(|| {
+                    LowerError::unsupported(
+                        "generic argument needs concrete context",
+                        argument.value.span,
+                    )
+                })?;
             let unbound = names
                 .iter()
                 .filter(|name| !bindings.contains_key(*name))
@@ -1641,28 +3107,63 @@ impl<'a, 'b> Builder<'a, 'b> {
         }
         let mut registers = Vec::new();
         for (parameter, argument) in declaration.params.iter().zip(args) {
-            let hint = value_type(
-                &super::specialize::ty(&parameter.ty, &bindings),
-                argument.value.span,
-            )
-            .ok();
-            let register = self.expr(&argument.value, hint.as_ref())?;
-            infer_instance(
-                &parameter.ty,
-                self.ty(register),
-                &names,
-                &mut bindings,
-                span,
-            )?;
-            registers.push(register);
+            let hint = self
+                .cx
+                .value_type(
+                    &super::specialize::ty(&parameter.ty, &bindings),
+                    argument.value.span,
+                )
+                .ok();
+            if argument.mutable {
+                let expected = hint
+                    .as_ref()
+                    .map(|ty| ValueType::Place(Box::new(ty.clone())));
+                let register = if let Some(expected) = expected.as_ref() {
+                    self.place_for_expected(&argument.value, expected)?
+                } else {
+                    self.place(&argument.value)?
+                };
+                let actual = match self.ty(register) {
+                    ValueType::Place(inner) => (**inner).clone(),
+                    other => other.clone(),
+                };
+                infer_instance(&parameter.ty, &actual, &names, &mut bindings, span)?;
+                registers.push(register);
+            } else {
+                let register = self.expr(&argument.value, hint.as_ref())?;
+                infer_instance(
+                    &parameter.ty,
+                    self.ty(register),
+                    &names,
+                    &mut bindings,
+                    span,
+                )?;
+                registers.push(register);
+            }
         }
         let function = self.cx.instance(name, &bindings, span)?;
         let signature = self.cx.signatures[function as usize].clone();
-        let registers = registers
-            .into_iter()
-            .zip(&signature.params)
-            .map(|(r, ty)| self.coerce(r, Some(ty), span))
-            .collect::<Result<Vec<_>>>()?;
+        let mut call_args = Vec::with_capacity(registers.len());
+        for (register, expected) in registers.into_iter().zip(&signature.params) {
+            if matches!(expected, ValueType::Place(_)) {
+                if self.ty(register) != expected {
+                    return Err(LowerError::invalid(
+                        "generic ref argument type mismatch",
+                        span,
+                    ));
+                }
+                call_args.push(register);
+            } else {
+                if matches!(self.ty(register), ValueType::Place(_)) {
+                    return Err(LowerError::invalid(
+                        "generic value argument cannot be a location",
+                        span,
+                    ));
+                }
+                call_args.push(self.coerce(register, Some(expected), span)?);
+            }
+        }
+        let registers = call_args;
         let dst = self.alloc(signature.ret, span)?;
         self.emit(
             Op::Call {
@@ -1806,20 +3307,19 @@ impl<'a, 'b> Builder<'a, 'b> {
                 let expected = ty
                     .as_ref()
                     .filter(|t| **t != Type::Infer)
-                    .map(|t| value_type(t, span))
+                    .map(|t| self.cx.value_type(t, span))
                     .transpose()?;
                 let src = self.expr(value, expected.as_ref())?;
                 let reg = self.copy(src, span)?;
-                // The existing checker conservatively invalidates the previous
-                // binding's refinement on shadow declaration. Identify that
-                // binding before installing the new one, then invalidate by ID.
-                if let Some(shadowed) = self.lookup(name) {
-                    for frame in &mut self.refinements {
-                        frame.remove(&shadowed.reg);
-                    }
-                }
-                self.bind(name, reg, *mutable, span)?;
-                self.preserve.insert(reg);
+                // Shadowing allocates a new register; outer proofs retain their
+                // binding identity and cannot leak into this local.
+                self.bind_value(
+                    name,
+                    reg,
+                    *mutable,
+                    self.statement_binding(s.id, span)?,
+                    span,
+                )?;
             }
             StmtKind::Assign { target, op, value } => {
                 self.assign(target, *op, value, span)?;
@@ -1945,7 +3445,14 @@ impl<'a, 'b> Builder<'a, 'b> {
                 iterable,
                 body,
             } => {
-                self.for_loop(name, iterable, body, active, span)?;
+                self.for_loop(
+                    name,
+                    iterable,
+                    body,
+                    active,
+                    self.statement_binding(s.id, span)?,
+                    span,
+                )?;
             }
             StmtKind::Break | StmtKind::Continue => {
                 if self.loops.is_empty() {
@@ -1969,7 +3476,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             }
             StmtKind::Block(body) => return self.block(body, active),
             StmtKind::Match { value, arms } => {
-                return self.switch(value, arms, active, span);
+                return self.switch(s.id, value, arms, active, span);
             }
             StmtKind::Throw(value) => {
                 let src = self.expr(value, Some(&ValueType::Error))?;
@@ -1995,7 +3502,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                 let skip = self.jump(span);
                 let target = self.pc();
                 self.push_scope(Scope::default(), span);
-                self.bind(error, reg, false, span)?;
+                self.bind_value(error, reg, false, self.statement_binding(s.id, span)?, span)?;
                 let no = self.block(catch_body, active)?;
                 self.pop_scope(span);
                 let join = self.pc();
@@ -2048,6 +3555,7 @@ impl<'a, 'b> Builder<'a, 'b> {
     }
     fn switch(
         &mut self,
+        statement: ast::NodeId,
         value: &Expr,
         arms: &[ast::MatchArm],
         active: bool,
@@ -2061,13 +3569,16 @@ impl<'a, 'b> Builder<'a, 'b> {
         let ty = self.ty(value).clone();
         self.scopes.last_mut().unwrap().owned.push(value);
         self.preserve.insert(value);
+        if matches!(ty, ValueType::Enum { .. }) {
+            return self.enum_switch(statement, value, arms, active, span);
+        }
         let mut open = true;
         let mut bools = [false; 2];
         let mut ints = BTreeSet::new();
         let mut strings = BTreeSet::new();
         let mut exits = Vec::new();
         let mut falls = false;
-        for arm in arms {
+        for (arm_index, arm) in arms.iter().enumerate() {
             // None is an unconditional match. An impossible/duplicate arm is
             // still lowered and validated, but cannot affect active breaks or
             // the switch's fallthrough result.
@@ -2126,7 +3637,26 @@ impl<'a, 'b> Builder<'a, 'b> {
             if let ast::Pattern::Binding(name) = &arm.pattern {
                 if name != "_" {
                     let binding = self.copy(value, arm.span)?;
-                    self.bind(name, binding, false, arm.span)?;
+                    let identity = if self.cx.checked {
+                        let ids = self
+                            .cx
+                            .semantics
+                            .match_arm_bindings
+                            .get(&(statement, arm_index))
+                            .ok_or_else(|| {
+                                LowerError::invalid("match arm has no checked bindings", arm.span)
+                            })?;
+                        if ids.len() != 1 {
+                            return Err(LowerError::invalid(
+                                "match arm binding count mismatch",
+                                arm.span,
+                            ));
+                        }
+                        Some(ids[0])
+                    } else {
+                        None
+                    };
+                    self.bind_value(name, binding, false, identity, arm.span)?;
                 }
             }
             let arm_falls = self.block(&arm.body, active && possible)?;
@@ -2165,6 +3695,219 @@ impl<'a, 'b> Builder<'a, 'b> {
         self.pop_scope(Span::default());
         Ok(falls)
     }
+    /// The switch's snapshot scope was entered by switch(). Checks stay within
+    /// that scope; failed tests never jump into/out of an arm cleanup region.
+    fn enum_switch(
+        &mut self,
+        statement: ast::NodeId,
+        value: Register,
+        arms: &[ast::MatchArm],
+        active: bool,
+        span: Span,
+    ) -> Result<bool> {
+        use crate::hir::CheckedPattern as P;
+        let mut exits = Vec::new();
+        let mut falls = false;
+        let mut open = true;
+        let mut covered_tags = BTreeSet::new();
+        for (index, arm) in arms.iter().enumerate() {
+            let pattern = self
+                .cx
+                .semantics
+                .match_arm_patterns
+                .get(&(statement, index))
+                .cloned()
+                .ok_or_else(|| {
+                    LowerError::unsupported(
+                        "enum matching requires checked pattern identities",
+                        arm.span,
+                    )
+                })?;
+            let mut possible = open;
+            match &pattern {
+                P::Wildcard | P::Binding(_) => open = false,
+                P::Variant { tag, payload, .. } => {
+                    possible &= !covered_tags.contains(tag);
+                    if payload
+                        .iter()
+                        .all(|p| matches!(p, P::Wildcard | P::Binding(_)))
+                    {
+                        covered_tags.insert(*tag);
+                    }
+                }
+                _ => {
+                    return Err(LowerError::invalid(
+                        "enum pattern/value type mismatch",
+                        arm.span,
+                    ));
+                }
+            }
+            let mut failures = Vec::new();
+            let mut bindings = Vec::new();
+            self.pattern_tests(&pattern, value, &mut failures, &mut bindings, arm.span)?;
+            self.push_scope(Scope::default(), arm.span);
+            for (id, src) in bindings {
+                let checked = self
+                    .cx
+                    .semantics
+                    .bindings
+                    .get(id.0 as usize)
+                    .ok_or_else(|| {
+                        LowerError::invalid("invalid checked pattern binding", arm.span)
+                    })?;
+                let name = checked.name.clone();
+                let copy = self.copy(src, arm.span)?;
+                self.bind_value(&name, copy, false, Some(id), arm.span)?;
+            }
+            let arm_falls = self.block(&arm.body, active && possible)?;
+            if arm_falls {
+                self.release_scopes(self.scopes.len() - 1, None, arm.span);
+            }
+            self.pop_scope(arm.span);
+            if arm_falls {
+                exits.push(self.jump(arm.span));
+            }
+            falls |= possible && arm_falls;
+            let no = self.pc();
+            for at in failures {
+                let Op::Branch { if_true, .. } = self.code[at].op else {
+                    unreachable!()
+                };
+                self.patch_branch(at, if_true, no);
+            }
+        }
+        // Defensive terminal for malformed/nonexhaustive decision chains. Even
+        // exhaustive source patterns must not read an uninitialized return slot.
+        self.emit(
+            Op::Trap {
+                message: "non-exhaustive match: no arm matched".into(),
+            },
+            span,
+        );
+        let end = self.pc();
+        for exit in exits {
+            self.patch_jump(exit, end);
+        }
+        self.release_scopes(self.scopes.len() - 1, None, span);
+        self.pop_scope(Span::default());
+        Ok(falls)
+    }
+    fn pattern_tests(
+        &mut self,
+        pattern: &crate::hir::CheckedPattern,
+        value: Register,
+        failures: &mut Vec<usize>,
+        bindings: &mut Vec<(BindingId, Register)>,
+        span: Span,
+    ) -> Result<()> {
+        use crate::hir::CheckedPattern as P;
+        let ty = self.ty(value).clone();
+        let constant = match pattern {
+            P::Wildcard => return Ok(()),
+            P::Binding(id) => {
+                bindings.push((*id, value));
+                return Ok(());
+            }
+            P::Bool(v) if ty == ValueType::Bool => Constant::Bool(*v),
+            P::String(v) if ty == ValueType::String => Constant::String(v.clone()),
+            P::Int(v) if matches!(ty, ValueType::Int { .. }) => {
+                let ValueType::Int { bits, signed } = ty else {
+                    unreachable!()
+                };
+                let in_range = if signed {
+                    let bound = 1i128 << (bits - 1);
+                    (-bound..bound).contains(&i128::from(*v))
+                } else {
+                    *v >= 0 && u128::from(*v as u64) < (1u128 << bits)
+                };
+                if !in_range {
+                    let never = self.constant(ValueType::Bool, Constant::Bool(false), span)?;
+                    self.pattern_branch(never, failures, span);
+                    return Ok(());
+                }
+                Constant::Int(*v as u64)
+            }
+            P::Variant {
+                owner,
+                tag,
+                payload,
+            } => {
+                let ValueType::Enum {
+                    symbol, variants, ..
+                } = &ty
+                else {
+                    return Err(LowerError::invalid(
+                        "variant pattern needs enum layout",
+                        span,
+                    ));
+                };
+                if *symbol != owner.0 {
+                    return Err(LowerError::invalid(
+                        "checked variant pattern owner mismatch",
+                        span,
+                    ));
+                }
+                let variant = variants.get(*tag).ok_or_else(|| {
+                    LowerError::invalid("checked pattern tag out of bounds", span)
+                })?;
+                if variant.payload.len() != payload.len() {
+                    return Err(LowerError::invalid(
+                        "checked pattern payload count mismatch",
+                        span,
+                    ));
+                }
+                let tag = u32::try_from(*tag)
+                    .map_err(|_| LowerError::invalid("pattern enum tag overflow", span))?;
+                let actual = self.alloc(ValueType::int(), span)?;
+                self.emit(
+                    Op::EnumTag {
+                        dst: actual,
+                        src: value,
+                    },
+                    span,
+                );
+                let expected =
+                    self.constant(ValueType::int(), Constant::Int(u64::from(tag)), span)?;
+                let equal = self.binary(BinaryOp::Eq, actual, expected, span)?;
+                self.pattern_branch(equal, failures, span);
+                for (index, (pattern, ty)) in payload.iter().zip(&variant.payload).enumerate() {
+                    // A wildcard observes neither the value nor its managed backing.
+                    if matches!(pattern, P::Wildcard) {
+                        continue;
+                    }
+                    let dst = self.alloc(ty.clone(), span)?;
+                    let index = u32::try_from(index)
+                        .map_err(|_| LowerError::invalid("enum payload index overflow", span))?;
+                    self.emit(
+                        Op::EnumPayload {
+                            dst,
+                            src: value,
+                            tag,
+                            index,
+                        },
+                        span,
+                    );
+                    self.pattern_tests(pattern, dst, failures, bindings, span)?;
+                }
+                return Ok(());
+            }
+            _ => {
+                return Err(LowerError::invalid(
+                    "checked pattern/value type mismatch",
+                    span,
+                ));
+            }
+        };
+        let expected = self.constant(ty, constant, span)?;
+        let equal = self.binary(BinaryOp::Eq, value, expected, span)?;
+        self.pattern_branch(equal, failures, span);
+        Ok(())
+    }
+    fn pattern_branch(&mut self, condition: Register, failures: &mut Vec<usize>, span: Span) {
+        let at = self.branch(condition, span);
+        self.patch_branch(at, self.pc(), 0);
+        failures.push(at);
+    }
     fn finish_loop(&mut self, next: u32, end: u32) -> bool {
         let frame = self.loops.pop().expect("owned loop");
         for jump in frame.breaks {
@@ -2185,7 +3928,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         match &target.kind {
             ExprKind::Path(path) if path.len() == 1 => {
                 let local = self
-                    .lookup(&path[0])
+                    .lookup_expr(target)?
                     .ok_or_else(|| LowerError::invalid("unknown assignment target", target.span))?;
                 if !local.mutable {
                     return Err(LowerError::invalid(
@@ -2193,24 +3936,79 @@ impl<'a, 'b> Builder<'a, 'b> {
                         target.span,
                     ));
                 }
-                let old = op.map(|_| self.copy(local.reg, target.span)).transpose()?;
-                let ty = self.ty(local.reg).clone();
-                let mut src = self.expr(value, Some(&ty))?;
-                if let (Some(op), Some(old)) = (op, old) {
-                    src = self.binary(op, old, src, span)?;
+                if local.place {
+                    let ty = self.local_storage_type(&local).clone();
+                    let old = if op.is_some() {
+                        Some(self.local_read(&local, true, target.span)?)
+                    } else {
+                        None
+                    };
+                    let mut src = self.expr(value, Some(&ty))?;
+                    if let (Some(op), Some(old)) = (op, old) {
+                        src = self.binary(op, old, src, span)?;
+                    }
+                    src = self.coerce(src, Some(&ty), span)?;
+                    for frame in &mut self.refinements {
+                        frame.remove(&local.reg);
+                    }
+                    self.emit(
+                        Op::StorePlace {
+                            place: local.reg,
+                            src,
+                        },
+                        span,
+                    );
+                } else {
+                    let old = op.map(|_| self.copy(local.reg, target.span)).transpose()?;
+                    let ty = self.ty(local.reg).clone();
+                    let mut src = self.expr(value, Some(&ty))?;
+                    if let (Some(op), Some(old)) = (op, old) {
+                        src = self.binary(op, old, src, span)?;
+                    }
+                    let storage = self.ty(local.reg).clone();
+                    src = self.coerce(src, Some(&storage), span)?;
+                    for frame in &mut self.refinements {
+                        frame.remove(&local.reg);
+                    }
+                    self.emit(
+                        Op::Copy {
+                            dst: local.reg,
+                            src,
+                        },
+                        span,
+                    );
                 }
-                let storage = self.ty(local.reg).clone();
-                src = self.coerce(src, Some(&storage), span)?;
-                for frame in &mut self.refinements {
-                    frame.remove(&local.reg);
-                }
-                self.emit(
-                    Op::Copy {
-                        dst: local.reg,
-                        src,
-                    },
-                    span,
-                );
+            }
+            ExprKind::Field { .. }
+                if matches!(
+                    self.cx
+                        .semantics
+                        .expressions
+                        .get(&target.id)
+                        .and_then(|e| e.resolution.as_ref()),
+                    Some(Resolution::Field { .. })
+                ) =>
+            {
+                let place = self.place(target)?;
+                let ty = match self.ty(place) {
+                    ValueType::Place(inner) => (**inner).clone(),
+                    _ => {
+                        return Err(LowerError::invalid(
+                            "field assignment place has no value type",
+                            target.span,
+                        ));
+                    }
+                };
+                let mut src = if let Some(op) = op {
+                    let old = self.alloc(ty.clone(), target.span)?;
+                    self.emit(Op::LoadPlace { dst: old, place }, target.span);
+                    let right = self.expr(value, Some(&ty))?;
+                    self.binary(op, old, right, span)?
+                } else {
+                    self.expr(value, Some(&ty))?
+                };
+                src = self.coerce(src, Some(&ty), span)?;
+                self.emit(Op::StorePlace { place, src }, span);
             }
             ExprKind::Field { base, name } if name == "message" => {
                 // Error is a value layout. Projected writes replace its message
@@ -2218,13 +4016,13 @@ impl<'a, 'b> Builder<'a, 'b> {
                 let (old, place) = match &base.kind {
                     ExprKind::Path(path) if path.len() == 1 => {
                         let local = self
-                            .lookup(&path[0])
+                            .lookup_expr(base)?
                             .ok_or_else(|| LowerError::invalid("unknown Error place", span))?;
-                        if self.ty(local.reg).payload() != &ValueType::Error {
+                        if self.local_storage_type(&local).payload() != &ValueType::Error {
                             return Err(LowerError::unsupported("custom Error field layout", span));
                         }
                         let old = self.expr(base, Some(&ValueType::Error))?;
-                        (old, (Some(local.reg), None))
+                        (old, (Some(local), None, None))
                     }
                     ExprKind::Index { base, index } => {
                         let base = self.receiver(base)?;
@@ -2244,7 +4042,24 @@ impl<'a, 'b> Builder<'a, 'b> {
                             },
                             span,
                         );
-                        (old, (None, Some((base, index))))
+                        (old, (None, Some((base, index)), None))
+                    }
+                    ExprKind::Field { base: parent, .. } => {
+                        let parent = self.receiver(parent)?;
+                        let (field, ty) = self.struct_field(base, parent)?;
+                        if ty != ValueType::Error {
+                            return Err(LowerError::unsupported("custom Error field layout", span));
+                        }
+                        let old = self.alloc(ValueType::Error, span)?;
+                        self.emit(
+                            Op::Field {
+                                dst: old,
+                                base: parent,
+                                field,
+                            },
+                            span,
+                        );
+                        (old, (None, None, Some((parent, field))))
                     }
                     _ => {
                         return Err(LowerError::unsupported(
@@ -2269,10 +4084,26 @@ impl<'a, 'b> Builder<'a, 'b> {
                 };
                 let new = self.alloc(ValueType::Error, span)?;
                 self.emit(Op::ErrorNew { dst: new, message }, span);
-                if let Some(dst) = place.0 {
-                    let storage = self.ty(dst).clone();
+                if let Some(local) = place.0 {
+                    let storage = self.local_storage_type(&local).clone();
                     let src = self.coerce(new, Some(&storage), span)?;
-                    self.emit(Op::Copy { dst, src }, span);
+                    if local.place {
+                        self.emit(
+                            Op::StorePlace {
+                                place: local.reg,
+                                src,
+                            },
+                            span,
+                        );
+                    } else {
+                        self.emit(
+                            Op::Copy {
+                                dst: local.reg,
+                                src,
+                            },
+                            span,
+                        );
+                    }
                 } else if let Some((base, index)) = place.1 {
                     self.emit(
                         Op::StoreIndex {
@@ -2282,43 +4113,45 @@ impl<'a, 'b> Builder<'a, 'b> {
                         },
                         span,
                     );
+                } else if let Some((base, field)) = place.2 {
+                    self.emit(
+                        Op::StoreField {
+                            base,
+                            field,
+                            value: new,
+                        },
+                        span,
+                    );
                 }
             }
-            ExprKind::Index { base, index } => {
-                let base = self.receiver(base)?;
-                let ty = self.ty(base).element().cloned().ok_or_else(|| {
-                    LowerError::invalid("index storage must be a mutable collection", target.span)
-                })?;
+            ExprKind::Index { index, .. } => {
                 if matches!(index.kind, ExprKind::Range { .. }) {
                     return Err(LowerError::unsupported(
                         "slice-view assignment is not supported by bytecode",
                         target.span,
                     ));
                 }
-                let index = self.expr(index, None)?;
-                self.integer(index, span)?;
-                // Check place bounds before RHS effects, even for plain assignment.
-                let old = self.alloc(ty.clone(), target.span)?;
-                self.emit(
-                    Op::Index {
-                        dst: old,
-                        base,
-                        index,
-                    },
-                    target.span,
-                );
-                let mut src = self.expr(value, Some(&ty))?;
-                if let Some(op) = op {
-                    src = self.binary(op, old, src, span)?;
-                }
-                self.emit(
-                    Op::StoreIndex {
-                        base,
-                        index,
-                        value: src,
-                    },
-                    span,
-                );
+                let place = self.place(target)?;
+                let ty = match self.ty(place) {
+                    ValueType::Place(inner) => (**inner).clone(),
+                    _ => {
+                        return Err(LowerError::invalid(
+                            "index assignment place has no value type",
+                            target.span,
+                        ));
+                    }
+                };
+                // Constructing the place checks bounds before RHS effects.
+                let mut src = if let Some(op) = op {
+                    let old = self.alloc(ty.clone(), target.span)?;
+                    self.emit(Op::LoadPlace { dst: old, place }, target.span);
+                    let right = self.expr(value, Some(&ty))?;
+                    self.binary(op, old, right, span)?
+                } else {
+                    self.expr(value, Some(&ty))?
+                };
+                src = self.coerce(src, Some(&ty), span)?;
+                self.emit(Op::StorePlace { place, src }, span);
             }
             _ => {
                 return Err(LowerError::unsupported(
@@ -2335,6 +4168,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         iterable: &Expr,
         body: &[Stmt],
         active: bool,
+        identity: Option<BindingId>,
         span: Span,
     ) -> Result<()> {
         self.push_scope(Scope::default(), span);
@@ -2357,7 +4191,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             };
             let end_reg = self.bound(end)?;
             let counter = self.copy(first, span)?;
-            self.bind(name, counter, false, span)?;
+            self.bind(name, counter, false, identity, false, span)?;
             let one = self.constant(ValueType::int(), Constant::Int(1), span)?;
             let start_pc = self.pc();
             let cmp = self.binary(
@@ -2433,8 +4267,15 @@ impl<'a, 'b> Builder<'a, 'b> {
             let len = self.len(base, span)?;
             let counter = self.constant(ValueType::int(), Constant::Int(0), span)?;
             let one = self.constant(ValueType::int(), Constant::Int(1), span)?;
-            let item = self.alloc(elem, span)?;
-            self.bind(name, item, false, span)?;
+            let item = self.alloc(elem.clone(), span)?;
+            let item_place = if self.addressed(identity, name) {
+                let place = self.alloc(ValueType::Place(Box::new(elem)), span)?;
+                self.bind(name, place, false, identity, true, span)?;
+                Some(place)
+            } else {
+                self.bind(name, item, false, identity, false, span)?;
+                None
+            };
             let start = self.pc();
             let cmp = self.binary(BinaryOp::Lt, counter, len, span)?;
             let branch = self.branch(cmp, span);
@@ -2447,6 +4288,15 @@ impl<'a, 'b> Builder<'a, 'b> {
                 },
                 span,
             );
+            if let Some(place) = item_place {
+                self.emit(
+                    Op::PlaceNew {
+                        dst: place,
+                        src: item,
+                    },
+                    span,
+                );
+            }
             self.loops.push(Loop {
                 scope_depth: self.scopes.len(),
                 ..Loop::default()
@@ -2489,4 +4339,83 @@ fn control_body(body: &[Stmt]) -> bool {
         StmtKind::Match { arms, .. } => arms.iter().any(|a| control_body(&a.body)),
         _ => false,
     })
+}
+
+#[cfg(test)]
+mod checked_identity_tests {
+    use super::*;
+
+    #[test]
+    fn checked_identity_reads_and_writes_ignore_debug_spelling() {
+        let checked = crate::compile_checked(
+            "func main()int{var value=1;value+=2;{const value=9;assert_eq(value,9);}return value;}",
+        )
+        .unwrap();
+        let mut program = checked.program().clone();
+        let ast::Item::Function(main) = &mut program.items[0] else {
+            panic!()
+        };
+        let StmtKind::Let { name, .. } = &mut main.body[0].kind else {
+            panic!()
+        };
+        *name = "outer_display".into();
+        let StmtKind::Assign { target, .. } = &mut main.body[1].kind else {
+            panic!()
+        };
+        target.kind = ExprKind::Path(vec!["write_display".into()]);
+        let StmtKind::Return(Some(value)) = &mut main.body[3].kind else {
+            panic!()
+        };
+        value.kind = ExprKind::Path(vec!["read_display".into()]);
+        // An internal debug-name rewrite, not a public unchecked source path.
+        let snapshot = crate::hir::CheckedProgram::new(program, checked.semantics().clone());
+        let module = lower_checked(&snapshot, "main").unwrap();
+        assert_eq!(
+            super::super::execute::execute(&module)
+                .unwrap()
+                .value
+                .as_int(),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn checked_identity_parameters_and_calls_ignore_debug_spelling() {
+        let checked = crate::compile_checked(
+            "func id[T](value T)T{return value;}func main()int8{return id[int8](7);}",
+        )
+        .unwrap();
+        let mut program = checked.program().clone();
+        let ast::Item::Function(id) = &mut program.items[0] else {
+            panic!()
+        };
+        id.params[0].name = "parameter_display".into();
+        let StmtKind::Return(Some(value)) = &mut id.body[0].kind else {
+            panic!()
+        };
+        value.kind = ExprKind::Path(vec!["parameter_read_display".into()]);
+        let ast::Item::Function(main) = &mut program.items[1] else {
+            panic!()
+        };
+        let StmtKind::Return(Some(call)) = &mut main.body[0].kind else {
+            panic!()
+        };
+        let ExprKind::Call {
+            callee, type_args, ..
+        } = &mut call.kind
+        else {
+            panic!()
+        };
+        callee.kind = ExprKind::Path(vec!["callee_display".into()]);
+        *type_args = vec![Type::named("string")]; // Checked type arguments, not AST hints, win.
+        let snapshot = crate::hir::CheckedProgram::new(program, checked.semantics().clone());
+        let module = lower_checked(&snapshot, "main").unwrap();
+        assert_eq!(
+            super::super::execute::execute(&module)
+                .unwrap()
+                .value
+                .as_int(),
+            Some(7)
+        );
+    }
 }

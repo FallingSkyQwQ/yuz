@@ -44,7 +44,7 @@ impl std::fmt::Display for Diagnostic {
 }
 impl std::error::Error for Diagnostic {}
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Type {
     Named(String, Vec<Type>),
     Slice(Box<Type>),
@@ -61,13 +61,13 @@ impl Type {
     }
 }
 /// A callable signature, independent of its named/anonymous value identity.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct FunctionType {
     pub params: Vec<FunctionParameter>,
     pub return_type: Box<Type>,
     pub throws: bool,
 }
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct FunctionParameter {
     pub ty: Type,
     pub mutable: bool,
@@ -198,8 +198,20 @@ pub struct Program {
     pub items: Vec<Item>,
 }
 
+/// Structural identity inside one checked program snapshot. Reassigned before
+/// checking imported or deserialized ASTs; neither spans nor addresses are IDs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct NodeId(pub u32);
+impl Default for NodeId {
+    fn default() -> Self {
+        Self(u32::MAX)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Expr {
+    #[serde(default)]
+    pub id: NodeId,
     pub kind: ExprKind,
     pub span: Span,
 }
@@ -302,6 +314,8 @@ pub enum BinaryOp {
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Stmt {
+    #[serde(default)]
+    pub id: NodeId,
     pub kind: StmtKind,
     pub span: Span,
 }

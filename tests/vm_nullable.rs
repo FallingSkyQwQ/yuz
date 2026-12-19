@@ -209,11 +209,7 @@ fn assignments_invalidate_proofs_and_nullable_to_payload_is_not_a_cast() {
     ] {
         assert!(yuz::compile(source).is_err(), "{source}");
     }
-    for source in [
-        "func change(ref value int?){value=null;}func main(){var value int?=1;change(ref value);}",
-        "func main(){const value int?=1;const read=()=>value;std.io.println(read());}",
-        "struct Point{x int;}func main(){const point Point?=null;std.io.println(point?.x??1);}",
-    ] {
+    for source in ["func main(){const value int?=1;const read=()=>value;std.io.println(read());}"] {
         let program = yuz::compile(source).unwrap();
         assert!(
             matches!(
@@ -223,6 +219,24 @@ fn assignments_invalidate_proofs_and_nullable_to_payload_is_not_a_cast() {
             "{source}"
         );
     }
+    // Ref parameters to nullable locals now use the general place ABI.
+    let source = "func change(ref value int?){value=null;}func main(){var value int?=1;change(ref value);assert(value==null);std.io.println(value??0);}";
+    let program = yuz::compile(source).unwrap();
+    let module = vm::lower::lower(&program, "main").unwrap();
+    vm::verify::verify(&module).unwrap();
+    let actual = vm::execute::execute(&module).unwrap();
+    let reference = yuz::runtime::execute(&program).unwrap();
+    assert_eq!(actual.stdout, reference.stdout);
+    assert_eq!(actual.value.to_string(), reference.value.to_string());
+    // Safe field reads through a nullable struct are now supported bytecode,
+    // not a reference-only fallback.
+    let program = yuz::compile(
+        "struct Point{x int;}func main(){const point Point?=null;std.io.println(point?.x??1);}",
+    )
+    .unwrap();
+    let module = vm::lower::lower(&program, "main").unwrap();
+    vm::verify::verify(&module).unwrap();
+    assert_eq!(vm::execute::execute(&module).unwrap().stdout, "1\n");
 }
 #[test]
 fn collection_nullable_elements_functions_and_cached_generics_stay_in_vm() {
@@ -634,12 +648,10 @@ fn nullable_type_depth_and_size_are_verified_inside_every_container() {
             Op::Return { src: 0 },
         ],
     );
-    assert!(
-        vm::verify::verify(&module)
-            .unwrap_err()
-            .message
-            .contains("size")
-    );
+    // Nullable null allocates no array backing; a large but addressable type
+    // must not be rejected by the removed one-million-element quota.
+    vm::verify::verify(&module).unwrap();
+    assert_eq!(vm::execute::execute(&module).unwrap().value, Value::Null);
 }
 #[test]
 fn nullable_ops_and_types_are_declined_by_native_scalar_emission() {

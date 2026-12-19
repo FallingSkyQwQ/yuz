@@ -4,16 +4,19 @@ use super::ir::*;
 use crate::ast::{BinaryOp, Diagnostic, Span, UnaryOp};
 use std::collections::VecDeque;
 
-pub(crate) const MAX_ELEMENTS: usize = 1_048_576;
-pub(crate) const MAX_STRING_BYTES: usize = 16 * 1024 * 1024;
 const MAX_FUNCTIONS: usize = 4096;
 const MAX_REGISTERS: usize = 16_384;
 pub(crate) const MAX_CODE: usize = 262_144;
 pub(crate) const MAX_TOTAL: usize = 1_048_576;
 const MAX_CFG_WORDS: usize = 4_194_304;
 const MAX_CFG_WORK: usize = 67_108_864;
-const MAX_TYPE_DEPTH: usize = 16;
+pub(crate) const MAX_TYPE_DEPTH: usize = 16;
 
+pub(crate) fn is_method(f: &Function) -> bool {
+    matches!(f.code.first().map(|i| &i.op), Some(Op::Method))
+        || matches!(f.code.first().map(|i| &i.op), Some(Op::Throws))
+            && matches!(f.code.get(1).map(|i| &i.op), Some(Op::Method))
+}
 fn err(message: impl Into<String>, span: Span) -> Diagnostic {
     Diagnostic::new(format!("bytecode verification: {}", message.into()), span)
 }
@@ -34,10 +37,16 @@ fn bound(
 }
 
 // Validate depth before using derived equality or recursively walking a type.
-fn validate_type(ty: &ValueType, span: Span, nodes: &mut usize) -> Result<(), Diagnostic> {
-    let mut todo = vec![(ty, 0usize)];
-    let mut product = 1usize;
-    while let Some((ty, depth)) = todo.pop() {
+// Place types are only allowed at the top level of a parameter or register, never
+// as a return type or inside a composite/reference type.
+fn validate_type(
+    ty: &ValueType,
+    span: Span,
+    nodes: &mut usize,
+    allow_place: bool,
+) -> Result<(), Diagnostic> {
+    let mut todo = vec![(ty, 0usize, 1usize, allow_place)];
+    while let Some((ty, depth, product, allow_place)) = todo.pop() {
         bound(nodes, 1, MAX_TOTAL, "type nodes", span)?;
         if depth > MAX_TYPE_DEPTH {
             return Err(err("type nesting exceeds limit 16", span));
@@ -52,21 +61,81 @@ fn validate_type(ty: &ValueType, span: Span, nodes: &mut usize) -> Result<(), Di
             ValueType::Float { bits } if !matches!(bits, 32 | 64) => {
                 return Err(err("invalid float width (expected 32 or 64)", span));
             }
-            ValueType::Array { element, len } => {
-                if *len > MAX_ELEMENTS {
-                    return Err(err("array length exceeds element limit", span));
+            ValueType::Place(inner) => {
+                if !allow_place {
+                    return Err(err(
+                        "place type is only allowed as a top-level parameter or register type",
+                        span,
+                    ));
                 }
-                product = product
+                if matches!(inner.as_ref(), ValueType::Place(_)) {
+                    return Err(err("nested place type is not allowed", span));
+                }
+                todo.push((inner, depth + 1, product, false));
+            }
+            ValueType::Array { element, len } => {
+                if *len > isize::MAX as usize / std::mem::size_of::<super::execute::Value>() {
+                    return Err(err(
+                        "array length exceeds addressable allocation range",
+                        span,
+                    ));
+                }
+                let product = product
                     .checked_mul((*len).max(1))
                     .ok_or_else(|| err("nested array size overflow", span))?;
-                if product > MAX_ELEMENTS {
-                    return Err(err("nested array size exceeds element limit", span));
-                }
-                todo.push((element, depth + 1));
+                todo.push((element, depth + 1, product, false));
             }
             ValueType::Nullable(element)
             | ValueType::Slice { element }
-            | ValueType::List { element } => todo.push((element, depth + 1)),
+            | ValueType::List { element } => todo.push((element, depth + 1, product, false)),
+            ValueType::Enum {
+                name,
+                arguments,
+                variants,
+                ..
+            } => {
+                if name.is_empty() {
+                    return Err(err("empty enum type name", span));
+                }
+                if variants.len() > u32::MAX as usize {
+                    return Err(err("enum discriminant count exceeds representation", span));
+                }
+                let mut names = std::collections::BTreeSet::new();
+                for variant in variants {
+                    if variant.name.is_empty() || !names.insert(&variant.name) {
+                        return Err(err("empty or duplicate enum variant name", span));
+                    }
+                    if variant.payload.len() > u32::MAX as usize {
+                        return Err(err("enum payload count exceeds representation", span));
+                    }
+                    for ty in &variant.payload {
+                        todo.push((ty, depth + 1, product, false));
+                    }
+                }
+                for argument in arguments {
+                    todo.push((argument, depth + 1, 1, false));
+                }
+            }
+            ValueType::Struct {
+                name,
+                arguments,
+                fields,
+                ..
+            } => {
+                if name.is_empty() {
+                    return Err(err("empty struct type name", span));
+                }
+                let mut names = std::collections::BTreeSet::new();
+                for field in fields {
+                    if field.name.is_empty() || !names.insert(&field.name) {
+                        return Err(err("empty or duplicate struct field name", span));
+                    }
+                    todo.push((&field.ty, depth + 1, product, false));
+                }
+                for argument in arguments {
+                    todo.push((argument, depth + 1, 1, false));
+                }
+            }
             _ => {}
         }
     }
@@ -122,12 +191,21 @@ pub fn verify(module: &Module) -> Result<(), Diagnostic> {
         bound(
             &mut strings,
             f.name.len(),
-            MAX_STRING_BYTES,
+            isize::MAX as usize,
             "string bytes",
             f.span,
         )?;
         if f.params.len() > f.registers.len() {
             return Err(err("parameter count exceeds register count", f.span));
+        }
+        if is_method(f) && !f.params.first().is_some_and(|p| {
+            p.mutable
+                && matches!(
+                    &p.ty,
+                    ValueType::Place(inner) if matches!(inner.as_ref(), ValueType::Struct { .. })
+                )
+        }) {
+            return Err(err("method requires a concrete receiver signature", f.span));
         }
         if f.preserve.len() > f.registers.len() {
             return Err(err("preserve metadata exceeds register count", f.span));
@@ -142,20 +220,86 @@ pub fn verify(module: &Module) -> Result<(), Diagnostic> {
             }
             *seen = true;
         }
-        validate_type(&f.return_type, f.span, &mut nodes)?;
+        validate_type(&f.return_type, f.span, &mut nodes, false)?;
         for t in &f.registers {
-            validate_type(t, f.span, &mut nodes)?;
+            validate_type(t, f.span, &mut nodes, true)?;
         }
         for (i, p) in f.params.iter().enumerate() {
-            validate_type(&p.ty, f.span, &mut nodes)?;
+            validate_type(&p.ty, f.span, &mut nodes, true)?;
+            let receiver_param = i == 0 && is_method(f);
             if p.mutable {
-                return Err(err(
-                    "mutable parameters are not supported by this VM",
-                    f.span,
-                ));
+                if receiver_param {
+                    if !matches!(
+                        &p.ty,
+                        ValueType::Place(inner)
+                            if matches!(inner.as_ref(), ValueType::Struct { .. })
+                    ) {
+                        return Err(err(
+                            "method receiver parameter must be a struct place",
+                            f.span,
+                        ));
+                    }
+                } else if !matches!(
+                    &p.ty,
+                    ValueType::Place(inner)
+                        if !matches!(inner.as_ref(), ValueType::Place(_))
+                ) {
+                    return Err(err(
+                        "mutable parameters require a place reference type",
+                        f.span,
+                    ));
+                }
+            } else if matches!(p.ty, ValueType::Place(_)) {
+                return Err(err("place parameters must be mutable", f.span));
             }
             if p.ty != f.registers[i] {
                 return Err(err("parameter/register type mismatch", f.span));
+            }
+        }
+    }
+    let mut layouts = std::collections::BTreeMap::new();
+    for f in &module.functions {
+        let mut todo = vec![&f.return_type];
+        todo.extend(f.registers.iter());
+        todo.extend(f.params.iter().map(|p| &p.ty));
+        while let Some(ty) = todo.pop() {
+            match ty {
+                ValueType::Struct {
+                    symbol,
+                    arguments,
+                    fields,
+                    ..
+                } => {
+                    let key = (*symbol, arguments.as_slice());
+                    if let Some(previous) = layouts.insert(key, ty)
+                        && previous != ty
+                    {
+                        return Err(err("inconsistent nominal struct layout", f.span));
+                    }
+                    todo.extend(arguments.iter());
+                    todo.extend(fields.iter().map(|field| &field.ty));
+                }
+                ValueType::Enum {
+                    symbol,
+                    arguments,
+                    variants,
+                    ..
+                } => {
+                    let key = (*symbol, arguments.as_slice());
+                    if let Some(previous) = layouts.insert(key, ty)
+                        && previous != ty
+                    {
+                        return Err(err("inconsistent nominal enum layout", f.span));
+                    }
+                    todo.extend(arguments.iter());
+                    todo.extend(variants.iter().flat_map(|variant| variant.payload.iter()));
+                }
+                ValueType::Nullable(t)
+                | ValueType::Array { element: t, .. }
+                | ValueType::List { element: t }
+                | ValueType::Slice { element: t }
+                | ValueType::Place(t) => todo.push(t),
+                _ => {}
             }
         }
     }
@@ -166,7 +310,10 @@ pub fn verify(module: &Module) -> Result<(), Diagnostic> {
                 return Err(err("invalid instruction span", instruction.span));
             }
             match &instruction.op {
-                Op::Call { args, .. } | Op::Builtin { args, .. } => bound(
+                Op::Call { args, .. }
+                | Op::MethodCall { args, .. }
+                | Op::Builtin { args, .. }
+                | Op::HostCall { args, .. } => bound(
                     &mut operands,
                     args.len(),
                     MAX_TOTAL,
@@ -178,6 +325,8 @@ pub fn verify(module: &Module) -> Result<(), Diagnostic> {
                     captures: values, ..
                 }
                 | Op::Array { values, .. }
+                | Op::Struct { values, .. }
+                | Op::Enum { values, .. }
                 | Op::List { values, .. } => bound(
                     &mut operands,
                     values.len(),
@@ -191,14 +340,14 @@ pub fn verify(module: &Module) -> Result<(), Diagnostic> {
                 } => bound(
                     &mut strings,
                     s.len(),
-                    MAX_STRING_BYTES,
+                    isize::MAX as usize,
                     "string bytes",
                     instruction.span,
                 )?,
                 Op::Trap { message } => bound(
                     &mut strings,
                     message.len(),
-                    MAX_STRING_BYTES,
+                    isize::MAX as usize,
                     "string bytes",
                     instruction.span,
                 )?,
@@ -232,7 +381,49 @@ fn validate_instruction(module: &Module, f: &Function, i: &Instruction) -> Resul
         if ok { Ok(()) } else { Err(err(message, span)) }
     };
     let target = |t: u32| require((t as usize) < f.code.len(), "branch target out of bounds");
+    if let Some(dst) = destination(&i.op) {
+        if is_method(f) && dst == 0 {
+            return Err(err("method cannot rebind this", span));
+        }
+        if let Some(param) = f.params.get(dst as usize)
+            && matches!(param.ty, T::Place(_))
+        {
+            return Err(err("cannot rebind ref parameter", span));
+        }
+    }
     match &i.op {
+        Op::Method => require(
+            f.params.first().is_some_and(|p| {
+                p.mutable
+                    && matches!(
+                        &p.ty,
+                        T::Place(inner) if matches!(inner.as_ref(), T::Struct { .. })
+                    )
+            }),
+            "Method requires a concrete mutable receiver parameter",
+        ),
+        Op::MethodCall {
+            dst,
+            function,
+            receiver,
+            args,
+        } => {
+            let callee = module
+                .functions
+                .get(*function as usize)
+                .ok_or_else(|| err("method function ID out of bounds", span))?;
+            require(is_method(callee), "method call requires receiver ABI")?;
+            require(
+                args.len().checked_add(1) == Some(callee.params.len()),
+                "method argument count mismatch",
+            )?;
+            same(ty(*receiver)?, &callee.params[0].ty)?;
+            same(ty(*dst)?, &callee.return_type)?;
+            for (src, param) in args.iter().zip(&callee.params[1..]) {
+                same(ty(*src)?, &param.ty)?;
+            }
+            Ok(())
+        }
         Op::Throws | Op::ScopeExit | Op::HandlerExit | Op::CleanupEnd => Ok(()),
         Op::Panic { src } => {
             ty(*src)?;
@@ -409,6 +600,10 @@ fn validate_instruction(module: &Module, f: &Function, i: &Instruction) -> Resul
                 .get(*function as usize)
                 .ok_or_else(|| err("call function ID out of bounds", span))?;
             require(
+                !is_method(callee),
+                "ordinary call cannot copy a method receiver",
+            )?;
+            require(
                 args.len() == callee.params.len(),
                 "call argument count mismatch",
             )?;
@@ -420,6 +615,141 @@ fn validate_instruction(module: &Module, f: &Function, i: &Instruction) -> Resul
         }
         Op::Return { src } => same(ty(*src)?, &f.return_type),
         Op::Trap { .. } => Ok(()),
+        Op::Enum { dst, tag, values } => {
+            let T::Enum { variants, .. } = ty(*dst)? else {
+                return Err(err("enum destination must have an enum type", span));
+            };
+            let variant = variants
+                .get(*tag as usize)
+                .ok_or_else(|| err("enum tag out of bounds", span))?;
+            require(
+                variant.payload.len() == values.len(),
+                "enum payload count mismatch",
+            )?;
+            for (ty_expected, src) in variant.payload.iter().zip(values) {
+                same(ty(*src)?, ty_expected)?;
+            }
+            Ok(())
+        }
+        Op::EnumTag { dst, src } => {
+            require(
+                matches!(ty(*src)?, T::Enum { .. }),
+                "enum tag source must be enum",
+            )?;
+            same(ty(*dst)?, &T::int())
+        }
+        Op::EnumPayload {
+            dst,
+            src,
+            tag,
+            index,
+        } => {
+            let T::Enum { variants, .. } = ty(*src)? else {
+                return Err(err("enum payload source must be enum", span));
+            };
+            let variant = variants
+                .get(*tag as usize)
+                .ok_or_else(|| err("enum tag out of bounds", span))?;
+            let payload = variant
+                .payload
+                .get(*index as usize)
+                .ok_or_else(|| err("enum payload index out of bounds", span))?;
+            same(ty(*dst)?, payload)
+        }
+        Op::Struct { dst, values } => {
+            let T::Struct { fields, .. } = ty(*dst)? else {
+                return Err(err("struct destination must have a struct type", span));
+            };
+            require(fields.len() == values.len(), "struct field count mismatch")?;
+            for (field, src) in fields.iter().zip(values) {
+                same(ty(*src)?, &field.ty)?;
+            }
+            Ok(())
+        }
+        Op::Field { dst, base, field } | Op::ProjectField { dst, base, field } => {
+            let T::Struct { fields, .. } = ty(*base)? else {
+                return Err(err("field base must have a struct type", span));
+            };
+            let field = fields
+                .get(*field as usize)
+                .ok_or_else(|| err("struct field index out of bounds", span))?;
+            same(ty(*dst)?, &field.ty)
+        }
+        Op::StoreField { base, field, value } => {
+            let T::Struct { fields, .. } = ty(*base)? else {
+                return Err(err("store field base must have a struct type", span));
+            };
+            let field = fields
+                .get(*field as usize)
+                .ok_or_else(|| err("struct field index out of bounds", span))?;
+            same(ty(*value)?, &field.ty)
+        }
+        Op::PlaceNew { dst, src } => {
+            let source = ty(*src)?;
+            require(
+                !matches!(source, T::Place(_)),
+                "place source cannot be a place",
+            )?;
+            let expected = T::Place(Box::new(source.clone()));
+            same(ty(*dst)?, &expected)
+        }
+        Op::LoadPlace { dst, place } => {
+            let T::Place(inner) = ty(*place)? else {
+                return Err(err("load place source must be a place", span));
+            };
+            same(ty(*dst)?, inner.as_ref())
+        }
+        Op::StorePlace { place, src } => {
+            let T::Place(inner) = ty(*place)? else {
+                return Err(err("store place target must be a place", span));
+            };
+            same(ty(*src)?, inner.as_ref())
+        }
+        Op::PlaceField { dst, base, field } => {
+            let T::Place(inner) = ty(*base)? else {
+                return Err(err("place field base must be a place", span));
+            };
+            let T::Struct { fields, .. } = inner.as_ref() else {
+                return Err(err("place field base must reference a struct", span));
+            };
+            let field = fields
+                .get(*field as usize)
+                .ok_or_else(|| err("struct field index out of bounds", span))?;
+            same(ty(*dst)?, &T::Place(Box::new(field.ty.clone())))
+        }
+        Op::PlaceIndex { dst, base, index } => {
+            let T::Place(inner) = ty(*base)? else {
+                return Err(err("place index base must be a place", span));
+            };
+            let element = match inner.as_ref() {
+                T::Array { element, .. } | T::List { element } | T::Slice { element } => element,
+                _ => {
+                    return Err(err(
+                        "place index base must reference an array, List or slice",
+                        span,
+                    ));
+                }
+            };
+            require(
+                matches!(ty(*index)?, T::Int { .. }),
+                "place index must be integer",
+            )?;
+            same(ty(*dst)?, &T::Place(element.clone()))
+        }
+        Op::ProjectIndex { dst, base, index } => {
+            let element = ty(*base)?
+                .element()
+                .ok_or_else(|| err("projected index base must be a collection", span))?;
+            require(
+                matches!(element, T::Array { .. } | T::Struct { .. }),
+                "projected index requires an aggregate element",
+            )?;
+            require(
+                matches!(ty(*index)?, T::Int { .. }),
+                "projected index must be integer",
+            )?;
+            same(ty(*dst)?, element)
+        }
         Op::Array { dst, values } => {
             let T::Array { element, len } = ty(*dst)? else {
                 return Err(err("array destination must be array", span));
@@ -434,10 +764,7 @@ fn validate_instruction(module: &Module, f: &Function, i: &Instruction) -> Resul
             let T::List { element } = ty(*dst)? else {
                 return Err(err("list destination must be List", span));
             };
-            require(
-                values.len() <= MAX_ELEMENTS,
-                "list element count exceeds limit",
-            )?;
+
             for r in values {
                 same(ty(*r)?, element)?;
             }
@@ -521,6 +848,17 @@ fn validate_instruction(module: &Module, f: &Function, i: &Instruction) -> Resul
             )?;
             same(ty(*dst)?, &T::int())
         }
+        Op::HostCall { dst, call, args } => {
+            require(
+                args.len() == call.contract().arity(),
+                "host argument count mismatch",
+            )?;
+            let args = args
+                .iter()
+                .map(|r| ty(*r).cloned())
+                .collect::<Result<Vec<_>, _>>()?;
+            super::host::validate(*call, &args, ty(*dst)?).map_err(|message| err(message, span))
+        }
         Op::Builtin { dst, builtin, args } => {
             // Validate bounds even for operands of wrong-arity builtins.
             for r in args {
@@ -544,6 +882,7 @@ pub(crate) fn destination(op: &Op) -> Option<Register> {
         Op::ErrorNew { dst, .. }
         | Op::ErrorMessage { dst, .. }
         | Op::ReadText { dst, .. }
+        | Op::HostCall { dst, .. }
         | Op::Constant { dst, .. }
         | Op::Copy { dst, .. }
         | Op::Alias { dst, .. }
@@ -557,7 +896,19 @@ pub(crate) fn destination(op: &Op) -> Option<Register> {
         | Op::Binary { dst, .. }
         | Op::Cast { dst, .. }
         | Op::Call { dst, .. }
+        | Op::MethodCall { dst, .. }
         | Op::Array { dst, .. }
+        | Op::Struct { dst, .. }
+        | Op::Enum { dst, .. }
+        | Op::EnumTag { dst, .. }
+        | Op::EnumPayload { dst, .. }
+        | Op::Field { dst, .. }
+        | Op::ProjectField { dst, .. }
+        | Op::ProjectIndex { dst, .. }
+        | Op::PlaceNew { dst, .. }
+        | Op::LoadPlace { dst, .. }
+        | Op::PlaceField { dst, .. }
+        | Op::PlaceIndex { dst, .. }
         | Op::List { dst, .. }
         | Op::Push { dst, .. }
         | Op::Clone { dst, .. }
@@ -573,6 +924,8 @@ pub(crate) fn reads(op: &Op, mut visit: impl FnMut(Register)) {
     match op {
         Op::ErrorNew { message: src, .. }
         | Op::ErrorMessage { src, .. }
+        | Op::EnumTag { src, .. }
+        | Op::EnumPayload { src, .. }
         | Op::ReadText { key: src, .. }
         | Op::Throw { src }
         | Op::Panic { src }
@@ -592,12 +945,24 @@ pub(crate) fn reads(op: &Op, mut visit: impl FnMut(Register)) {
             visit(*right);
         }
         Op::Branch { condition, .. } => visit(*condition),
-        Op::Defer { captures: args, .. } | Op::Call { args, .. } | Op::Builtin { args, .. } => {
+        Op::MethodCall { receiver, args, .. } => {
+            visit(*receiver);
+            for src in args {
+                visit(*src);
+            }
+        }
+        Op::Defer { captures: args, .. }
+        | Op::Call { args, .. }
+        | Op::Builtin { args, .. }
+        | Op::HostCall { args, .. } => {
             for r in args {
                 visit(*r);
             }
         }
-        Op::Array { values, .. } | Op::List { values, .. } => {
+        Op::Array { values, .. }
+        | Op::List { values, .. }
+        | Op::Struct { values, .. }
+        | Op::Enum { values, .. } => {
             for r in values {
                 visit(*r);
             }
@@ -606,7 +971,25 @@ pub(crate) fn reads(op: &Op, mut visit: impl FnMut(Register)) {
             visit(*base);
             visit(*value);
         }
-        Op::Index { base, index, .. } | Op::Get { base, index, .. } => {
+        Op::Index { base, index, .. }
+        | Op::Get { base, index, .. }
+        | Op::ProjectIndex { base, index, .. } => {
+            visit(*base);
+            visit(*index);
+        }
+        Op::Field { base, .. } | Op::ProjectField { base, .. } => visit(*base),
+        Op::StoreField { base, value, .. } => {
+            visit(*base);
+            visit(*value);
+        }
+        Op::PlaceNew { src, .. } => visit(*src),
+        Op::LoadPlace { place, .. } => visit(*place),
+        Op::StorePlace { place, src } => {
+            visit(*place);
+            visit(*src);
+        }
+        Op::PlaceField { base, .. } => visit(*base),
+        Op::PlaceIndex { base, index, .. } => {
             visit(*base);
             visit(*index);
         }
