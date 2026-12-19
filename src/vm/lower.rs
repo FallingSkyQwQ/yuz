@@ -1392,18 +1392,139 @@ impl<'a, 'b> Builder<'a, 'b> {
                 return Ok(false);
             }
             StmtKind::Block(body) => return self.block(body, active),
+            StmtKind::Match { value, arms } => {
+                return self.switch(value, arms, active, span);
+            }
             StmtKind::Throw(_)
             | StmtKind::TryCatch { .. }
             | StmtKind::Scope(_)
-            | StmtKind::Defer(_)
-            | StmtKind::Match { .. } => {
+            | StmtKind::Defer(_) => {
                 return Err(LowerError::unsupported(
-                    "scope, defer and match are not supported by bytecode",
+                    "scope and defer are not supported by bytecode",
                     span,
                 ));
             }
         }
         Ok(true)
+    }
+    fn switch(
+        &mut self,
+        value: &Expr,
+        arms: &[ast::MatchArm],
+        active: bool,
+        span: Span,
+    ) -> Result<bool> {
+        // expr produces a value snapshot (including by-value Array Copy).
+        // Own it for the whole decision chain, not the surrounding block:
+        // arm exits and nearest-loop transfers must release it as well.
+        let value = self.expr(value, None)?;
+        let ty = self.ty(value).clone();
+        self.scopes.push(Scope {
+            locals: BTreeMap::new(),
+            owned: vec![value],
+        });
+        self.preserve.insert(value);
+        let mut open = true;
+        let mut bools = [false; 2];
+        let mut ints = BTreeSet::new();
+        let mut strings = BTreeSet::new();
+        let mut exits = Vec::new();
+        let mut falls = false;
+        for arm in arms {
+            // None is an unconditional match. An impossible/duplicate arm is
+            // still lowered and validated, but cannot affect active breaks or
+            // the switch's fallthrough result.
+            let mut possible = open;
+            let constant = match &arm.pattern {
+                ast::Pattern::Wildcard | ast::Pattern::Binding(_) => None,
+                ast::Pattern::Bool(n) if ty == ValueType::Bool => {
+                    possible &= !bools[usize::from(*n)];
+                    bools[usize::from(*n)] = true;
+                    if bools.iter().all(|seen| *seen) {
+                        None // The only remaining bool value: no partial exit.
+                    } else {
+                        Some(Constant::Bool(*n))
+                    }
+                }
+                ast::Pattern::Int(n) if matches!(ty, ValueType::Int { .. }) => {
+                    let ValueType::Int { bits, signed } = ty else {
+                        unreachable!()
+                    };
+                    // Check the mathematical range BEFORE constructing the
+                    // typed constant; VM constants intentionally wrap to width.
+                    let in_range = if signed {
+                        let bound = 1i128 << (bits - 1);
+                        (-bound..bound).contains(&i128::from(*n))
+                    } else {
+                        *n >= 0 && u128::from(*n as u64) < (1u128 << bits)
+                    };
+                    possible &= in_range && ints.insert(*n);
+                    Some(Constant::Int(*n as u64))
+                }
+                ast::Pattern::String(n) if ty == ValueType::String => {
+                    possible &= strings.insert(n.clone());
+                    Some(Constant::String(n.clone()))
+                }
+                ast::Pattern::Variant(..) => {
+                    return Err(LowerError::unsupported(
+                        "enum patterns are not supported by bytecode",
+                        arm.span,
+                    ));
+                }
+                _ => return Err(LowerError::invalid("pattern/value type mismatch", arm.span)),
+            };
+            let mut branch = None;
+            let mut skip = None;
+            if !possible {
+                skip = Some(self.jump(arm.span));
+            } else if let Some(constant) = constant {
+                let case = self.constant(ty.clone(), constant, arm.span)?;
+                let equal = self.binary(BinaryOp::Eq, value, case, arm.span)?;
+                branch = Some(self.branch(equal, arm.span));
+            } else {
+                open = false;
+            }
+            let yes = self.pc();
+            self.scopes.push(Scope::default());
+            if let ast::Pattern::Binding(name) = &arm.pattern {
+                if name != "_" {
+                    let binding = self.copy(value, arm.span)?;
+                    self.bind(name, binding, false, arm.span)?;
+                }
+            }
+            let arm_falls = self.block(&arm.body, active && possible)?;
+            if arm_falls {
+                self.release_scopes(self.scopes.len() - 1, None, arm.span);
+                exits.push(self.jump(arm.span));
+            }
+            self.scopes.pop();
+            falls |= possible && arm_falls;
+            let no = self.pc();
+            if let Some(branch) = branch {
+                self.patch_branch(branch, yes, no);
+            }
+            if let Some(skip) = skip {
+                self.patch_jump(skip, no);
+            }
+        }
+        if open {
+            self.emit(
+                Op::Trap {
+                    message: "non-exhaustive match: no arm matched".into(),
+                },
+                span,
+            );
+        }
+        let end = self.pc();
+        for exit in exits {
+            self.patch_jump(exit, end);
+        }
+        // A join target exists even when all arms terminate (dead jumps are
+        // structurally checked). Terminals themselves tear down the frame or
+        // release the appropriate lexical scopes before their loop jump.
+        self.release_scopes(self.scopes.len() - 1, None, span);
+        self.scopes.pop();
+        Ok(falls)
     }
     fn finish_loop(&mut self, next: u32, end: u32) -> bool {
         let frame = self.loops.pop().expect("owned loop");

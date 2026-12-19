@@ -917,6 +917,7 @@ fn execute_inner(
         steps += 1;
         frame.pc += 1;
         match &instruction.op {
+            Op::Trap { message } => return Err(Diagnostic::new(message.clone(), span)),
             Op::Drop { src } => {
                 let slot = frame
                     .registers

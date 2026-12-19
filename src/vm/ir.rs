@@ -98,6 +98,10 @@ pub enum Op {
     Return {
         src: Register,
     },
+    /// Unconditional diagnostic termination; not a language throw.
+    Trap {
+        message: String,
+    },
     Array {
         dst: Register,
         values: Vec<Register>,

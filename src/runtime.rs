@@ -3072,7 +3072,17 @@ impl<'a> Runtime<'a> {
                 }
                 Ok(true)
             }
-            Pattern::Int(n) => Ok(v.as_int() == Some(*n)),
+            // Match mathematical values, not the signed interpretation of a
+            // uint64 bit pattern. Keep as_int's other callers unchanged.
+            Pattern::Int(n) => Ok(match v {
+                Value::Integer {
+                    value,
+                    unsigned: true,
+                    ..
+                } => *n >= 0 && (*value as u64) == (*n as u64),
+                Value::Int(value) | Value::Integer { value, .. } => value == n,
+                _ => false,
+            }),
             Pattern::Bool(n) => Ok(matches!(v,Value::Bool(i) if i==n)),
             Pattern::String(n) => Ok(matches!(v,Value::String(i) if i==n)),
             Pattern::Variant(path, patterns) => {

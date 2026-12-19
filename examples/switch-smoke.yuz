@@ -1,0 +1,26 @@
+use std.string as text;
+
+func choose(value int) string {
+    switch value {
+        case 1: return "猫";
+        case 2: return "😀";
+        default: return "Yuz";
+    }
+}
+
+func main() {
+    const parts = [choose(1), choose(2), choose(3)];
+    switch text.join(parts, "+") {
+        case "猫+😀+Yuz": std.io.println("matched");
+        default: std.io.println("wrong");
+    }
+    var total = 0;
+    for index in 0..5 {
+        switch index {
+            case 1: continue;
+            case 4: break;
+            case current: total += current;
+        }
+    }
+    std.io.println(total);
+}

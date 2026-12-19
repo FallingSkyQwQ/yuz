@@ -163,7 +163,11 @@ fn optimize_function(
         // An existing Drop has no reads/destination and needs no optimization.
         if matches!(
             instruction.op,
-            Op::Jump { .. } | Op::Branch { .. } | Op::Return { .. } | Op::Drop { .. }
+            Op::Jump { .. }
+                | Op::Branch { .. }
+                | Op::Return { .. }
+                | Op::Trap { .. }
+                | Op::Drop { .. }
         ) {
             continue;
         }

@@ -187,6 +187,13 @@ pub fn verify(module: &Module) -> Result<(), Diagnostic> {
                     "string bytes",
                     instruction.span,
                 )?,
+                Op::Trap { message } => bound(
+                    &mut strings,
+                    message.len(),
+                    MAX_STRING_BYTES,
+                    "string bytes",
+                    instruction.span,
+                )?,
                 _ => {}
             }
             validate_instruction(module, f, instruction)?;
@@ -307,6 +314,7 @@ fn validate_instruction(module: &Module, f: &Function, i: &Instruction) -> Resul
             Ok(())
         }
         Op::Return { src } => same(ty(*src)?, &f.return_type),
+        Op::Trap { .. } => Ok(()),
         Op::Array { dst, values } => {
             let T::Array { element, len } = ty(*dst)? else {
                 return Err(err("array destination must be array", span));
@@ -500,7 +508,7 @@ pub(crate) fn successors(f: &Function, pc: usize) -> [Option<usize>; 2] {
         Op::Branch {
             if_true, if_false, ..
         } => [Some(if_true as usize), Some(if_false as usize)],
-        Op::Return { .. } => [None, None],
+        Op::Return { .. } | Op::Trap { .. } => [None, None],
         _ => [Some(pc + 1), None],
     }
 }
