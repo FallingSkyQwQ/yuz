@@ -1477,6 +1477,50 @@ impl Checker<'_> {
                 self.block(body)?;
                 self.loops -= 1;
             }
+            StmtKind::CFor {
+                init,
+                condition,
+                step,
+                body,
+            } => {
+                self.scopes.push(BTreeMap::new());
+                if let Some(init) = init {
+                    if !matches!(
+                        init.kind,
+                        StmtKind::Let { .. } | StmtKind::Assign { .. } | StmtKind::Expr(_)
+                    ) {
+                        return Err(err(
+                            "for initializer must be a binding, assignment or expression",
+                            init.span,
+                        ));
+                    }
+                    self.stmt(init)?;
+                }
+                if let Some(condition) = condition {
+                    let ty = self.expr(condition, Some(&Type::named("bool")))?;
+                    self.require(&Type::named("bool"), &ty, condition.span)?;
+                }
+                self.refinements.push(
+                    condition
+                        .as_ref()
+                        .map(|e| self.refine(e, true))
+                        .unwrap_or_default(),
+                );
+                self.loops += 1;
+                self.block(body)?;
+                self.loops -= 1;
+                self.refinements.pop();
+                if let Some(step) = step {
+                    if !matches!(step.kind, StmtKind::Assign { .. } | StmtKind::Expr(_)) {
+                        return Err(err(
+                            "for step must be an assignment or expression",
+                            step.span,
+                        ));
+                    }
+                    self.stmt(step)?;
+                }
+                self.scopes.pop();
+            }
             StmtKind::For {
                 name,
                 iterable,
@@ -2654,7 +2698,12 @@ fn returns(body: &[Stmt], exhaustive: &BTreeSet<StatementKey>) -> bool {
                 && !arms.is_empty()
                 && arms.iter().all(|a| returns(&a.body, exhaustive))
         }
-        StmtKind::Loop(body) => !contains_loop_break(body),
+        StmtKind::Loop(body)
+        | StmtKind::CFor {
+            condition: None,
+            body,
+            ..
+        } => !contains_loop_break(body),
         StmtKind::Block(b) | StmtKind::Scope(b) => returns(b, exhaustive),
         _ => false,
     })
@@ -2688,6 +2737,14 @@ fn contains_control(body: &[Stmt]) -> bool {
             else_body,
             ..
         } => contains_control(then_body) || contains_control(else_body),
+        StmtKind::CFor {
+            init, step, body, ..
+        } => {
+            init.iter()
+                .chain(step)
+                .any(|clause| contains_control(std::slice::from_ref(clause.as_ref())))
+                || contains_control(body)
+        }
         StmtKind::While { body, .. }
         | StmtKind::For { body, .. }
         | StmtKind::Loop(body)
@@ -2830,6 +2887,23 @@ fn unstable_names(body: &[Stmt]) -> BTreeSet<String> {
                 StmtKind::For { iterable, body, .. } => {
                     expr(iterable, capture, out);
                     walk(body, capture, out);
+                }
+                StmtKind::CFor {
+                    init,
+                    condition,
+                    step,
+                    body,
+                } => {
+                    if let Some(init) = init {
+                        walk(std::slice::from_ref(init.as_ref()), capture, out);
+                    }
+                    if let Some(condition) = condition {
+                        expr(condition, capture, out);
+                    }
+                    walk(body, capture, out);
+                    if let Some(step) = step {
+                        walk(std::slice::from_ref(step.as_ref()), capture, out);
+                    }
                 }
                 StmtKind::Loop(b)
                 | StmtKind::Block(b)

@@ -1698,6 +1698,55 @@ impl<'a, 'b> Builder<'a, 'b> {
                 let has_break = self.finish_loop(start, end);
                 return Ok(has_break);
             }
+            StmtKind::CFor {
+                init,
+                condition,
+                step,
+                body,
+            } => {
+                self.scopes.push(Scope::default());
+                if let Some(init) = init {
+                    self.stmt(init, active)?;
+                }
+                let condition_pc = self.pc();
+                let branch = if let Some(condition) = condition {
+                    let condition = self.expr(condition, Some(&ValueType::Bool))?;
+                    Some(self.branch(condition, span))
+                } else {
+                    None
+                };
+                let body_pc = self.pc();
+                self.loops.push(Loop {
+                    scope_depth: self.scopes.len(),
+                    ..Loop::default()
+                });
+                self.refinements.push(
+                    condition
+                        .as_ref()
+                        .map(|e| self.refine(e, true))
+                        .unwrap_or_default(),
+                );
+                self.block(body, active)?;
+                self.refinements.pop();
+                let step_pc = self.pc();
+                if let Some(step) = step {
+                    self.stmt(step, active)?;
+                }
+                self.emit(
+                    Op::Jump {
+                        target: condition_pc,
+                    },
+                    span,
+                );
+                let end = self.pc();
+                if let Some(branch) = branch {
+                    self.patch_branch(branch, body_pc, end);
+                }
+                let has_break = self.finish_loop(step_pc, end);
+                self.release_scopes(self.scopes.len() - 1, None, span);
+                self.scopes.pop();
+                return Ok(condition.is_some() || has_break);
+            }
             StmtKind::For {
                 name,
                 iterable,

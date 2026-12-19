@@ -856,6 +856,25 @@ fn closure_free_variables(params: &[Parameter], body: &[Stmt]) -> BTreeSet<Strin
                         work.push(CaptureWork::Block(body, vec![name]));
                         work.push(CaptureWork::Expr(iterable));
                     }
+                    CFor {
+                        init,
+                        condition,
+                        step,
+                        body,
+                    } => {
+                        work.push(CaptureWork::Exit);
+                        if let Some(step) = step {
+                            work.push(CaptureWork::Stmt(step));
+                        }
+                        work.push(CaptureWork::Block(body, vec![]));
+                        if let Some(condition) = condition {
+                            work.push(CaptureWork::Expr(condition));
+                        }
+                        if let Some(init) = init {
+                            work.push(CaptureWork::Stmt(init));
+                        }
+                        work.push(CaptureWork::Enter(vec![]));
+                    }
                     Loop(body) | Block(body) | Scope(body) | Defer(body) => {
                         work.push(CaptureWork::Block(body, vec![]));
                     }
@@ -2982,6 +3001,23 @@ impl<'a> Runtime<'a> {
             While {condition,body}=>{loop {self.tick(s.span)?;if !self.condition(condition,env)? {break}match self.block(body,env) {Ok(())|Err(Signal::Continue(_))=>{},Err(Signal::Break(_))=>break,Err(s)=>return Err(s)}}Ok(())},
             Loop(body)=>{loop {self.tick(s.span)?;match self.block(body,env) {Ok(())|Err(Signal::Continue(_))=>{},Err(Signal::Break(_))=>break,Err(s)=>return Err(s)}}Ok(())},
             For {name,iterable,body}=>{let value=self.eval(iterable,env)?;self.for_loop(name,value,body,env,s.span)},
+            CFor { init, condition, step, body } => {
+                let local = Environment::new(Some(env.clone()));
+                if let Some(init) = init { self.statement(init, &local)?; }
+                loop {
+                    self.tick(s.span)?;
+                    if let Some(condition) = condition {
+                        if !self.condition(condition, &local)? { break; }
+                    }
+                    match self.block(body, &local) {
+                        Ok(()) | Err(Signal::Continue(_)) => {},
+                        Err(Signal::Break(_)) => break,
+                        Err(signal) => return Err(signal),
+                    }
+                    if let Some(step) = step { self.statement(step, &local)?; }
+                }
+                Ok(())
+            },
             Break=>Err(Signal::Break(s.span)),Continue=>Err(Signal::Continue(s.span)),Block(body)=>self.block(body,env),
             Scope(_)=>Err(self.error("scope not implemented: reference interpreter has no structured concurrency runtime",s.span)),
             Defer(_)=>Err(self.error("defer must occur in a lexical block",s.span)),

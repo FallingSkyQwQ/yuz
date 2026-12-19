@@ -854,6 +854,25 @@ impl<'a> Rewriter<'a> {
                 self.body(body)?;
                 self.locals.pop();
             }
+            StmtKind::CFor {
+                init,
+                condition,
+                step,
+                body,
+            } => {
+                self.locals.push(BTreeSet::new());
+                if let Some(init) = init {
+                    self.stmt(init)?;
+                }
+                if let Some(condition) = condition {
+                    self.expr(condition)?;
+                }
+                self.body(body)?;
+                if let Some(step) = step {
+                    self.stmt(step)?;
+                }
+                self.locals.pop();
+            }
             StmtKind::Loop(body)
             | StmtKind::Block(body)
             | StmtKind::Scope(body)

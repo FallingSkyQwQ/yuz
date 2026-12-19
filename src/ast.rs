@@ -340,6 +340,12 @@ pub enum StmtKind {
         iterable: Expr,
         body: Vec<Stmt>,
     },
+    CFor {
+        init: Option<Box<Stmt>>,
+        condition: Option<Expr>,
+        step: Option<Box<Stmt>>,
+        body: Vec<Stmt>,
+    },
     Loop(Vec<Stmt>),
     Break,
     Continue,

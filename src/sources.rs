@@ -152,6 +152,20 @@ fn body_spans(body: &mut [Stmt], f: &mut impl FnMut(&mut Span)) {
                 expr_spans(iterable, f);
                 body_spans(body, f);
             }
+            StmtKind::CFor {
+                init,
+                condition,
+                step,
+                body,
+            } => {
+                for clause in init.iter_mut().chain(step) {
+                    body_spans(std::slice::from_mut(clause.as_mut()), f);
+                }
+                if let Some(condition) = condition {
+                    expr_spans(condition, f);
+                }
+                body_spans(body, f);
+            }
             StmtKind::Loop(body)
             | StmtKind::Block(body)
             | StmtKind::Scope(body)
@@ -297,6 +311,20 @@ fn program_spans(program: &Program) -> impl Iterator<Item = Span> + '_ {
                     }
                     StmtKind::For { iterable, body, .. } => {
                         nodes.push(SourceNode::Expression(iterable));
+                        nodes.extend(body.iter().map(SourceNode::Statement));
+                    }
+                    StmtKind::CFor {
+                        init,
+                        condition,
+                        step,
+                        body,
+                    } => {
+                        for clause in init.iter().chain(step) {
+                            nodes.push(SourceNode::Statement(clause));
+                        }
+                        if let Some(condition) = condition {
+                            nodes.push(SourceNode::Expression(condition));
+                        }
                         nodes.extend(body.iter().map(SourceNode::Statement));
                     }
                     StmtKind::Loop(body)

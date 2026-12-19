@@ -537,18 +537,7 @@ impl Parser {
                 let body = self.block()?;
                 StmtKind::While { condition, body }
             }
-            K::For => {
-                self.bump();
-                let name = self.ident()?.0;
-                self.expect(&K::In, "'in' after for binding")?;
-                let iterable = self.expression_bp(0, false)?;
-                let body = self.block()?;
-                StmtKind::For {
-                    name,
-                    iterable,
-                    body,
-                }
-            }
+            K::For => self.for_statement()?,
             K::Loop => {
                 self.bump();
                 StmtKind::Loop(self.block()?)
@@ -597,6 +586,87 @@ impl Parser {
                     StmtKind::Expr(target)
                 }
             }
+        };
+        Ok(Stmt {
+            kind,
+            span: Span::new(start, self.end()),
+        })
+    }
+    fn for_statement(&mut self) -> Result<StmtKind> {
+        self.expect(&K::For, "'for'")?;
+        // Keep range/collection for exactly as before; the three-clause form
+        // has an independent node so continue and deferred cleanup keep their order.
+        if matches!(self.current().kind, K::Ident(_)) && self.peek_at(1, &K::In) {
+            let name = self.ident()?.0;
+            self.expect(&K::In, "'in' after for binding")?;
+            let iterable = self.expression_bp(0, false)?;
+            return Ok(StmtKind::For {
+                name,
+                iterable,
+                body: self.block()?,
+            });
+        }
+        let wrapped = self.eat(&K::LParen).is_some();
+        let init = if self.eat(&K::Semicolon).is_some() {
+            None
+        } else {
+            let statement = self.statement()?;
+            if !matches!(
+                statement.kind,
+                StmtKind::Let { .. } | StmtKind::Assign { .. } | StmtKind::Expr(_)
+            ) {
+                return Err(Diagnostic::new(
+                    "for initializer must be a binding, assignment or expression",
+                    statement.span,
+                ));
+            }
+            Some(statement)
+        };
+        let condition = if self.eat(&K::Semicolon).is_some() {
+            None
+        } else {
+            let expression = self.expression_bp(0, wrapped)?;
+            self.expect(&K::Semicolon, "';' after for condition")?;
+            Some(expression)
+        };
+        let end_header = if wrapped { K::RParen } else { K::LBrace };
+        let step = if self.at(&end_header) || self.at(&K::Semicolon) {
+            None
+        } else {
+            Some(self.for_step(wrapped)?)
+        };
+        // The issue's example terminates the step with ';'. Accept that
+        // optional spelling as well as the ordinary two-separator form.
+        self.eat(&K::Semicolon);
+        if wrapped {
+            self.expect(&K::RParen, "')' after for clauses")?;
+        }
+        let body = self.block()?;
+        Ok(StmtKind::CFor {
+            init: init.map(Box::new),
+            condition,
+            step: step.map(Box::new),
+            body,
+        })
+    }
+    fn for_step(&mut self, structs: bool) -> Result<Stmt> {
+        let start = self.current().span.start;
+        let target = self.expression_bp(0, structs)?;
+        let kind = if let Some(op) = self.assignment_op() {
+            if !matches!(
+                target.kind,
+                ExprKind::Path(_) | ExprKind::Field { .. } | ExprKind::Index { .. }
+            ) {
+                return Err(Diagnostic::new(
+                    "invalid for step assignment target",
+                    target.span,
+                ));
+            }
+            self.bump();
+            let value = self.expression_bp(0, structs)?;
+            StmtKind::Assign { target, op, value }
+        } else {
+            StmtKind::Expr(target)
         };
         Ok(Stmt {
             kind,
@@ -1312,6 +1382,20 @@ impl Parser {
                     }
                     StmtKind::For { iterable, body, .. } => {
                         pending.push((SyntaxNode::Expr(iterable), next));
+                        pending.extend(body.iter().map(|s| (SyntaxNode::Stmt(s), next)));
+                    }
+                    StmtKind::CFor {
+                        init,
+                        condition,
+                        step,
+                        body,
+                    } => {
+                        for clause in init.iter().chain(step) {
+                            pending.push((SyntaxNode::Stmt(clause), next));
+                        }
+                        if let Some(condition) = condition {
+                            pending.push((SyntaxNode::Expr(condition), next));
+                        }
                         pending.extend(body.iter().map(|s| (SyntaxNode::Stmt(s), next)));
                     }
                     StmtKind::Loop(body)

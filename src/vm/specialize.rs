@@ -77,6 +77,20 @@ fn body(statements: &mut [Stmt], bindings: &BTreeMap<String, Type>) {
                 expr(iterable, bindings);
                 body(b, bindings);
             }
+            StmtKind::CFor {
+                init,
+                condition,
+                step,
+                body: b,
+            } => {
+                for clause in init.iter_mut().chain(step) {
+                    body(std::slice::from_mut(clause.as_mut()), bindings);
+                }
+                if let Some(condition) = condition {
+                    expr(condition, bindings);
+                }
+                body(b, bindings);
+            }
             StmtKind::Loop(b) | StmtKind::Block(b) | StmtKind::Scope(b) | StmtKind::Defer(b) => {
                 body(b, bindings)
             }
