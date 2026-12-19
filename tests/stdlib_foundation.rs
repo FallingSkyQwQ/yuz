@@ -239,11 +239,15 @@ fn checker_rejects_wrong_arity_types_ref_and_type_arguments() {
     use Builtin::*;
     for &builtin in yuz::stdlib::BUILTINS {
         let (args, first, type_checked) = match builtin {
-            Contains | StartsWith | EndsWith | Split => (vec!["\"a\"", "\"b\""], "\"a\"", true),
+            Contains | StartsWith | EndsWith | Split | IndexOf | LastIndexOf => {
+                (vec!["\"a\"", "\"b\""], "\"a\"", true)
+            }
             Replace => (vec!["\"a\"", "\"b\"", "\"c\""], "\"a\"", true),
-            Trim | ToLower | ToUpper => (vec!["\"a\""], "\"a\"", true),
+            Trim | ToLower | ToUpper | TrimStart | TrimEnd | Chars => {
+                (vec!["\"a\""], "\"a\"", true)
+            }
             Join => (vec!["[\"a\"]", "\",\""], "[\"a\"]", true),
-            Pow | Min | Max => (vec!["1", "2"], "1", true),
+            Pow | Min | Max | Atan2 => (vec!["1", "2"], "1", true),
             Assert => (vec!["true"], "true", true),
             AssertEq => (vec!["1", "2"], "1", true),
             Print | Println => (vec!["1"], "1", false),
@@ -366,6 +370,9 @@ fn malformed_builtin_bytecode_is_rejected_before_dispatch_output_or_allocation()
                         element: Box::new(string),
                     },
                     ValueType::Char,
+                    ValueType::List {
+                        element: Box::new(ValueType::Char),
+                    },
                 ],
                 code: vec![
                     ins(Op::Call {
@@ -413,13 +420,15 @@ fn malformed_builtin_bytecode_is_rejected_before_dispatch_output_or_allocation()
             AssertEq => (0, vec![2, 2]),
             Abs => (3, vec![3]),
             Min | Max => (3, vec![3, 3]),
-            Pow => (6, vec![2, 5]),
-            Sqrt | Floor | Ceil | Round | Sin | Cos | Exp | Log => (6, vec![2]),
+            Pow | Atan2 => (6, vec![2, 5]),
+            Sqrt | Floor | Ceil | Round | Sin | Cos | Exp | Log | Tan | Asin | Acos | Atan
+            | Log10 | Log2 | Sinh | Cosh | Tanh | Trunc => (6, vec![2]),
             IsFinite | IsNaN => (1, vec![4]),
-            Contains | StartsWith | EndsWith => (1, vec![7, 7]),
-            Trim | ToLower | ToUpper => (7, vec![7]),
+            Contains | StartsWith | EndsWith | IndexOf | LastIndexOf => (2, vec![7, 7]),
+            Trim | ToLower | ToUpper | TrimStart | TrimEnd => (7, vec![7]),
             Replace => (7, vec![7, 7, 7]),
             Split => (8, vec![7, 7]),
+            Chars => (12, vec![7]),
             Join => (7, vec![10, 7]),
         };
         let mut too_many = args.clone();

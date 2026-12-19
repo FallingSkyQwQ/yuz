@@ -9,8 +9,18 @@ pub(crate) enum FloatUnary {
     Round,
     Sin,
     Cos,
+    Tan,
+    Asin,
+    Acos,
+    Atan,
     Exp,
     Log,
+    Log10,
+    Log2,
+    Sinh,
+    Cosh,
+    Tanh,
+    Trunc,
 }
 impl FloatUnary {
     pub(crate) fn from_builtin(builtin: Builtin) -> Option<Self> {
@@ -21,8 +31,18 @@ impl FloatUnary {
             Builtin::Round => Self::Round,
             Builtin::Sin => Self::Sin,
             Builtin::Cos => Self::Cos,
+            Builtin::Tan => Self::Tan,
+            Builtin::Asin => Self::Asin,
+            Builtin::Acos => Self::Acos,
+            Builtin::Atan => Self::Atan,
             Builtin::Exp => Self::Exp,
             Builtin::Log => Self::Log,
+            Builtin::Log10 => Self::Log10,
+            Builtin::Log2 => Self::Log2,
+            Builtin::Sinh => Self::Sinh,
+            Builtin::Cosh => Self::Cosh,
+            Builtin::Tanh => Self::Tanh,
+            Builtin::Trunc => Self::Trunc,
             _ => return None,
         })
     }
@@ -34,8 +54,18 @@ impl FloatUnary {
             Self::Round => value.round(),
             Self::Sin => value.sin(),
             Self::Cos => value.cos(),
+            Self::Tan => value.tan(),
+            Self::Asin => value.asin(),
+            Self::Acos => value.acos(),
+            Self::Atan => value.atan(),
             Self::Exp => value.exp(),
             Self::Log => value.ln(),
+            Self::Log10 => value.log10(),
+            Self::Log2 => value.log2(),
+            Self::Sinh => value.sinh(),
+            Self::Cosh => value.cosh(),
+            Self::Tanh => value.tanh(),
+            Self::Trunc => value.trunc(),
         }
     }
 }

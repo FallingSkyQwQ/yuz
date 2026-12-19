@@ -3179,8 +3179,10 @@ impl Checker<'_> {
                 }
                 Ok(match result {
                     StringResult::Bool => Type::named("bool"),
+                    StringResult::Int => Type::named("int"),
                     StringResult::String => string,
                     StringResult::List => Type::Named("List".into(), vec![string]),
+                    StringResult::CharList => Type::Named("List".into(), vec![Type::named("char")]),
                 })
             }
             S::Join => {

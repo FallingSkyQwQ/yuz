@@ -4804,7 +4804,29 @@ impl<'a> Runtime<'a> {
             B::IsFinite => Value::Bool(number(first)?.is_finite()),
             B::IsNaN => Value::Bool(number(first)?.is_nan()),
             B::Pow => Value::Float(number(first)?.powf(number(&args[1].value)?)),
-            B::Sqrt | B::Floor | B::Ceil | B::Round | B::Sin | B::Cos | B::Exp | B::Log => {
+            B::Atan2 => {
+                let y = number(first)?;
+                let x = number(&args[1].value)?;
+                Value::Float(y.atan2(x))
+            }
+            B::Sqrt
+            | B::Floor
+            | B::Ceil
+            | B::Round
+            | B::Sin
+            | B::Cos
+            | B::Tan
+            | B::Asin
+            | B::Acos
+            | B::Atan
+            | B::Exp
+            | B::Log
+            | B::Log10
+            | B::Log2
+            | B::Sinh
+            | B::Cosh
+            | B::Tanh
+            | B::Trunc => {
                 let op = crate::stdlib::scalar::FloatUnary::from_builtin(builtin)
                     .expect("unary float builtin");
                 Value::Float(op.apply(number(first)?))
@@ -4814,7 +4836,35 @@ impl<'a> Runtime<'a> {
                     .expect("text predicate builtin");
                 Value::Bool(op.apply(text(0)?, text(1)?))
             }
+            B::IndexOf => {
+                let source = text(0)?;
+                let needle = text(1)?;
+                let index = if needle.is_empty() {
+                    0
+                } else {
+                    match source.find(needle) {
+                        Some(offset) => source[..offset].chars().count() as i64,
+                        None => -1,
+                    }
+                };
+                Value::Int(index)
+            }
+            B::LastIndexOf => {
+                let source = text(0)?;
+                let needle = text(1)?;
+                let index = if needle.is_empty() {
+                    source.chars().count() as i64
+                } else {
+                    match source.rfind(needle) {
+                        Some(offset) => source[..offset].chars().count() as i64,
+                        None => -1,
+                    }
+                };
+                Value::Int(index)
+            }
             B::Trim => Value::String(text(0)?.trim().into()),
+            B::TrimStart => Value::String(text(0)?.trim_start().into()),
+            B::TrimEnd => Value::String(text(0)?.trim_end().into()),
             B::ToLower => Value::String(text(0)?.to_lowercase()),
             B::ToUpper => Value::String(text(0)?.to_uppercase()),
             B::Replace => Value::String(text(0)?.replace(text(1)?, text(2)?)),
@@ -4824,6 +4874,17 @@ impl<'a> Runtime<'a> {
                     .map(|s| Value::String(s.into()))
                     .collect(),
             )),
+            B::Chars => {
+                let source = text(0)?;
+                let mut values = Vec::new();
+                values
+                    .try_reserve_exact(source.chars().count())
+                    .map_err(|_| self.error("collection allocation failed", span))?;
+                values.extend(source.chars().map(Value::Char));
+                let vector = VectorValue::new(values);
+                vector.inner.borrow_mut().element_type = Some(Type::named("char"));
+                Value::Vec(vector)
+            }
             B::Join => {
                 let values = first
                     .elements()

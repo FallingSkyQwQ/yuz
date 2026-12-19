@@ -299,6 +299,36 @@ pub const STD_EXPORTS: &[StdExport] = &[
     },
     StdExport {
         module: Some("math"),
+        name: "tan",
+        signature: "math.tan(x numeric) float64",
+        doc: "Tangent in radians.",
+    },
+    StdExport {
+        module: Some("math"),
+        name: "asin",
+        signature: "math.asin(x numeric) float64",
+        doc: "Arcsine in radians.",
+    },
+    StdExport {
+        module: Some("math"),
+        name: "acos",
+        signature: "math.acos(x numeric) float64",
+        doc: "Arccosine in radians.",
+    },
+    StdExport {
+        module: Some("math"),
+        name: "atan",
+        signature: "math.atan(x numeric) float64",
+        doc: "Arctangent in radians.",
+    },
+    StdExport {
+        module: Some("math"),
+        name: "atan2",
+        signature: "math.atan2(y numeric, x numeric) float64",
+        doc: "Four-quadrant arctangent of y/x in radians.",
+    },
+    StdExport {
+        module: Some("math"),
         name: "exp",
         signature: "math.exp(x numeric) float64",
         doc: "e raised to x.",
@@ -308,6 +338,42 @@ pub const STD_EXPORTS: &[StdExport] = &[
         name: "log",
         signature: "math.log(x numeric) float64",
         doc: "Natural logarithm.",
+    },
+    StdExport {
+        module: Some("math"),
+        name: "log10",
+        signature: "math.log10(x numeric) float64",
+        doc: "Base-10 logarithm.",
+    },
+    StdExport {
+        module: Some("math"),
+        name: "log2",
+        signature: "math.log2(x numeric) float64",
+        doc: "Base-2 logarithm.",
+    },
+    StdExport {
+        module: Some("math"),
+        name: "sinh",
+        signature: "math.sinh(x numeric) float64",
+        doc: "Hyperbolic sine.",
+    },
+    StdExport {
+        module: Some("math"),
+        name: "cosh",
+        signature: "math.cosh(x numeric) float64",
+        doc: "Hyperbolic cosine.",
+    },
+    StdExport {
+        module: Some("math"),
+        name: "tanh",
+        signature: "math.tanh(x numeric) float64",
+        doc: "Hyperbolic tangent.",
+    },
+    StdExport {
+        module: Some("math"),
+        name: "trunc",
+        signature: "math.trunc(x numeric) float64",
+        doc: "Integer part of x, rounding toward zero.",
     },
     StdExport {
         module: Some("math"),
@@ -341,9 +407,33 @@ pub const STD_EXPORTS: &[StdExport] = &[
     },
     StdExport {
         module: Some("string"),
+        name: "indexOf",
+        signature: "string.indexOf(s string, needle string) int",
+        doc: "Unicode scalar index of the first literal occurrence of needle, or -1.",
+    },
+    StdExport {
+        module: Some("string"),
+        name: "lastIndexOf",
+        signature: "string.lastIndexOf(s string, needle string) int",
+        doc: "Unicode scalar index of the last literal occurrence of needle, or -1.",
+    },
+    StdExport {
+        module: Some("string"),
         name: "trim",
         signature: "string.trim(s string) string",
         doc: "Remove leading and trailing Unicode whitespace.",
+    },
+    StdExport {
+        module: Some("string"),
+        name: "trimStart",
+        signature: "string.trimStart(s string) string",
+        doc: "Remove leading Unicode whitespace.",
+    },
+    StdExport {
+        module: Some("string"),
+        name: "trimEnd",
+        signature: "string.trimEnd(s string) string",
+        doc: "Remove trailing Unicode whitespace.",
     },
     StdExport {
         module: Some("string"),
@@ -368,6 +458,12 @@ pub const STD_EXPORTS: &[StdExport] = &[
         name: "split",
         signature: "string.split(s string, sep string) List[string]",
         doc: "Split s on the literal separator sep.",
+    },
+    StdExport {
+        module: Some("string"),
+        name: "chars",
+        signature: "string.chars(s string) List[char]",
+        doc: "List of the Unicode scalars in s, in order.",
     },
     StdExport {
         module: Some("string"),

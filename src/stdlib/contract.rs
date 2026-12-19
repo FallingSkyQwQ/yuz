@@ -37,6 +37,7 @@ pub enum ResultConstraint {
     Float32,
     String,
     StringList,
+    CharList,
     NullableString,
     NullableInt64,
     ByteList,
@@ -207,8 +208,13 @@ impl StandardCall {
                         };
                         let result = match result {
                             StringResult::Bool => R::Bool,
+                            StringResult::Int => R::Int {
+                                bits: 64,
+                                signed: true,
+                            },
                             StringResult::String => R::String,
                             StringResult::List => R::StringList,
+                            StringResult::CharList => R::CharList,
                         };
                         (parameters, result)
                     }
@@ -318,6 +324,7 @@ impl ResultConstraint {
             }
             Self::String => Type::named("string"),
             Self::StringList => Type::Named("List".into(), vec![Type::named("string")]),
+            Self::CharList => Type::Named("List".into(), vec![Type::named("char")]),
             Self::ByteList => Type::Named("List".into(), vec![Type::named("uint8")]),
             Self::NullableString => Type::Nullable(Box::new(Type::named("string"))),
             Self::NullableInt64 => Type::Nullable(Box::new(Type::named("int64"))),

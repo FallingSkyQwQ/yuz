@@ -1132,6 +1132,19 @@ impl Budget {
             span,
         )
     }
+    fn chars(&mut self, source: &str, span: Span) -> Result<Value, Diagnostic> {
+        let (mut values, receipt) = self.values(source.chars().count(), span)?;
+        for character in source.chars() {
+            values.push(Value::Char(character));
+        }
+        self.list(
+            Rc::new(HeapStorage {
+                data: RefCell::new(values),
+                _receipt: receipt,
+            }),
+            span,
+        )
+    }
     fn join(&mut self, value: &Value, separator: &str, span: Span) -> Result<Value, Diagnostic> {
         let (storage, start, len) =
             collection(value).ok_or_else(|| error("join requires View[string]", span))?;
@@ -1259,8 +1272,19 @@ fn standard_builtin(
         | Builtin::Pow
         | Builtin::Sin
         | Builtin::Cos
+        | Builtin::Tan
+        | Builtin::Asin
+        | Builtin::Acos
+        | Builtin::Atan
+        | Builtin::Atan2
         | Builtin::Exp
-        | Builtin::Log => {
+        | Builtin::Log
+        | Builtin::Log10
+        | Builtin::Log2
+        | Builtin::Sinh
+        | Builtin::Cosh
+        | Builtin::Tanh
+        | Builtin::Trunc => {
             let x = numeric_f64(first, span)?;
             Value::Float64(match builtin {
                 Builtin::Floor => x.floor(),
@@ -1269,15 +1293,54 @@ fn standard_builtin(
                 Builtin::Pow => x.powf(numeric_f64(frame.get(args[1], span)?, span)?),
                 Builtin::Sin => x.sin(),
                 Builtin::Cos => x.cos(),
+                Builtin::Tan => x.tan(),
+                Builtin::Asin => x.asin(),
+                Builtin::Acos => x.acos(),
+                Builtin::Atan => x.atan(),
+                Builtin::Atan2 => x.atan2(numeric_f64(frame.get(args[1], span)?, span)?),
                 Builtin::Exp => x.exp(),
                 Builtin::Log => x.ln(),
+                Builtin::Log10 => x.log10(),
+                Builtin::Log2 => x.log2(),
+                Builtin::Sinh => x.sinh(),
+                Builtin::Cosh => x.cosh(),
+                Builtin::Tanh => x.tanh(),
+                Builtin::Trunc => x.trunc(),
                 _ => unreachable!(),
             })
         }
         Builtin::Contains => Value::Bool(text(0)?.contains(text(1)?)),
         Builtin::StartsWith => Value::Bool(text(0)?.starts_with(text(1)?)),
         Builtin::EndsWith => Value::Bool(text(0)?.ends_with(text(1)?)),
+        Builtin::IndexOf => {
+            let source = text(0)?;
+            let needle = text(1)?;
+            let index = if needle.is_empty() {
+                0
+            } else {
+                match source.find(needle) {
+                    Some(offset) => source[..offset].chars().count() as i64,
+                    None => -1,
+                }
+            };
+            int(index as u64, 64, true)
+        }
+        Builtin::LastIndexOf => {
+            let source = text(0)?;
+            let needle = text(1)?;
+            let index = if needle.is_empty() {
+                source.chars().count() as i64
+            } else {
+                match source.rfind(needle) {
+                    Some(offset) => source[..offset].chars().count() as i64,
+                    None => -1,
+                }
+            };
+            int(index as u64, 64, true)
+        }
         Builtin::Trim => budget.string(text(0)?.trim(), span)?,
+        Builtin::TrimStart => budget.string(text(0)?.trim_start(), span)?,
+        Builtin::TrimEnd => budget.string(text(0)?.trim_end(), span)?,
         Builtin::ToLower => budget.string_case(text(0)?, true, span)?,
         Builtin::ToUpper => budget.string_case(text(0)?, false, span)?,
         Builtin::Replace => {
@@ -1291,6 +1354,7 @@ fn standard_builtin(
             )?
         }
         Builtin::Split => budget.split(text(0)?, text(1)?, span)?,
+        Builtin::Chars => budget.chars(text(0)?, span)?,
         Builtin::Join => budget.join(first, text(1)?, span)?,
         _ => return Err(error("unexpected standard builtin", span)),
     })

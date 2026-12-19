@@ -3111,9 +3111,11 @@ fn std_export_type(export: &StdExport) -> TypeInfo {
         (Some("math"), "isFinite" | "isNaN") => TypeInfo::named("bool"),
         (Some("math"), _) => TypeInfo::named("float64"),
         (Some("string"), "contains" | "startsWith" | "endsWith") => TypeInfo::named("bool"),
+        (Some("string"), "indexOf" | "lastIndexOf") => TypeInfo::named("int"),
         (Some("string"), "split") => {
             TypeInfo::Named("List".into(), vec![TypeInfo::named("string")])
         }
+        (Some("string"), "chars") => TypeInfo::Named("List".into(), vec![TypeInfo::named("char")]),
         (Some("string"), _) => TypeInfo::named("string"),
         (Some("fs" | "resource"), _) => TypeInfo::named("string"),
         (None, "Error") => TypeInfo::named("Error"),
@@ -3124,8 +3126,13 @@ fn std_export_type(export: &StdExport) -> TypeInfo {
         (Some("io"), _) | (None, "panic") => vec![TypeInfo::Unknown],
         (None, "assert") => vec![TypeInfo::named("bool")],
         (None, "assert_eq") => vec![TypeInfo::Unknown, TypeInfo::Unknown],
-        (Some("math"), "min" | "max" | "pow") => vec![TypeInfo::Unknown, TypeInfo::Unknown],
-        (Some("string"), "contains" | "startsWith" | "endsWith" | "split" | "join") => {
+        (Some("math"), "min" | "max" | "pow" | "atan2") => {
+            vec![TypeInfo::Unknown, TypeInfo::Unknown]
+        }
+        (
+            Some("string"),
+            "contains" | "startsWith" | "endsWith" | "indexOf" | "lastIndexOf" | "split" | "join",
+        ) => {
             vec![TypeInfo::named("string"), TypeInfo::named("string")]
         }
         (Some("string"), "replace") => vec![
@@ -3147,9 +3154,11 @@ fn std_return_type(export: &StdExport, args: &[TypeInfo]) -> TypeInfo {
         (Some("math"), "isFinite" | "isNaN") => TypeInfo::named("bool"),
         (Some("math"), _) => TypeInfo::named("float64"),
         (Some("string"), "contains" | "startsWith" | "endsWith") => TypeInfo::named("bool"),
+        (Some("string"), "indexOf" | "lastIndexOf") => TypeInfo::named("int"),
         (Some("string"), "split") => {
             TypeInfo::Named("List".into(), vec![TypeInfo::named("string")])
         }
+        (Some("string"), "chars") => TypeInfo::Named("List".into(), vec![TypeInfo::named("char")]),
         (Some("string"), _) => TypeInfo::named("string"),
         (Some("fs" | "resource"), _) => TypeInfo::named("string"),
         (None, "Error") => TypeInfo::named("Error"),

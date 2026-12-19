@@ -19,8 +19,10 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StringResult {
     Bool,
+    Int,
     String,
     List,
+    CharList,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Signature {
@@ -64,7 +66,10 @@ macro_rules! builtins {
     }
 }
 use Signature::*;
-use StringResult::{Bool as StringBool, List as StringList, String as Text};
+use StringResult::{
+    Bool as StringBool, CharList as StringCharList, Int as StringInt, List as StringList,
+    String as Text,
+};
 builtins! {
     Print => ("io::print", Print),
     Println => ("io::println", Print),
@@ -78,8 +83,19 @@ builtins! {
     Pow => ("math::pow", NumericFloat(2)),
     Sin => ("math::sin", NumericFloat(1)),
     Cos => ("math::cos", NumericFloat(1)),
+    Tan => ("math::tan", NumericFloat(1)),
+    Asin => ("math::asin", NumericFloat(1)),
+    Acos => ("math::acos", NumericFloat(1)),
+    Atan => ("math::atan", NumericFloat(1)),
+    Atan2 => ("math::atan2", NumericFloat(2)),
     Exp => ("math::exp", NumericFloat(1)),
     Log => ("math::log", NumericFloat(1)),
+    Log10 => ("math::log10", NumericFloat(1)),
+    Log2 => ("math::log2", NumericFloat(1)),
+    Sinh => ("math::sinh", NumericFloat(1)),
+    Cosh => ("math::cosh", NumericFloat(1)),
+    Tanh => ("math::tanh", NumericFloat(1)),
+    Trunc => ("math::trunc", NumericFloat(1)),
     IsFinite => ("math::isFinite", NumericBool),
     IsNaN => ("math::isNaN", NumericBool),
     Min => ("math::min", NumericSame(2)),
@@ -87,11 +103,16 @@ builtins! {
     Contains => ("string::contains", Strings(2, StringBool)),
     StartsWith => ("string::startsWith", Strings(2, StringBool)),
     EndsWith => ("string::endsWith", Strings(2, StringBool)),
+    IndexOf => ("string::indexOf", Strings(2, StringInt)),
+    LastIndexOf => ("string::lastIndexOf", Strings(2, StringInt)),
     Trim => ("string::trim", Strings(1, Text)),
+    TrimStart => ("string::trimStart", Strings(1, Text)),
+    TrimEnd => ("string::trimEnd", Strings(1, Text)),
     ToLower => ("string::toLower", Strings(1, Text)),
     ToUpper => ("string::toUpper", Strings(1, Text)),
     Replace => ("string::replace", Strings(3, Text)),
     Split => ("string::split", Strings(2, StringList)),
+    Chars => ("string::chars", Strings(1, StringCharList)),
     Join => ("string::join", Join),
 }
 
@@ -141,9 +162,13 @@ impl Builtin {
                 }
                 match result {
                     StringBool => T::Bool,
+                    StringInt => T::int(),
                     Text => T::String,
                     StringList => T::List {
                         element: Box::new(T::String),
+                    },
+                    StringCharList => T::List {
+                        element: Box::new(T::Char),
                     },
                 }
             }

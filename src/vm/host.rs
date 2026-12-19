@@ -96,6 +96,9 @@ fn concrete(result: R) -> Option<T> {
         R::StringList => T::List {
             element: Box::new(T::String),
         },
+        R::CharList => T::List {
+            element: Box::new(T::Char),
+        },
         R::ByteList => T::List {
             element: Box::new(T::Int {
                 bits: 8,
