@@ -2365,52 +2365,32 @@ impl<'a> Runtime<'a> {
         Err(self.error(format!("unknown name `{name}`"), span))
     }
     fn is_namespace(n: &str) -> bool {
-        matches!(
-            n,
-            "std"
-                | "std::io"
-                | "std::math"
-                | "std::fs"
-                | "std::resource"
-                | "io"
-                | "math"
-                | "fs"
-                | "resource"
-        )
+        crate::stdlib::is_namespace(n)
     }
+
     fn builtin_name(n: &str) -> &str {
         n.strip_prefix("std::").unwrap_or(n)
     }
     fn is_builtin(n: &str) -> bool {
-        matches!(
-            Self::builtin_name(n),
-            "assert"
-                | "assert_eq"
-                | "io::print"
-                | "io::println"
-                | "math::sqrt"
-                | "math::abs"
-                | "fs::readText"
-                | "resource::readText"
-                | "len"
-                | "clone"
-                | "weak"
-                | "panic"
-                | "Error"
-                | "int"
-                | "int8"
-                | "int16"
-                | "int32"
-                | "int64"
-                | "uint8"
-                | "uint16"
-                | "uint32"
-                | "uint64"
-                | "float"
-                | "float32"
-                | "float64"
-                | "char"
-        )
+        crate::stdlib::is_standard_callable(n)
+            || matches!(
+                Self::builtin_name(n),
+                "len"
+                    | "clone"
+                    | "int"
+                    | "int8"
+                    | "int16"
+                    | "int32"
+                    | "int64"
+                    | "uint8"
+                    | "uint16"
+                    | "uint32"
+                    | "uint64"
+                    | "float"
+                    | "float32"
+                    | "float64"
+                    | "char"
+            )
     }
     fn variant_info(&self, path: &str) -> Option<(String, String, usize)> {
         let (en, n) = path.rsplit_once("::").unwrap_or(("", path));
@@ -2538,6 +2518,68 @@ impl<'a> Runtime<'a> {
         }
         Ok(result)
     }
+    fn call_arguments(
+        &mut self,
+        value: &Value,
+        args: &[Argument],
+        env: &Rc<Environment>,
+        params: &[Parameter],
+        span: Span,
+    ) -> Eval<Vec<CallArg>> {
+        use crate::stdlib::{Builtin, Signature as S};
+        if let Value::Function(name) = value
+            && !self.functions.contains_key(name)
+            && let Some(builtin) = Builtin::from_name(name)
+        {
+            let signature = builtin.signature();
+            if args.len() != signature.arity() {
+                return Err(self.error("wrong number of builtin arguments", span));
+            }
+            if args.iter().any(|arg| arg.mutable) {
+                return Err(self.error("builtin does not accept ref arguments", span));
+            }
+            let mut result: Vec<CallArg> = Vec::new();
+            for (index, arg) in args.iter().enumerate() {
+                let hint = match signature {
+                    S::Assert => Some(Type::named("bool")),
+                    S::Same | S::NumericSame(_) if index > 0 => {
+                        Some(self.value_type(&result[0].value))
+                    }
+                    S::Strings(_, _) => Some(Type::named("string")),
+                    S::Join if index == 0 => Some(Type::Slice(Box::new(Type::named("string")))),
+                    S::Join => Some(Type::named("string")),
+                    _ => None,
+                };
+                let literal = match hint.as_ref() {
+                    Some(Type::Named(name, _))
+                        if matches!(signature, S::NumericSame(_))
+                            && matches!(name.as_str(), "float" | "float32" | "float64") =>
+                    {
+                        crate::stdlib::float_literal(
+                            &arg.value,
+                            if name == "float32" { 32 } else { 64 },
+                        )
+                    }
+                    _ => None,
+                };
+                let mut value =
+                    self.eval_expected(literal.as_ref().unwrap_or(&arg.value), hint.as_ref(), env)?;
+                if signature == S::Join && index == 0 {
+                    // Materialize the View before evaluating the separator,
+                    // just like the VM Cast at this argument boundary. List
+                    // growth in the second argument must not change its range.
+                    value = self.coerce(value, hint.as_ref().unwrap(), arg.value.span)?;
+                }
+                result.push(CallArg {
+                    value,
+                    place: None,
+                    mutable: false,
+                });
+            }
+            return Ok(result);
+        }
+        self.arguments_generic(args, env, params, &self.callable_generics(value))
+    }
     fn call(
         &mut self,
         callee: &Expr,
@@ -2555,8 +2597,7 @@ impl<'a> Runtime<'a> {
                 let path = format!("{n}::{name}");
                 let value = self.path(&[path], env, callee.span)?;
                 let params = self.callable_params(&value, span, type_args);
-                let args =
-                    self.arguments_generic(args, env, &params, &self.callable_generics(&value))?;
+                let args = self.call_arguments(&value, args, env, &params, span)?;
                 return self.call_value_typed(value, args, type_args, span);
             }
             let method_key = format!("{}::{name}", receiver.type_name());
@@ -2586,8 +2627,7 @@ impl<'a> Runtime<'a> {
             {
                 let value = value.clone();
                 let params = self.callable_params(&value, span, type_args);
-                let args =
-                    self.arguments_generic(args, env, &params, &self.callable_generics(&value))?;
+                let args = self.call_arguments(&value, args, env, &params, span)?;
                 return self.call_value_typed(value, args, type_args, span);
             }
             let args = self.arguments(args, env)?;
@@ -2595,7 +2635,7 @@ impl<'a> Runtime<'a> {
         }
         let value = self.eval(callee, env)?;
         let params = self.callable_params(&value, span, type_args);
-        let args = self.arguments_generic(args, env, &params, &self.callable_generics(&value))?;
+        let args = self.call_arguments(&value, args, env, &params, span)?;
         self.call_value_typed(value, args, type_args, span)
     }
     fn call_value(&mut self, value: Value, args: Vec<CallArg>, span: Span) -> Eval<Value> {
@@ -2625,6 +2665,9 @@ impl<'a> Runtime<'a> {
                         name,
                         values,
                     });
+                }
+                if !type_args.is_empty() && Self::is_builtin(&name) {
+                    return Err(self.error("builtin does not accept generic arguments", span));
                 }
                 self.builtin(&name, args, span)
             }
@@ -3758,6 +3801,9 @@ impl<'a> Runtime<'a> {
     fn builtin(&mut self, name: &str, args: Vec<CallArg>, span: Span) -> Eval<Value> {
         self.no_mut(&args, span)?;
         let name = Self::builtin_name(name);
+        if let Some(builtin) = crate::stdlib::Builtin::from_name(name) {
+            return self.standard_builtin(builtin, args, span);
+        }
         match name {
             "int" | "int8" | "int16" | "int32" | "int64" | "uint8" | "uint16" | "uint32"
             | "uint64" | "float" | "float32" | "float64" | "char" => {
@@ -3780,84 +3826,9 @@ impl<'a> Runtime<'a> {
                     fields: BTreeMap::from([("message".into(), message)]),
                 })
             }
-            "io::println" | "io::print" => {
-                let text = args
-                    .iter()
-                    .map(|a| a.value.to_string())
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                self.stdout.push_str(&text);
-                if name == "io::println" {
-                    self.stdout.push('\n')
-                }
-                Ok(Value::Unit)
-            }
             "panic" => {
                 self.arity(&args, 1, span)?;
                 Err(self.error(format!("panic: {}", args[0].value), span))
-            }
-            "assert" => {
-                self.arity(&args, 1, span)?;
-                match &args[0].value {
-                    Value::Bool(true) => Ok(Value::Unit),
-                    Value::Bool(false) => Err(self.error("assertion failed", span)),
-                    _ => Err(self.error("assert requires bool", span)),
-                }
-            }
-            "assert_eq" => {
-                self.arity(&args, 2, span)?;
-                if values_equal(&args[0].value, &args[1].value, 0) {
-                    Ok(Value::Unit)
-                } else {
-                    Err(self.error(
-                        format!(
-                            "assert_eq failed: left = {}, right = {}",
-                            args[0].value, args[1].value
-                        ),
-                        span,
-                    ))
-                }
-            }
-            "math::sqrt" => {
-                self.arity(&args, 1, span)?;
-                match args[0].value {
-                    Value::Float(f) => Ok(Value::Float(f.sqrt())),
-                    Value::Float32(f) => Ok(Value::Float((f as f64).sqrt())),
-                    Value::Int(i) => Ok(Value::Float((i as f64).sqrt())),
-                    Value::Integer {
-                        value, unsigned, ..
-                    } => Ok(Value::Float(
-                        (if unsigned {
-                            value as u64 as f64
-                        } else {
-                            value as f64
-                        })
-                        .sqrt(),
-                    )),
-                    _ => Err(self.error("math.sqrt requires a number", span)),
-                }
-            }
-            "math::abs" => {
-                self.arity(&args, 1, span)?;
-                match args[0].value {
-                    Value::Int(i) => Ok(Value::Int(i.wrapping_abs())),
-                    Value::Integer {
-                        value,
-                        bits,
-                        unsigned,
-                    } => Ok(integer_value(
-                        if unsigned {
-                            value
-                        } else {
-                            value.wrapping_abs()
-                        },
-                        bits,
-                        unsigned,
-                    )),
-                    Value::Float(f) => Ok(Value::Float(f.abs())),
-                    Value::Float32(f) => Ok(Value::Float32(f.abs())),
-                    _ => Err(self.error("math.abs requires a number", span)),
-                }
             }
             "len" => {
                 self.arity(&args, 1, span)?;
@@ -3895,6 +3866,174 @@ impl<'a> Runtime<'a> {
             }
             _ => Err(self.error(format!("builtin `{name}` not implemented"), span)),
         }
+    }
+    fn standard_builtin(
+        &mut self,
+        builtin: crate::stdlib::Builtin,
+        args: Vec<CallArg>,
+        span: Span,
+    ) -> Eval<Value> {
+        use crate::stdlib::Builtin as B;
+        self.arity(&args, builtin.signature().arity(), span)?;
+        let first = &args[0].value;
+        let number = |value: &Value| -> Eval<f64> {
+            match value {
+                Value::Int(i) => Ok(*i as f64),
+                Value::Integer {
+                    value, unsigned, ..
+                } => Ok(if *unsigned {
+                    *value as u64 as f64
+                } else {
+                    *value as f64
+                }),
+                Value::Float(f) => Ok(*f),
+                Value::Float32(f) => Ok(*f as f64),
+                _ => Err(self.error("math builtin requires numeric input", span)),
+            }
+        };
+        let text = |index: usize| -> Eval<&str> {
+            match &args[index].value {
+                Value::String(text) => Ok(text),
+                _ => Err(self.error("string builtin requires string arguments", span)),
+            }
+        };
+        Ok(match builtin {
+            B::Print | B::Println => {
+                self.stdout.push_str(&first.to_string());
+                if builtin == B::Println {
+                    self.stdout.push('\n');
+                }
+                Value::Unit
+            }
+            B::Assert => {
+                if !matches!(first, Value::Bool(true)) {
+                    return Err(self.error("assertion failed", span));
+                }
+                Value::Unit
+            }
+            B::AssertEq => {
+                if !values_equal(first, &args[1].value, 0) {
+                    return Err(self.error(
+                        format!(
+                            "assert_eq failed: left = {}, right = {}",
+                            first, args[1].value
+                        ),
+                        span,
+                    ));
+                }
+                Value::Unit
+            }
+            B::Abs => match first {
+                Value::Int(i) => Value::Int(i.wrapping_abs()),
+                Value::Integer {
+                    value,
+                    bits,
+                    unsigned,
+                } => integer_value(
+                    if *unsigned {
+                        *value
+                    } else {
+                        value.wrapping_abs()
+                    },
+                    *bits,
+                    *unsigned,
+                ),
+                Value::Float(f) => Value::Float(f.abs()),
+                Value::Float32(f) => Value::Float32(f.abs()),
+                _ => return Err(self.error("math.abs requires a number", span)),
+            },
+            B::Min | B::Max => {
+                let second = &args[1].value;
+                if !Self::same_storage_type(&self.value_type(first), &self.value_type(second)) {
+                    return Err(self.error(
+                        "math operands must have exactly the same numeric type",
+                        span,
+                    ));
+                }
+                let min = builtin == B::Min;
+                match (first, second) {
+                    (Value::Float(a), Value::Float(b)) => {
+                        Value::Float(if min { a.min(*b) } else { a.max(*b) })
+                    }
+                    (Value::Float32(a), Value::Float32(b)) => {
+                        Value::Float32(if min { a.min(*b) } else { a.max(*b) })
+                    }
+                    _ => {
+                        let (a, _, unsigned) = integer(first).ok_or_else(|| {
+                            self.error("math builtin requires numeric input", span)
+                        })?;
+                        let (b, _, _) = integer(second).ok_or_else(|| {
+                            self.error("math builtin requires numeric input", span)
+                        })?;
+                        let order = if unsigned {
+                            (a as u64).cmp(&(b as u64))
+                        } else {
+                            a.cmp(&b)
+                        };
+                        if if min { order.is_le() } else { order.is_ge() } {
+                            first.clone()
+                        } else {
+                            second.clone()
+                        }
+                    }
+                }
+            }
+            B::IsFinite => Value::Bool(number(first)?.is_finite()),
+            B::IsNaN => Value::Bool(number(first)?.is_nan()),
+            B::Sqrt
+            | B::Floor
+            | B::Ceil
+            | B::Round
+            | B::Pow
+            | B::Sin
+            | B::Cos
+            | B::Exp
+            | B::Log => {
+                let x = number(first)?;
+                Value::Float(match builtin {
+                    B::Sqrt => x.sqrt(),
+                    B::Floor => x.floor(),
+                    B::Ceil => x.ceil(),
+                    B::Round => x.round(),
+                    B::Pow => x.powf(number(&args[1].value)?),
+                    B::Sin => x.sin(),
+                    B::Cos => x.cos(),
+                    B::Exp => x.exp(),
+                    B::Log => x.ln(),
+                    _ => unreachable!(),
+                })
+            }
+            B::Contains => Value::Bool(text(0)?.contains(text(1)?)),
+            B::StartsWith => Value::Bool(text(0)?.starts_with(text(1)?)),
+            B::EndsWith => Value::Bool(text(0)?.ends_with(text(1)?)),
+            B::Trim => Value::String(text(0)?.trim().into()),
+            B::ToLower => Value::String(text(0)?.to_lowercase()),
+            B::ToUpper => Value::String(text(0)?.to_uppercase()),
+            B::Replace => Value::String(text(0)?.replace(text(1)?, text(2)?)),
+            B::Split => Value::Vec(VectorValue::new(
+                text(0)?
+                    .split(text(1)?)
+                    .map(|s| Value::String(s.into()))
+                    .collect(),
+            )),
+            B::Join => {
+                let values = first
+                    .elements()
+                    .ok_or_else(|| self.error("join requires View[string]", span))?;
+                let separator = text(1)?;
+                let mut joined = String::new();
+                for (index, value) in values.iter().enumerate() {
+                    let Value::String(part) = value else {
+                        return Err(self.error("join requires View[string]", span));
+                    };
+                    if index != 0 {
+                        joined.push_str(separator);
+                    }
+                    joined.push_str(part);
+                }
+                Value::String(joined)
+            }
+        })
     }
     fn length(&self, v: &Value, span: Span) -> Eval<Value> {
         let len = match v {

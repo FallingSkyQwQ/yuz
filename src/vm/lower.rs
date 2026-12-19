@@ -1053,16 +1053,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                 );
                 return Ok(dst);
             }
-            let builtin = match name.as_str() {
-                "io::print" => Some(Builtin::Print),
-                "io::println" => Some(Builtin::Println),
-                "assert" => Some(Builtin::Assert),
-                "assert_eq" => Some(Builtin::AssertEq),
-                "math::sqrt" => Some(Builtin::Sqrt),
-                "math::abs" => Some(Builtin::Abs),
-                _ => None,
-            };
-            if let Some(builtin) = builtin {
+            if let Some(builtin) = Builtin::from_name(&name) {
                 return self.builtin(builtin, args, span);
             }
             if name == "len" {
@@ -1210,42 +1201,43 @@ impl<'a, 'b> Builder<'a, 'b> {
         args: &[ast::Argument],
         span: Span,
     ) -> Result<Register> {
-        let count = if builtin == Builtin::AssertEq { 2 } else { 1 };
-        if args.len() != count {
+        if args.len() != builtin.signature().arity() {
             return Err(LowerError::invalid(
                 "wrong number of builtin arguments",
                 span,
             ));
         }
-        let first = self.expr(
-            &args[0].value,
-            if builtin == Builtin::Assert {
-                Some(&ValueType::Bool)
-            } else {
-                None
-            },
-        )?;
-        let ty = self.ty(first).clone();
-        let mut regs = vec![first];
-        if count == 2 {
-            regs.push(self.expr(&args[1].value, Some(&ty))?);
+        if args.iter().any(|arg| arg.mutable) {
+            return Err(LowerError::invalid(
+                "builtin does not accept ref arguments",
+                span,
+            ));
         }
-        let result = match builtin {
-            Builtin::Sqrt | Builtin::Abs => {
-                if !ty.is_numeric() {
-                    return Err(LowerError::invalid(
-                        "math builtin needs a numeric argument",
-                        span,
-                    ));
+        let mut regs = Vec::new();
+        let mut types = Vec::new();
+        for (index, arg) in args.iter().enumerate() {
+            let hint = builtin.argument_hint(index, types.first());
+            let literal = match hint {
+                Some(ValueType::Float { bits })
+                    if matches!(
+                        builtin.signature(),
+                        crate::stdlib::Signature::NumericSame(_)
+                    ) =>
+                {
+                    crate::stdlib::float_literal(&arg.value, bits)
                 }
-                if builtin == Builtin::Sqrt {
-                    ValueType::float()
-                } else {
-                    ty
-                }
-            }
-            _ => ValueType::Unit,
-        };
+                _ => None,
+            };
+            let reg = self.expr(literal.as_ref().unwrap_or(&arg.value), hint.as_ref())?;
+            // Some aggregate constructors return before expr's final coercion.
+            // Still require an actual View register at the builtin boundary.
+            let reg = self.coerce(reg, hint.as_ref(), arg.value.span)?;
+            types.push(self.ty(reg).clone());
+            regs.push(reg);
+        }
+        let result = builtin
+            .result_type(&types)
+            .map_err(|message| LowerError::invalid(message, span))?;
         let dst = self.alloc(result, span)?;
         self.emit(
             Op::Builtin {

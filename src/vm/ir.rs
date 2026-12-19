@@ -53,15 +53,7 @@ pub struct Parameter {
     pub ty: ValueType,
     pub mutable: bool,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Builtin {
-    Print,
-    Println,
-    Assert,
-    AssertEq,
-    Sqrt,
-    Abs,
-}
+pub use crate::stdlib::Builtin;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Op {
     Drop {

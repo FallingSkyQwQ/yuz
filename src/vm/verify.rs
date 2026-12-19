@@ -414,32 +414,14 @@ fn validate_instruction(module: &Module, f: &Function, i: &Instruction) -> Resul
                 ty(*r)?;
             }
             let d = ty(*dst)?;
-            match builtin {
-                Builtin::Print | Builtin::Println => {
-                    require(args.len() == 1, "print requires exactly one argument")?;
-                    same(d, &T::Unit)
-                }
-                Builtin::Assert => {
-                    require(args.len() == 1, "assert requires exactly one argument")?;
-                    same(ty(args[0])?, &T::Bool)?;
-                    same(d, &T::Unit)
-                }
-                Builtin::AssertEq => {
-                    require(args.len() == 2, "assert_eq requires exactly two arguments")?;
-                    same(ty(args[0])?, ty(args[1])?)?;
-                    same(d, &T::Unit)
-                }
-                Builtin::Sqrt => {
-                    require(args.len() == 1, "sqrt requires exactly one argument")?;
-                    require(ty(args[0])?.is_numeric(), "sqrt requires numeric argument")?;
-                    same(d, &T::float())
-                }
-                Builtin::Abs => {
-                    require(args.len() == 1, "abs requires exactly one argument")?;
-                    require(ty(args[0])?.is_numeric(), "abs requires numeric argument")?;
-                    same(d, ty(args[0])?)
-                }
-            }
+            let types = args
+                .iter()
+                .map(|r| ty(*r).cloned())
+                .collect::<Result<Vec<_>, _>>()?;
+            let result = builtin
+                .result_type(&types)
+                .map_err(|message| err(message, span))?;
+            same(d, &result)
         }
     }
 }

@@ -537,35 +537,129 @@ impl Budget {
         }
         Ok(())
     }
-    // Build directly into the final String buffer (no second Rc<str> copy).
+    // Replayable iterators avoid unaccounted intermediate vectors/strings.
+    // Size and live-heap checks precede allocation, and the final capacity is
+    // charged before the string can be published to bytecode.
     fn string_parts(&mut self, parts: &[&str], span: Span) -> Result<Value, Diagnostic> {
+        self.string_fragments(parts.iter().copied(), span)
+    }
+    fn string_fragments<'a>(
+        &mut self,
+        parts: impl Iterator<Item = &'a str> + Clone,
+        span: Span,
+    ) -> Result<Value, Diagnostic> {
         let len = parts
-            .iter()
+            .clone()
             .try_fold(0usize, |n, part| n.checked_add(part.len()))
+            .ok_or_else(|| error("string size overflow", span))?;
+        let (mut data, mut receipt) = self.string_buffer(len, span)?;
+        for part in parts {
+            data.push_str(part);
+        }
+        receipt.resize(string_allocation_bytes(data.capacity(), span)?, span)?;
+        Ok(managed_string(data, receipt))
+    }
+    fn string_buffer(&mut self, len: usize, span: Span) -> Result<(String, Receipt), Diagnostic> {
+        if len > verify::MAX_STRING_BYTES {
+            return Err(error("string exceeds 16 MiB limit", span));
+        }
+        let mut receipt = Receipt::reserve(&self.stats, string_allocation_bytes(len, span)?, span)?;
+        let mut data = String::new();
+        data.try_reserve_exact(len)
+            .map_err(|_| error("string allocation failed", span))?;
+        receipt.resize(string_allocation_bytes(data.capacity(), span)?, span)?;
+        Ok((data, receipt))
+    }
+    fn string(&mut self, value: &str, span: Span) -> Result<Value, Diagnostic> {
+        self.string_parts(&[value], span)
+    }
+    fn string_case(&mut self, source: &str, lower: bool, span: Span) -> Result<Value, Diagnostic> {
+        // Rust str::to_lowercase includes contextual final sigma, unlike a
+        // naive char::to_lowercase flat_map. Its mapped length can be checked
+        // without allocating (sigma's contextual forms have equal UTF-8 size).
+        let len = source
+            .chars()
+            .try_fold(0usize, |len, c| {
+                let mapped = if lower {
+                    c.to_lowercase().map(char::len_utf8).sum::<usize>()
+                } else {
+                    c.to_uppercase().map(char::len_utf8).sum::<usize>()
+                };
+                len.checked_add(mapped)
+            })
             .ok_or_else(|| error("string size overflow", span))?;
         if len > verify::MAX_STRING_BYTES {
             return Err(error("string exceeds 16 MiB limit", span));
         }
-        let allocation_bytes = |capacity: usize| {
-            capacity
-                .checked_add(size_of::<HeapString>() + RC_HEADER_BYTES)
-                .ok_or_else(|| error("string allocation overflow", span))
-        };
-        let mut receipt = Receipt::reserve(&self.stats, allocation_bytes(len)?, span)?;
-        let mut data = String::new();
-        data.try_reserve_exact(len)
-            .map_err(|_| error("string allocation failed", span))?;
-        receipt.resize(allocation_bytes(data.capacity())?, span)?;
-        for part in parts {
-            data.push_str(part);
+        if !lower {
+            let (mut data, mut receipt) = self.string_buffer(len, span)?;
+            for c in source.chars().flat_map(char::to_uppercase) {
+                data.push(c);
+            }
+            receipt.resize(string_allocation_bytes(data.capacity(), span)?, span)?;
+            return Ok(managed_string(data, receipt));
         }
-        Ok(Value::String(Rc::new(HeapString {
-            data,
-            _receipt: Some(receipt),
-        })))
+        // Guard the standard-library conversion's geometric buffer capacity
+        // before it allocates. This transient charge stays within the existing
+        // live-heap limit, then becomes the exact last-owner receipt. Rust's
+        // allocation failure policy applies, just as for Rc::new payloads.
+        let capacity_bound = source
+            .len()
+            .max(len)
+            .max(8)
+            .checked_mul(2)
+            .ok_or_else(|| error("string allocation overflow", span))?;
+        let mut receipt = Receipt::reserve(
+            &self.stats,
+            string_allocation_bytes(capacity_bound, span)?,
+            span,
+        )?;
+        let data = source.to_lowercase();
+        receipt.resize(string_allocation_bytes(data.capacity(), span)?, span)?;
+        Ok(managed_string(data, receipt))
     }
-    fn string(&mut self, value: &str, span: Span) -> Result<Value, Diagnostic> {
-        self.string_parts(&[value], span)
+    fn split(&mut self, source: &str, separator: &str, span: Span) -> Result<Value, Diagnostic> {
+        let parts = source.split(separator);
+        let len = parts.clone().take(verify::MAX_ELEMENTS + 1).count();
+        let (mut values, receipt) = self.values(len, span)?;
+        for part in parts {
+            values.push(self.string(part, span)?);
+        }
+        self.list(
+            Rc::new(HeapStorage {
+                data: RefCell::new(values),
+                _receipt: receipt,
+            }),
+            span,
+        )
+    }
+    fn join(&mut self, value: &Value, separator: &str, span: Span) -> Result<Value, Diagnostic> {
+        let (storage, start, len) =
+            collection(value).ok_or_else(|| error("join requires View[string]", span))?;
+        let data = storage
+            .try_borrow()
+            .map_err(|_| error("collection backing is borrowed", span))?;
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| error("join offset overflow", span))?;
+        let parts = data
+            .get(start..end)
+            .ok_or_else(|| error("invalid join backing", span))?;
+        if parts.iter().any(|v| !matches!(v, Value::String(_))) {
+            return Err(error("join requires View[string]", span));
+        }
+        self.string_fragments(
+            parts.iter().enumerate().flat_map(|(index, value)| {
+                let Value::String(part) = value else {
+                    unreachable!("validated string element")
+                };
+                [
+                    if index == 0 { "" } else { separator },
+                    part.as_ref().as_ref(),
+                ]
+            }),
+            span,
+        )
     }
     fn copy(&mut self, value: &Value, span: Span) -> Result<Value, Diagnostic> {
         if let Value::Array(a) = value {
@@ -588,6 +682,109 @@ impl Budget {
         }
     }
 }
+fn string_allocation_bytes(capacity: usize, span: Span) -> Result<usize, Diagnostic> {
+    capacity
+        .checked_add(size_of::<HeapString>() + RC_HEADER_BYTES)
+        .ok_or_else(|| error("string allocation overflow", span))
+}
+fn managed_string(data: String, receipt: Receipt) -> Value {
+    Value::String(Rc::new(HeapString {
+        data,
+        _receipt: Some(receipt),
+    }))
+}
+fn standard_builtin(
+    builtin: Builtin,
+    frame: &Frame,
+    args: &[Register],
+    budget: &mut Budget,
+    span: Span,
+) -> Result<Value, Diagnostic> {
+    let first = frame.get(args[0], span)?;
+    let text = |index: usize| -> Result<&str, Diagnostic> {
+        match frame.get(args[index], span)? {
+            Value::String(text) => Ok(text),
+            _ => Err(error("string builtin requires string arguments", span)),
+        }
+    };
+    Ok(match builtin {
+        Builtin::Min | Builtin::Max => {
+            let second = frame.get(args[1], span)?;
+            let min = builtin == Builtin::Min;
+            match (first, second) {
+                (Value::Float32(a), Value::Float32(b)) => {
+                    Value::Float32(if min { a.min(*b) } else { a.max(*b) })
+                }
+                (Value::Float64(a), Value::Float64(b)) => {
+                    Value::Float64(if min { a.min(*b) } else { a.max(*b) })
+                }
+                (
+                    Value::Int {
+                        value: a,
+                        bits,
+                        signed,
+                    },
+                    Value::Int { value: b, .. },
+                ) => {
+                    let order = if *signed {
+                        signed_value(*a, *bits).cmp(&signed_value(*b, *bits))
+                    } else {
+                        a.cmp(b)
+                    };
+                    if if min { order.is_le() } else { order.is_ge() } {
+                        first.clone()
+                    } else {
+                        second.clone()
+                    }
+                }
+                _ => return Err(error("math builtin requires same numeric type", span)),
+            }
+        }
+        Builtin::IsFinite => Value::Bool(numeric_f64(first, span)?.is_finite()),
+        Builtin::IsNaN => Value::Bool(numeric_f64(first, span)?.is_nan()),
+        Builtin::Floor
+        | Builtin::Ceil
+        | Builtin::Round
+        | Builtin::Pow
+        | Builtin::Sin
+        | Builtin::Cos
+        | Builtin::Exp
+        | Builtin::Log => {
+            let x = numeric_f64(first, span)?;
+            Value::Float64(match builtin {
+                Builtin::Floor => x.floor(),
+                Builtin::Ceil => x.ceil(),
+                Builtin::Round => x.round(),
+                Builtin::Pow => x.powf(numeric_f64(frame.get(args[1], span)?, span)?),
+                Builtin::Sin => x.sin(),
+                Builtin::Cos => x.cos(),
+                Builtin::Exp => x.exp(),
+                Builtin::Log => x.ln(),
+                _ => unreachable!(),
+            })
+        }
+        Builtin::Contains => Value::Bool(text(0)?.contains(text(1)?)),
+        Builtin::StartsWith => Value::Bool(text(0)?.starts_with(text(1)?)),
+        Builtin::EndsWith => Value::Bool(text(0)?.ends_with(text(1)?)),
+        Builtin::Trim => budget.string(text(0)?.trim(), span)?,
+        Builtin::ToLower => budget.string_case(text(0)?, true, span)?,
+        Builtin::ToUpper => budget.string_case(text(0)?, false, span)?,
+        Builtin::Replace => {
+            let (source, from, to) = (text(0)?, text(1)?, text(2)?);
+            budget.string_fragments(
+                source
+                    .split(from)
+                    .enumerate()
+                    .flat_map(|(index, part)| [if index == 0 { "" } else { to }, part]),
+                span,
+            )?
+        }
+        Builtin::Split => budget.split(text(0)?, text(1)?, span)?,
+        Builtin::Join => budget.join(first, text(1)?, span)?,
+        _ => return Err(error("unexpected standard builtin", span)),
+    })
+}
+
 struct Frame {
     function: usize,
     pc: usize,
@@ -1063,6 +1260,7 @@ fn execute_inner(
                         Value::Float64(numeric_f64(frame.get(args[0], span)?, span)?.sqrt())
                     }
                     Builtin::Abs => abs(frame.get(args[0], span)?, span)?,
+                    _ => standard_builtin(*builtin, frame, args, &mut budget, span)?,
                 };
                 frame.set(*dst, v, span)?;
             }

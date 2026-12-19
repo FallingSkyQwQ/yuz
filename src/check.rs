@@ -2312,23 +2312,11 @@ impl Checker<'_> {
             }
             return self.arguments(f, args, 0, type_args, span);
         }
-        if !type_args.is_empty()
-            && matches!(
-                canonical.as_str(),
-                "weak"
-                    | "io::println"
-                    | "io::print"
-                    | "assert"
-                    | "assert_eq"
-                    | "math::sqrt"
-                    | "math::abs"
-                    | "fs::readText"
-                    | "resource::readText"
-                    | "Error"
-                    | "panic"
-            )
-        {
+        if !type_args.is_empty() && crate::stdlib::is_standard_callable(&canonical) {
             return Err(err("builtin does not accept generic arguments", span));
+        }
+        if let Some(builtin) = crate::stdlib::Builtin::from_name(&canonical) {
+            return self.standard_builtin(builtin, args, span);
         }
         match canonical.as_str() {
             "weak" => {
@@ -2344,36 +2332,6 @@ impl Checker<'_> {
                     ));
                 }
                 return Ok(Type::Named("Weak".into(), vec![target]));
-            }
-            "io::println" | "io::print" => {
-                arity(args, 1, span)?;
-                self.expr(&args[0].value, None)?;
-                return Ok(Type::Unit);
-            }
-            "assert" => {
-                arity(args, 1, span)?;
-                let t = self.expr(&args[0].value, Some(&Type::named("bool")))?;
-                self.require(&Type::named("bool"), &t, span)?;
-                return Ok(Type::Unit);
-            }
-            "assert_eq" => {
-                arity(args, 2, span)?;
-                let a = self.expr(&args[0].value, None)?;
-                let b = self.expr(&args[1].value, Some(&a))?;
-                self.require(&a, &b, span)?;
-                return Ok(Type::Unit);
-            }
-            "math::sqrt" | "math::abs" => {
-                arity(args, 1, span)?;
-                let t = self.expr(&args[0].value, None)?;
-                if !numeric(&t) {
-                    return Err(err("math function requires numeric input", span));
-                }
-                return Ok(if canonical.ends_with("sqrt") {
-                    Type::named("float")
-                } else {
-                    t
-                });
             }
             "fs::readText" | "resource::readText" => {
                 arity(args, 1, span)?;
@@ -2448,6 +2406,95 @@ impl Checker<'_> {
             return self.arguments(f, args, 0, type_args, span);
         }
         Err(err(format!("unknown function `{canonical}`"), span))
+    }
+    fn standard_builtin(
+        &mut self,
+        builtin: crate::stdlib::Builtin,
+        args: &[Argument],
+        span: Span,
+    ) -> Result<Type> {
+        use crate::stdlib::{Signature as S, StringResult};
+        let signature = builtin.signature();
+        arity(args, signature.arity(), span)?;
+        if let Some(arg) = args.iter().find(|arg| arg.mutable) {
+            return Err(err("builtin does not accept ref arguments", arg.value.span));
+        }
+        let string = Type::named("string");
+        match signature {
+            S::Print => {
+                self.expr(&args[0].value, None)?;
+                Ok(Type::Unit)
+            }
+            S::Assert => {
+                let bool_type = Type::named("bool");
+                let actual = self.expr(&args[0].value, Some(&bool_type))?;
+                self.require(&bool_type, &actual, span)?;
+                Ok(Type::Unit)
+            }
+            S::Same | S::NumericSame(_) => {
+                let first = self.expr(&args[0].value, None)?;
+                if signature != S::Same && !numeric(&first) {
+                    return Err(err("math function requires numeric input", span));
+                }
+                for arg in &args[1..] {
+                    let literal = match name(&norm(&first)) {
+                        "f32" if signature != S::Same => {
+                            crate::stdlib::float_literal(&arg.value, 32)
+                        }
+                        "f64" if signature != S::Same => {
+                            crate::stdlib::float_literal(&arg.value, 64)
+                        }
+                        _ => None,
+                    };
+                    let actual = self.expr(literal.as_ref().unwrap_or(&arg.value), Some(&first))?;
+                    if signature == S::Same {
+                        self.require(&first, &actual, span)?;
+                    } else if norm(&first) != norm(&actual) {
+                        return Err(err(
+                            "math operands must have exactly the same numeric type",
+                            arg.value.span,
+                        ));
+                    }
+                }
+                Ok(if signature == S::Same {
+                    Type::Unit
+                } else {
+                    first
+                })
+            }
+            S::NumericFloat(_) | S::NumericBool => {
+                for arg in args {
+                    let actual = self.expr(&arg.value, None)?;
+                    if !numeric(&actual) {
+                        return Err(err("math function requires numeric input", arg.value.span));
+                    }
+                }
+                Ok(Type::named(if signature == S::NumericBool {
+                    "bool"
+                } else {
+                    "float64"
+                }))
+            }
+            S::Strings(_, result) => {
+                for arg in args {
+                    let actual = self.expr(&arg.value, Some(&string))?;
+                    self.require(&string, &actual, arg.value.span)?;
+                }
+                Ok(match result {
+                    StringResult::Bool => Type::named("bool"),
+                    StringResult::String => string,
+                    StringResult::List => Type::Named("List".into(), vec![string]),
+                })
+            }
+            S::Join => {
+                let view = Type::Slice(Box::new(string.clone()));
+                let first = self.expr(&args[0].value, Some(&view))?;
+                self.require(&view, &first, args[0].value.span)?;
+                let second = self.expr(&args[1].value, Some(&string))?;
+                self.require(&string, &second, args[1].value.span)?;
+                Ok(string)
+            }
+        }
     }
     fn arguments(
         &mut self,
