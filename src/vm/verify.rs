@@ -64,9 +64,9 @@ fn validate_type(ty: &ValueType, span: Span, nodes: &mut usize) -> Result<(), Di
                 }
                 todo.push((element, depth + 1));
             }
-            ValueType::Slice { element } | ValueType::List { element } => {
-                todo.push((element, depth + 1))
-            }
+            ValueType::Nullable(element)
+            | ValueType::Slice { element }
+            | ValueType::List { element } => todo.push((element, depth + 1)),
             _ => {}
         }
     }
@@ -233,6 +233,7 @@ fn validate_instruction(module: &Module, f: &Function, i: &Instruction) -> Resul
             matches!(
                 (ty(*dst)?, value),
                 (T::Unit, Constant::Unit)
+                    | (T::Nullable(_), Constant::Null)
                     | (T::Bool, Constant::Bool(_))
                     | (T::Char, Constant::Char(_))
                     | (T::Int { .. }, Constant::Int(_))
@@ -241,7 +242,60 @@ fn validate_instruction(module: &Module, f: &Function, i: &Instruction) -> Resul
             ),
             "constant type mismatch",
         ),
+        Op::Alias { dst, src } => {
+            require(ty(*src)?.is_reference(), "alias requires reference payload")?;
+            same(ty(*dst)?, ty(*src)?)
+        }
         Op::Copy { dst, src } => same(ty(*dst)?, ty(*src)?),
+        Op::Wrap { dst, src } => {
+            let T::Nullable(inner) = ty(*dst)? else {
+                return Err(err("wrap destination must be nullable", span));
+            };
+            same(inner, ty(*src)?)
+        }
+        Op::Unwrap { dst, src } => {
+            let T::Nullable(inner) = ty(*src)? else {
+                return Err(err("unwrap source must be nullable", span));
+            };
+            same(ty(*dst)?, inner)
+        }
+        Op::UnwrapAlias { dst, src } => {
+            let T::Nullable(inner) = ty(*src)? else {
+                return Err(err("borrowed unwrap source must be nullable", span));
+            };
+            require(
+                inner.is_reference(),
+                "borrowed unwrap requires reference payload",
+            )?;
+            same(ty(*dst)?, inner)
+        }
+        Op::IsNull { dst, src } => {
+            require(
+                matches!(ty(*src)?, T::Nullable(_)),
+                "isNull source must be nullable",
+            )?;
+            same(ty(*dst)?, &T::Bool)
+        }
+        Op::Pop { dst, base } => {
+            let T::List { element } = ty(*base)? else {
+                return Err(err("pop base must be List", span));
+            };
+            same(ty(*dst)?, &T::Nullable(element.clone()))
+        }
+        Op::Get { dst, base, index } => {
+            let element = if *ty(*base)? == T::String {
+                &T::Char
+            } else {
+                ty(*base)?
+                    .element()
+                    .ok_or_else(|| err("get base must be collection or string", span))?
+            };
+            require(
+                matches!(ty(*index)?, T::Int { .. }),
+                "get index must be integer",
+            )?;
+            same(ty(*dst)?, &T::Nullable(Box::new(element.clone())))
+        }
         Op::Unary { dst, op, src } => {
             let t = ty(*src)?;
             require(
@@ -438,6 +492,13 @@ pub(crate) fn destination(op: &Op) -> Option<Register> {
     match op {
         Op::Constant { dst, .. }
         | Op::Copy { dst, .. }
+        | Op::Alias { dst, .. }
+        | Op::Wrap { dst, .. }
+        | Op::Unwrap { dst, .. }
+        | Op::UnwrapAlias { dst, .. }
+        | Op::IsNull { dst, .. }
+        | Op::Pop { dst, .. }
+        | Op::Get { dst, .. }
         | Op::Unary { dst, .. }
         | Op::Binary { dst, .. }
         | Op::Cast { dst, .. }
@@ -457,6 +518,11 @@ pub(crate) fn destination(op: &Op) -> Option<Register> {
 pub(crate) fn reads(op: &Op, mut visit: impl FnMut(Register)) {
     match op {
         Op::Copy { src, .. }
+        | Op::Alias { src, .. }
+        | Op::Wrap { src, .. }
+        | Op::Unwrap { src, .. }
+        | Op::UnwrapAlias { src, .. }
+        | Op::IsNull { src, .. }
         | Op::Unary { src, .. }
         | Op::Cast { src, .. }
         | Op::Return { src }
@@ -481,7 +547,7 @@ pub(crate) fn reads(op: &Op, mut visit: impl FnMut(Register)) {
             visit(*base);
             visit(*value);
         }
-        Op::Index { base, index, .. } => {
+        Op::Index { base, index, .. } | Op::Get { base, index, .. } => {
             visit(*base);
             visit(*index);
         }
@@ -498,7 +564,7 @@ pub(crate) fn reads(op: &Op, mut visit: impl FnMut(Register)) {
                 visit(*r);
             }
         }
-        Op::Len { base, .. } => visit(*base),
+        Op::Len { base, .. } | Op::Pop { base, .. } => visit(*base),
         _ => {}
     }
 }

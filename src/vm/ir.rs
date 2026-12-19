@@ -8,6 +8,7 @@ pub const FORMAT_VERSION: u32 = 2;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ValueType {
     Unit,
+    Nullable(Box<ValueType>),
     Bool,
     Char,
     Int { bits: u8, signed: bool },
@@ -30,6 +31,19 @@ impl ValueType {
     pub fn is_numeric(&self) -> bool {
         matches!(self, Self::Int { .. } | Self::Float { .. })
     }
+    pub fn payload(&self) -> &Self {
+        let mut ty = self;
+        while let Self::Nullable(inner) = ty {
+            ty = inner;
+        }
+        ty
+    }
+    pub fn is_reference(&self) -> bool {
+        matches!(
+            self.payload(),
+            Self::String | Self::List { .. } | Self::Array { .. } | Self::Slice { .. }
+        )
+    }
     pub fn element(&self) -> Option<&Self> {
         match self {
             Self::List { element } | Self::Array { element, .. } | Self::Slice { element } => {
@@ -42,6 +56,7 @@ impl ValueType {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Constant {
     Unit,
+    Null,
     Bool(bool),
     Char(char),
     Int(u64),
@@ -66,6 +81,39 @@ pub enum Op {
     Copy {
         dst: Register,
         src: Register,
+    },
+    /// Receiver handle snapshot, including Array backing, without value-copy.
+    Alias {
+        dst: Register,
+        src: Register,
+    },
+    /// Nonempty payloads retain their existing Value representation.
+    Wrap {
+        dst: Register,
+        src: Register,
+    },
+    /// Checks null at runtime; never an unchecked nullable-to-payload cast.
+    Unwrap {
+        dst: Register,
+        src: Register,
+    },
+    /// Checked receiver projection; aliases reference payload backing only.
+    UnwrapAlias {
+        dst: Register,
+        src: Register,
+    },
+    IsNull {
+        dst: Register,
+        src: Register,
+    },
+    Pop {
+        dst: Register,
+        base: Register,
+    },
+    Get {
+        dst: Register,
+        base: Register,
+        index: Register,
     },
     Unary {
         dst: Register,

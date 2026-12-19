@@ -363,3 +363,156 @@ fn live_cap_rejects_without_charging_failure_and_releases_partial_execution() {
     drop(result);
     assert_eq!((stats.live_bytes(), stats.live_allocations()), (0, 0));
 }
+
+fn nullable_module(source: &str) -> Module {
+    let program = yuz::compile(source).unwrap();
+    let module = yuz::vm::lower::lower(&program, "main").unwrap();
+    yuz::vm::verify::verify(&module).unwrap();
+    module
+}
+#[test]
+fn nullable_returns_keep_receipts_until_the_last_external_holder() {
+    for (source, allocations) in [
+        ("func main() string?{return null;}", 0),
+        ("func main() int?{return 7;}", 0),
+        ("func main() string?{return \"owned\";}", 1),
+        ("func main() List[string]?{return [\"a\",\"b\"];}", 4),
+        (
+            "func main() Array[string,1]?{return Array[string,1]([\"a\"]);}",
+            2,
+        ),
+        (
+            "func main() View[string]?{const values=[\"a\"];return values[:];}",
+            2,
+        ),
+        (
+            "func main() Array[string?,2]?{return Array[string?,2]([null,\"b\"]);}",
+            2,
+        ),
+    ] {
+        let module = nullable_module(source);
+        let stats = MemoryStats::default();
+        let result = run(&module, &stats);
+        let alias = result.value.clone();
+        assert_eq!(stats.live_allocations(), allocations, "{source}");
+        drop(result);
+        assert_eq!(stats.live_allocations(), allocations, "{source}");
+        drop(alias);
+        assert_eq!(
+            (stats.live_bytes(), stats.live_allocations()),
+            (0, 0),
+            "{source}"
+        );
+    }
+}
+#[test]
+fn nullable_reference_temporaries_and_lexical_bindings_release_before_next_call() {
+    struct Observe(MemoryStats);
+    impl NativeDispatcher for Observe {
+        fn call(
+            &mut self,
+            _: &Module,
+            _: FunctionId,
+            _: &[Value],
+            _: &mut u64,
+        ) -> Result<Option<Value>, Diagnostic> {
+            assert_eq!((self.0.live_bytes(), self.0.live_allocations()), (0, 0));
+            Ok(Some(Value::Unit))
+        }
+    }
+    let module = nullable_module(
+        r#"func observe(){}func main(){
+        {const text string?="released";assert(text!=null);const selected=text??"fallback";assert_eq(selected,"released");}
+        {const values List[string?]?=["a",null];const empty string?=null;assert(empty==null);}
+        {const array Array[string,1]?=Array[string,1](["b"]);const copy=array??Array[string,1](["c"]);}
+        observe();
+    }"#,
+    );
+    let stats = MemoryStats::default();
+    let mut hook = Observe(stats.clone());
+    yuz::vm::execute::execute_with_native_and_memory_stats(
+        &module,
+        &Options::default(),
+        &mut hook,
+        &stats,
+    )
+    .unwrap();
+    assert_eq!((stats.live_bytes(), stats.live_allocations()), (0, 0));
+    assert!(stats.peak_live_bytes() > 0);
+}
+#[test]
+fn nullable_pop_get_old_backing_and_array_copies_release_on_every_budget_exit() {
+    let module = nullable_module(
+        r#"func main(){
+        const values List[Array[string?,2]?]=[Array[string?,2]([null,"payload"])];
+        const old=values[:];const copied=values.clone();
+        const read=values.get(0)??null;
+        const popped=values.pop()??null;assert(values.get(0)==null);
+        const array=popped??Array[string?,2]([null,null]);array[1]="changed";
+        values.push(Array[string?,2](["new",null]));
+        const retained=old.get(0)??null;const snapshot=read??Array[string?,2]([null,null]);
+        const maybe Array[string?,2]?=Array[string?,2]([null,"borrowed"]);
+        if maybe!=null{const borrowed View[string?]=maybe;borrowed[1]="alias";assert_eq(maybe[1]??"","alias");}
+        assert_eq(snapshot[1]??"","payload");std.io.println(copied);
+    }"#,
+    );
+    let stats = MemoryStats::default();
+    let result = run(&module, &stats);
+    let steps = result.steps;
+    drop(result);
+    assert_eq!((stats.live_bytes(), stats.live_allocations()), (0, 0));
+    for limit in 0..steps {
+        let stats = MemoryStats::default();
+        let options = Options {
+            instruction_limit: limit,
+            ..Default::default()
+        };
+        let error = execute::execute_with_memory_stats(&module, &options, &stats).unwrap_err();
+        assert!(
+            error.message.contains("instruction limit"),
+            "limit={limit}: {error}"
+        );
+        assert_eq!(
+            (stats.live_bytes(), stats.live_allocations()),
+            (0, 0),
+            "limit={limit}"
+        );
+    }
+}
+#[test]
+fn nullable_live_heap_failure_and_checked_unwrap_refund_all_receipts() {
+    let source = format!(
+        "func main(){{const payload string?=\"{}\";const values List[string?]=[];for i in 0..20{{values.push((payload??\"\")+(payload??\"\"));}}}}",
+        "x".repeat(4 * MIB)
+    );
+    let bytecode = nullable_module(&source);
+    let stats = MemoryStats::default();
+    let error =
+        execute::execute_with_memory_stats(&bytecode, &Options::default(), &stats).unwrap_err();
+    assert!(error.message.contains("64 MiB"), "{error}");
+    assert_eq!((stats.live_bytes(), stats.live_allocations()), (0, 0));
+    let m = module(function(
+        vec![
+            ValueType::String,
+            ValueType::Nullable(Box::new(ValueType::String)),
+        ],
+        ValueType::String,
+        vec![
+            text(0, "held".into()),
+            Op::Constant {
+                dst: 1,
+                value: Constant::Null,
+            },
+            Op::Unwrap { dst: 0, src: 1 },
+            Op::Return { src: 0 },
+        ],
+    ));
+    let stats = MemoryStats::default();
+    assert!(
+        execute::execute_with_memory_stats(&m, &Options::default(), &stats)
+            .unwrap_err()
+            .message
+            .contains("checked unwrap")
+    );
+    assert_eq!((stats.live_bytes(), stats.live_allocations()), (0, 0));
+}

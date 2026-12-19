@@ -177,6 +177,7 @@ impl fmt::Display for HeapString {
 #[derive(Clone, Debug)]
 pub enum Value {
     Unit,
+    Null,
     Bool(bool),
     Char(char),
     /// Low `bits` contain the bit pattern; signed values are sign-extended only
@@ -196,6 +197,7 @@ pub enum Value {
 #[derive(Debug)]
 pub struct HeapList {
     storage: RefCell<Storage>,
+    len: Cell<usize>,
     _receipt: Receipt,
 }
 #[derive(Clone, Debug)]
@@ -246,7 +248,7 @@ impl Value {
 impl PartialEq for Value {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Unit, Self::Unit) => true,
+            (Self::Unit, Self::Unit) | (Self::Null, Self::Null) => true,
             (Self::Bool(a), Self::Bool(b)) => a == b,
             (Self::Char(a), Self::Char(b)) => a == b,
             (
@@ -293,6 +295,7 @@ impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unit => f.write_str("()"),
+            Self::Null => f.write_str("null"),
             Self::Bool(v) => write!(f, "{v}"),
             Self::Char(v) => write!(f, "{v}"),
             Self::Int {
@@ -392,7 +395,7 @@ fn collection(value: &Value) -> Option<(Storage, usize, usize)> {
     match value {
         Value::List(list) => {
             let storage = Rc::clone(&*list.storage.try_borrow().ok()?);
-            let len = storage.try_borrow().ok()?.len();
+            let len = list.len.get();
             Some((storage, 0, len))
         }
         Value::Array(a) => Some((Rc::clone(&a.storage), 0, a.storage.try_borrow().ok()?.len())),
@@ -438,7 +441,12 @@ impl Budget {
     }
     fn list(&mut self, storage: Storage, span: Span) -> Result<Value, Diagnostic> {
         let receipt = Receipt::reserve(&self.stats, size_of::<HeapList>() + RC_HEADER_BYTES, span)?;
+        let len = storage
+            .try_borrow()
+            .map_err(|_| error("List backing is borrowed", span))?
+            .len();
         Ok(Value::List(Rc::new(HeapList {
+            len: Cell::new(len),
             storage: RefCell::new(storage),
             _receipt: receipt,
         })))
@@ -506,7 +514,7 @@ impl Budget {
             let data = storage
                 .try_borrow()
                 .map_err(|_| error("List backing is borrowed", span))?;
-            (data.len(), data.capacity())
+            (list.len.get(), data.capacity())
         };
         if len >= verify::MAX_ELEMENTS {
             return Err(error("List exceeds element limit", span));
@@ -519,6 +527,7 @@ impl Budget {
                     .try_borrow()
                     .map_err(|_| error("List backing is borrowed", span))?
                     .iter()
+                    .take(len)
                     .cloned(),
             );
             data.push(value);
@@ -530,11 +539,16 @@ impl Budget {
                 _receipt: receipt,
             });
         } else {
-            storage
+            let mut data = storage
                 .try_borrow_mut()
-                .map_err(|_| error("List backing is borrowed", span))?
-                .push(value);
+                .map_err(|_| error("List backing is borrowed", span))?;
+            if len < data.len() {
+                data[len] = value;
+            } else {
+                data.push(value);
+            }
         }
+        list.len.set(len + 1);
         Ok(())
     }
     // Replayable iterators avoid unaccounted intermediate vectors/strings.
@@ -932,6 +946,7 @@ fn execute_inner(
                 let ty = &function.registers[*dst as usize];
                 let v = match (value, ty) {
                     (Constant::Unit, _) => Value::Unit,
+                    (Constant::Null, ValueType::Nullable(_)) => Value::Null,
                     (Constant::Bool(v), _) => Value::Bool(*v),
                     (Constant::Char(v), ValueType::Char) => Value::Char(*v),
                     (Constant::Int(v), ValueType::Int { bits, signed }) => int(*v, *bits, *signed),
@@ -947,6 +962,87 @@ fn execute_inner(
             Op::Copy { dst, src } => {
                 let v = budget.copy(frame.get(*src, span)?, span)?;
                 frame.set(*dst, v, span)?;
+            }
+            Op::Alias { dst, src } => {
+                let value = frame.get(*src, span)?.clone();
+                frame.set(*dst, value, span)?;
+            }
+            Op::Wrap { dst, src } | Op::Unwrap { dst, src } => {
+                let value = frame.get(*src, span)?;
+                if matches!(instruction.op, Op::Unwrap { .. }) && matches!(value, Value::Null) {
+                    return Err(error("checked unwrap of null", span));
+                }
+                let value = budget.copy(value, span)?;
+                frame.set(*dst, value, span)?;
+            }
+            Op::UnwrapAlias { dst, src } => {
+                let value = frame.get(*src, span)?;
+                if matches!(value, Value::Null) {
+                    return Err(error("checked borrowed unwrap of null", span));
+                }
+                let value = value.clone();
+                frame.set(*dst, value, span)?;
+            }
+            Op::IsNull { dst, src } => {
+                let value = Value::Bool(matches!(frame.get(*src, span)?, Value::Null));
+                frame.set(*dst, value, span)?;
+            }
+            Op::Pop { dst, base } => {
+                let Value::List(list) = frame.get(*base, span)? else {
+                    return Err(error("pop requires List", span));
+                };
+                let len = list.len.get();
+                let value = if len == 0 {
+                    Value::Null
+                } else {
+                    let storage = list
+                        .storage
+                        .try_borrow()
+                        .map_err(|_| error("List header is borrowed", span))?;
+                    let data = storage
+                        .try_borrow()
+                        .map_err(|_| error("List backing is borrowed", span))?;
+                    let value = budget.copy(
+                        data.get(len - 1)
+                            .ok_or_else(|| error("invalid List backing", span))?,
+                        span,
+                    )?;
+                    list.len.set(len - 1);
+                    value
+                };
+                frame.set(*dst, value, span)?;
+            }
+            Op::Get {
+                dst,
+                base,
+                index: r,
+            } => {
+                let index = index(frame.get(*r, span)?, span)?;
+                let value = if let Value::String(text) = frame.get(*base, span)? {
+                    text.chars()
+                        .nth(index)
+                        .map(Value::Char)
+                        .unwrap_or(Value::Null)
+                } else {
+                    let (storage, start, len) = collection(frame.get(*base, span)?)
+                        .ok_or_else(|| error("get requires collection", span))?;
+                    if index >= len {
+                        Value::Null
+                    } else {
+                        let data = storage
+                            .try_borrow()
+                            .map_err(|_| error("collection backing is borrowed", span))?;
+                        let offset = start
+                            .checked_add(index)
+                            .ok_or_else(|| error("get offset overflow", span))?;
+                        budget.copy(
+                            data.get(offset)
+                                .ok_or_else(|| error("invalid collection backing", span))?,
+                            span,
+                        )?
+                    }
+                };
+                frame.set(*dst, value, span)?;
             }
             Op::Unary { dst, op, src } => {
                 let v = unary(*op, frame.get(*src, span)?, span)?;
@@ -1273,6 +1369,8 @@ fn execute_inner(
 // values can only expose private VM storage through existing value handles.
 fn value_matches_type(value: &Value, ty: &ValueType) -> bool {
     match (value, ty) {
+        (Value::Null, ValueType::Nullable(_)) => true,
+        (value, ValueType::Nullable(inner)) => value_matches_type(value, inner),
         (Value::Unit, ValueType::Unit)
         | (Value::Bool(_), ValueType::Bool)
         | (Value::Char(_), ValueType::Char) => true,

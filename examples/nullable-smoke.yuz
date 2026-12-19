@@ -1,0 +1,30 @@
+use std.io;
+
+func second[T](values List[T]) T? {
+    return values.get(1);
+}
+
+func main() {
+    const values = ["猫", "😀"];
+    const view = values[:];
+    var selected = second(values);
+    if selected != null {
+        io.println(selected);
+    }
+    assert_eq(selected ?? "missing", "😀");
+    assert_eq(values.pop() ?? "empty", "😀");
+    assert_eq(values.pop() ?? "empty", "猫");
+    assert(values.pop() == null);
+    assert(values.get(0) == null);
+    assert_eq(view[1], "😀");
+    const absent string? = null;
+    io.println(absent ?? "Yuz");
+    const numbers = [1, 2, 3];
+    var item = numbers.pop();
+    var total = 0;
+    while item != null {
+        total += item;
+        item = numbers.pop();
+    }
+    io.println(total);
+}

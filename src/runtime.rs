@@ -1738,8 +1738,14 @@ impl<'a> Runtime<'a> {
     }
     fn integer_index(&self, v: Value, span: Span) -> Eval<usize> {
         match integer(&v) {
-            Some((i, _, _)) => usize::try_from(i)
-                .map_err(|_| self.error("index must be a nonnegative integer", span)),
+            Some((i, _, unsigned)) => {
+                let index = if unsigned {
+                    usize::try_from(i as u64)
+                } else {
+                    usize::try_from(i)
+                };
+                index.map_err(|_| self.error("index must be a nonnegative integer", span))
+            }
             None => Err(self.error("index must be an integer", span)),
         }
     }

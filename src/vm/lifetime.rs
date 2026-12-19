@@ -26,13 +26,7 @@ fn charge(work: &mut usize, amount: usize, span: Span) -> Result<(), Diagnostic>
     Ok(())
 }
 fn reference(ty: &ValueType) -> bool {
-    matches!(
-        ty,
-        ValueType::String
-            | ValueType::List { .. }
-            | ValueType::Array { .. }
-            | ValueType::Slice { .. }
-    )
+    ty.is_reference()
 }
 fn set(bits: &mut [u64], index: usize) {
     if index != UNTRACKED {

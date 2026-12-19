@@ -2174,6 +2174,24 @@ impl Checker<'_> {
                         arity(args, 0, span)?;
                         return Ok(receiver);
                     }
+                    "pop" => {
+                        if name(&receiver) != "List" {
+                            return Err(err("pop requires List", span));
+                        }
+                        arity(args, 0, span)?;
+                        return Ok(Type::Nullable(Box::new(elem)));
+                    }
+                    "get" => {
+                        arity(args, 1, span)?;
+                        if args[0].mutable {
+                            return Err(err("get does not accept ref arguments", span));
+                        }
+                        let index = self.expr(&args[0].value, None)?;
+                        if !integer(&index) {
+                            return Err(err("get index must be an integer", span));
+                        }
+                        return Ok(Type::Nullable(Box::new(elem)));
+                    }
                     "push" => {
                         if name(&receiver) != "List" {
                             return Err(err("push requires Vec", span));
@@ -2185,6 +2203,17 @@ impl Checker<'_> {
                     }
                     _ => {}
                 }
+            }
+            if name_is(&receiver, "string") && method == "get" {
+                arity(args, 1, span)?;
+                if args[0].mutable {
+                    return Err(err("get does not accept ref arguments", span));
+                }
+                let index = self.expr(&args[0].value, None)?;
+                if !integer(&index) {
+                    return Err(err("get index must be an integer", span));
+                }
+                return Ok(Type::Nullable(Box::new(Type::named("char"))));
             }
             if name_is(&receiver, "string") && method == "len" {
                 arity(args, 0, span)?;

@@ -160,6 +160,7 @@ impl<'a> Context<'a> {
 fn source_type(ty: &ValueType) -> Type {
     match ty {
         ValueType::Unit => Type::Unit,
+        ValueType::Nullable(inner) => Type::Nullable(Box::new(source_type(inner))),
         ValueType::Bool => Type::named("bool"),
         ValueType::Char => Type::named("char"),
         ValueType::String => Type::named("string"),
@@ -192,6 +193,10 @@ fn infer_instance(
                 bindings.insert(name.clone(), source_type(actual));
             }
         }
+        (Type::Nullable(inner), ValueType::Nullable(actual)) => {
+            infer_instance(inner, actual, names, bindings, span)?
+        }
+        (Type::Nullable(inner), actual) => infer_instance(inner, actual, names, bindings, span)?,
         (Type::Named(name, args), ValueType::List { element })
             if name == "List" && args.len() == 1 =>
         {
@@ -222,6 +227,7 @@ fn valid_scalar_cast(source: &ValueType, target: &ValueType) -> bool {
 fn value_type(ty: &Type, span: Span) -> Result<ValueType> {
     Ok(match ty {
         Type::Unit => ValueType::Unit,
+        Type::Nullable(inner) => ValueType::Nullable(Box::new(value_type(inner, span)?)),
         Type::Slice(t) => ValueType::Slice {
             element: Box::new(value_type(t, span)?),
         },
@@ -314,6 +320,7 @@ struct Builder<'a, 'b> {
     loops: Vec<Loop>,
     ret: ValueType,
     preserve: BTreeSet<Register>,
+    refinements: Vec<BTreeMap<Register, ValueType>>,
 }
 impl<'a, 'b> Builder<'a, 'b> {
     fn new(cx: &'b mut Context<'a>, f: &ast::Function, sig: Signature) -> Result<Self> {
@@ -342,6 +349,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             }],
             loops: Vec::new(),
             ret: sig.ret,
+            refinements: Vec::new(),
             preserve: (0..f.params.len() as Register).collect(),
         })
     }
@@ -465,6 +473,12 @@ impl<'a, 'b> Builder<'a, 'b> {
         if self.ty(src) == expected {
             return Ok(src);
         }
+        if let ValueType::Nullable(inner) = expected {
+            let src = self.coerce(src, Some(inner), span)?;
+            let dst = self.alloc(expected.clone(), span)?;
+            self.emit(Op::Wrap { dst, src }, span);
+            return Ok(dst);
+        }
         if let (
             ValueType::Array { element: a, .. } | ValueType::List { element: a },
             ValueType::Slice { element: b },
@@ -532,8 +546,100 @@ impl<'a, 'b> Builder<'a, 'b> {
         );
         Ok(dst)
     }
+    fn local_type(&self, local: &Local) -> &ValueType {
+        self.refinements
+            .iter()
+            .rev()
+            .find_map(|frame| frame.get(&local.reg))
+            .unwrap_or(self.ty(local.reg))
+    }
+    fn unwrap(&mut self, src: Register, span: Span) -> Result<Register> {
+        let ValueType::Nullable(inner) = self.ty(src) else {
+            return Err(LowerError::invalid(
+                "checked unwrap requires nullable",
+                span,
+            ));
+        };
+        let dst = self.alloc(*inner.clone(), span)?;
+        self.emit(Op::Unwrap { dst, src }, span);
+        Ok(dst)
+    }
+    fn local_read(&mut self, local: &Local, snapshot: bool, span: Span) -> Result<Register> {
+        let target = self.local_type(local).clone();
+        let mut reg = local.reg;
+        while *self.ty(reg) != target {
+            let ValueType::Nullable(inner) = self.ty(reg) else {
+                return Err(LowerError::invalid("invalid local refinement", span));
+            };
+            if inner.is_reference() {
+                let dst = self.alloc(*inner.clone(), span)?;
+                self.emit(Op::UnwrapAlias { dst, src: reg }, span);
+                reg = dst;
+            } else {
+                reg = self.unwrap(reg, span)?;
+            }
+        }
+        if snapshot {
+            self.copy(reg, span)
+        } else {
+            Ok(reg)
+        }
+    }
+    // Refinements belong to binding registers, never spelling. Shadowing cannot
+    // borrow a different binding's proof; all reads still use checked unwrap.
+    fn refine(&self, e: &Expr, truth: bool) -> BTreeMap<Register, ValueType> {
+        let mut out = BTreeMap::new();
+        if let ExprKind::Binary { op, left, right } = &e.kind {
+            if matches!(op, BinaryOp::Eq | BinaryOp::Ne) && truth == (*op == BinaryOp::Ne) {
+                let value = if matches!(right.kind, ExprKind::Null) {
+                    Some(left)
+                } else if matches!(left.kind, ExprKind::Null) {
+                    Some(right)
+                } else {
+                    None
+                };
+                if let Some(value) = value
+                    && let ExprKind::Path(path) = &value.kind
+                    && let [name] = path.as_slice()
+                    && let Some(local) = self.lookup(name)
+                    && let ValueType::Nullable(inner) = self.local_type(&local)
+                {
+                    out.insert(local.reg, *inner.clone());
+                }
+            } else if *op == BinaryOp::And && truth {
+                out.extend(self.refine(left, true));
+                out.extend(self.refine(right, true));
+            }
+        }
+        out
+    }
+    fn collection_hint(&self, values: &[Expr]) -> Option<ValueType> {
+        let ty = values.iter().filter_map(|e| self.operand_hint(e)).next()?;
+        Some(
+            if values.iter().any(|e| matches!(e.kind, ExprKind::Null))
+                && !matches!(ty, ValueType::Nullable(_))
+            {
+                ValueType::Nullable(Box::new(ty))
+            } else {
+                ty
+            },
+        )
+    }
     fn operand_hint(&self, e: &Expr) -> Option<ValueType> {
         match &e.kind {
+            ExprKind::Vec(values) => Some(ValueType::List {
+                element: Box::new(self.collection_hint(values)?),
+            }),
+            ExprKind::Array(values) => Some(ValueType::Array {
+                element: Box::new(self.collection_hint(values)?),
+                len: values.len(),
+            }),
+            ExprKind::Coalesce { left, .. } => {
+                let ValueType::Nullable(inner) = self.operand_hint(left)? else {
+                    return None;
+                };
+                Some(*inner)
+            }
             ExprKind::Int(_) => Some(ValueType::int()),
             ExprKind::Float(_) => Some(ValueType::float()),
             ExprKind::Bool(_) => Some(ValueType::Bool),
@@ -541,7 +647,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             ExprKind::String(_) => Some(ValueType::String),
             ExprKind::Path(path) if path.len() == 1 => self
                 .lookup(&path[0])
-                .map(|local| self.ty(local.reg).clone()),
+                .map(|local| self.local_type(&local).clone()),
             ExprKind::Cast { ty, .. } => value_type(ty, e.span).ok(),
             ExprKind::Unary { expr, .. } => self.operand_hint(expr),
             ExprKind::Binary { op, left, right } => {
@@ -571,6 +677,24 @@ impl<'a, 'b> Builder<'a, 'b> {
                 type_args,
                 args,
             } => {
+                if let ExprKind::Field { base, name } = &callee.kind {
+                    let ty = self.operand_hint(base);
+                    match name.as_str() {
+                        "len" => return Some(ValueType::int()),
+                        "clone" => return ty,
+                        "push" => return Some(ValueType::Unit),
+                        "pop" | "get" => {
+                            let ty = ty?;
+                            let element = if ty == ValueType::String {
+                                ValueType::Char
+                            } else {
+                                ty.element()?.clone()
+                            };
+                            return Some(ValueType::Nullable(Box::new(element)));
+                        }
+                        _ => {}
+                    }
+                }
                 let path = self.call_path(callee)?;
                 if path.len() == 1
                     && let Ok(ty) = value_type(&Type::named(&path[0]), e.span)
@@ -612,6 +736,25 @@ impl<'a, 'b> Builder<'a, 'b> {
     }
     fn expr(&mut self, e: &Expr, expected: Option<&ValueType>) -> Result<Register> {
         let span = e.span;
+        // A declared View aliases its receiver's backing, not an Array value
+        // snapshot. In narrowed nullable receivers this still checks null first.
+        if let Some(ty @ ValueType::Slice { element }) = expected
+            && self
+                .operand_hint(e)
+                .is_some_and(|actual| actual.element() == Some(element.as_ref()))
+        {
+            let src = self.receiver(e)?;
+            return self.coerce(src, Some(ty), span);
+        }
+        // Literal arithmetic executes at payload width, then wraps exactly once
+        // per nullable layer. It must not introduce nullable arithmetic ops.
+        if let Some(ty @ ValueType::Nullable(_)) = expected
+            && (crate::check::numeric_literal_expr(e)
+                || matches!(e.kind, ExprKind::Array(_) | ExprKind::Vec(_)))
+        {
+            let reg = self.expr(e, Some(ty.payload()))?;
+            return self.coerce(reg, expected, span);
+        }
         let reg = match &e.kind {
             ExprKind::Int(n) => {
                 let ty = expected
@@ -655,12 +798,51 @@ impl<'a, 'b> Builder<'a, 'b> {
                 self.constant(ValueType::String, Constant::String(s.clone()), span)?
             }
             ExprKind::Unit => self.constant(ValueType::Unit, Constant::Unit, span)?,
+            ExprKind::Null => {
+                let ty = expected
+                    .filter(|ty| matches!(ty, ValueType::Nullable(_)))
+                    .ok_or_else(|| {
+                        LowerError::unsupported("null needs a concrete nullable context", span)
+                    })?;
+                self.constant(ty.clone(), Constant::Null, span)?
+            }
+            ExprKind::Coalesce { left, right } => {
+                let l = self.expr(left, None)?;
+                let ValueType::Nullable(inner) = self.ty(l) else {
+                    return Err(LowerError::invalid(
+                        "?? requires nullable left operand",
+                        span,
+                    ));
+                };
+                let ty = *inner.clone();
+                let dst = self.alloc(ty.clone(), span)?;
+                let condition = self.alloc(ValueType::Bool, span)?;
+                self.emit(
+                    Op::IsNull {
+                        dst: condition,
+                        src: l,
+                    },
+                    span,
+                );
+                let branch = self.branch(condition, span);
+                let yes = self.pc();
+                let r = self.expr(right, Some(&ty))?;
+                self.emit(Op::Copy { dst, src: r }, span);
+                let skip = self.jump(span);
+                let no = self.pc();
+                let value = self.unwrap(l, span)?;
+                self.emit(Op::Copy { dst, src: value }, span);
+                let end = self.pc();
+                self.patch_branch(branch, yes, no);
+                self.patch_jump(skip, end);
+                dst
+            }
             ExprKind::Path(path) => {
                 if let [name] = path.as_slice()
                     && let Some(local) = self.lookup(name)
                 {
                     // Snapshot value reads before later operands/arguments run.
-                    self.copy(local.reg, span)?
+                    self.local_read(&local, true, span)?
                 } else if path
                     .iter()
                     .any(|p| matches!(p.as_str(), "None" | "Some" | "Ok" | "Err"))
@@ -693,7 +875,10 @@ impl<'a, 'b> Builder<'a, 'b> {
                 if matches!(e.kind, ExprKind::Array(_))
                     || matches!(expected, Some(ValueType::Array { .. })) =>
             {
-                let mut elem = expected.and_then(ValueType::element).cloned();
+                let mut elem = expected
+                    .and_then(ValueType::element)
+                    .cloned()
+                    .or_else(|| self.collection_hint(values));
                 let mut regs = Vec::new();
                 for value in values {
                     let r = self.expr(value, elem.as_ref())?;
@@ -719,7 +904,10 @@ impl<'a, 'b> Builder<'a, 'b> {
                 dst
             }
             ExprKind::Vec(values) => {
-                let mut element = expected.and_then(ValueType::element).cloned();
+                let mut element = expected
+                    .and_then(ValueType::element)
+                    .cloned()
+                    .or_else(|| self.collection_hint(values));
                 let mut registers = Vec::new();
                 for value in values {
                     let r = self.expr(value, element.as_ref())?;
@@ -756,7 +944,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                         .ok_or_else(|| LowerError::invalid("negative literal overflow", span))?;
                     return self.int_literal(n, ty.clone(), span);
                 }
-                let src = self.expr(expr, expected)?;
+                let src = self.expr(expr, expected.map(ValueType::payload))?;
                 match op {
                     UnaryOp::Neg if self.ty(src).is_numeric() => {}
                     UnaryOp::Not if *self.ty(src) == ValueType::Bool => {}
@@ -775,7 +963,10 @@ impl<'a, 'b> Builder<'a, 'b> {
                 let dst = self.copy(l, span)?;
                 let branch = self.branch(l, span);
                 let rhs = self.pc();
+                self.refinements
+                    .push(self.refine(left, *op == BinaryOp::And));
                 let r = self.expr(right, Some(&ValueType::Bool))?;
+                self.refinements.pop();
                 self.emit(Op::Copy { dst, src: r }, span);
                 let end = self.pc();
                 if *op == BinaryOp::And {
@@ -784,6 +975,42 @@ impl<'a, 'b> Builder<'a, 'b> {
                     self.patch_branch(branch, end, rhs);
                 }
                 dst
+            }
+            ExprKind::Binary { op, left, right }
+                if matches!(op, BinaryOp::Eq | BinaryOp::Ne)
+                    && (matches!(left.kind, ExprKind::Null)
+                        || matches!(right.kind, ExprKind::Null)) =>
+            {
+                let value = if matches!(left.kind, ExprKind::Null) {
+                    right
+                } else {
+                    left
+                };
+                let src = if matches!(value.kind, ExprKind::Null) {
+                    self.constant(
+                        ValueType::Nullable(Box::new(ValueType::Unit)),
+                        Constant::Null,
+                        span,
+                    )?
+                } else {
+                    self.expr(value, None)?
+                };
+                let dst = self.alloc(ValueType::Bool, span)?;
+                self.emit(Op::IsNull { dst, src }, span);
+                if *op == BinaryOp::Ne {
+                    let result = self.alloc(ValueType::Bool, span)?;
+                    self.emit(
+                        Op::Unary {
+                            dst: result,
+                            op: UnaryOp::Not,
+                            src: dst,
+                        },
+                        span,
+                    );
+                    result
+                } else {
+                    dst
+                }
             }
             ExprKind::Binary { op, left, right } => {
                 let hint = if matches!(
@@ -797,7 +1024,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                 ) {
                     None
                 } else {
-                    expected
+                    expected.map(ValueType::payload)
                 };
                 let rhs_hint = if !hint.is_some_and(ValueType::is_numeric)
                     && crate::check::numeric_literal_expr(left)
@@ -815,20 +1042,21 @@ impl<'a, 'b> Builder<'a, 'b> {
             ExprKind::Cast { expr, ty } => {
                 let ty = value_type(ty, span)?;
                 if matches!(ty, ValueType::Array { .. }) {
-                    return self.expr(expr, Some(&ty));
+                    self.expr(expr, Some(&ty))?
+                } else {
+                    let raw = ValueType::Int {
+                        bits: 64,
+                        signed: false,
+                    };
+                    let hint = matches!(expr.kind, ExprKind::UInt(_)).then_some(&raw);
+                    let src = self.expr(expr, hint)?;
+                    if !valid_scalar_cast(self.ty(src), &ty) {
+                        return Err(LowerError::invalid("unsupported scalar conversion", span));
+                    }
+                    let dst = self.alloc(ty, span)?;
+                    self.emit(Op::Cast { dst, src }, span);
+                    dst
                 }
-                let raw = ValueType::Int {
-                    bits: 64,
-                    signed: false,
-                };
-                let hint = matches!(expr.kind, ExprKind::UInt(_)).then_some(&raw);
-                let src = self.expr(expr, hint)?;
-                if !valid_scalar_cast(self.ty(src), &ty) {
-                    return Err(LowerError::invalid("unsupported scalar conversion", span));
-                }
-                let dst = self.alloc(ty, span)?;
-                self.emit(Op::Cast { dst, src }, span);
-                dst
             }
             ExprKind::Index { base, index } => self.index(base, index, span)?,
             ExprKind::Call {
@@ -848,9 +1076,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             | ExprKind::Struct { .. }
             | ExprKind::Closure { .. }
             | ExprKind::Spawn(_)
-            | ExprKind::Null
             | ExprKind::SafeField { .. }
-            | ExprKind::Coalesce { .. }
             | ExprKind::Try(_)
             | ExprKind::Field { .. }
             | ExprKind::Range { .. } => {
@@ -885,7 +1111,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             && let [name] = path.as_slice()
             && let Some(local) = self.lookup(name)
         {
-            return Ok(local.reg);
+            return self.local_read(&local, false, e.span);
         }
         let r = self.expr(e, None)?;
         if matches!(e.kind, ExprKind::Index { .. }) && matches!(self.ty(r), ValueType::Array { .. })
@@ -1091,6 +1317,58 @@ impl<'a, 'b> Builder<'a, 'b> {
             return self.len(base, span);
         }
         if let ExprKind::Field { base, name } = &callee.kind {
+            if name == "pop" || name == "get" {
+                if args.len() != usize::from(name == "get") {
+                    return Err(LowerError::invalid(
+                        "wrong collection method argument count",
+                        span,
+                    ));
+                }
+                let base = self.receiver(base)?;
+                // Capture the receiver handle before argument effects without
+                // making a by-value Array copy (the reference receiver aliases).
+                let captured = self.alloc(self.ty(base).clone(), span)?;
+                self.emit(
+                    Op::Alias {
+                        dst: captured,
+                        src: base,
+                    },
+                    span,
+                );
+                let element = if *self.ty(base) == ValueType::String && name == "get" {
+                    ValueType::Char
+                } else {
+                    self.ty(base)
+                        .element()
+                        .cloned()
+                        .ok_or_else(|| LowerError::invalid("method needs collection", span))?
+                };
+                if name == "pop" && !matches!(self.ty(base), ValueType::List { .. }) {
+                    return Err(LowerError::invalid("pop requires List", span));
+                }
+                let dst = self.alloc(ValueType::Nullable(Box::new(element)), span)?;
+                if name == "pop" {
+                    self.emit(
+                        Op::Pop {
+                            dst,
+                            base: captured,
+                        },
+                        span,
+                    );
+                } else {
+                    let index = self.expr(&args[0].value, None)?;
+                    self.integer(index, span)?;
+                    self.emit(
+                        Op::Get {
+                            dst,
+                            base: captured,
+                            index,
+                        },
+                        span,
+                    );
+                }
+                return Ok(dst);
+            }
             if name == "push" {
                 if args.len() != 1 {
                     return Err(LowerError::invalid("push takes one argument", span));
@@ -1148,6 +1426,53 @@ impl<'a, 'b> Builder<'a, 'b> {
         for (generic, t) in declaration.generics.iter().zip(type_args) {
             let concrete = value_type(t, span)?;
             bindings.insert(generic.name.clone(), source_type(&concrete));
+        }
+        // Resolve contextual arguments (notably null and empty collections)
+        // from later type evidence without executing or reordering any operand.
+        // Follow the checker's pending-argument ordering using type hints only.
+        let mut pending: Vec<_> = declaration.params.iter().zip(args).collect();
+        while !pending.is_empty() {
+            let index = pending
+                .iter()
+                .position(|(parameter, argument)| {
+                    value_type(
+                        &super::specialize::ty(&parameter.ty, &bindings),
+                        argument.value.span,
+                    )
+                    .is_ok()
+                        || self.operand_hint(&argument.value).is_some()
+                })
+                .ok_or_else(|| {
+                    LowerError::unsupported(
+                        "generic argument context depends on an unsupported expression",
+                        span,
+                    )
+                })?;
+            let (parameter, argument) = pending.remove(index);
+            let actual = value_type(
+                &super::specialize::ty(&parameter.ty, &bindings),
+                argument.value.span,
+            )
+            .ok()
+            .or_else(|| self.operand_hint(&argument.value))
+            .ok_or_else(|| {
+                LowerError::unsupported(
+                    "generic argument needs concrete context",
+                    argument.value.span,
+                )
+            })?;
+            let unbound = names
+                .iter()
+                .filter(|name| !bindings.contains_key(*name))
+                .cloned()
+                .collect();
+            infer_instance(
+                &parameter.ty,
+                &actual,
+                &unbound,
+                &mut bindings,
+                argument.value.span,
+            )?;
         }
         let mut registers = Vec::new();
         for (parameter, argument) in declaration.params.iter().zip(args) {
@@ -1253,16 +1578,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         let mut registers: Vec<_> = self.scopes[depth..]
             .iter()
             .flat_map(|scope| scope.owned.iter().copied())
-            .filter(|&reg| {
-                Some(reg) != keep
-                    && matches!(
-                        self.ty(reg),
-                        ValueType::String
-                            | ValueType::List { .. }
-                            | ValueType::Array { .. }
-                            | ValueType::Slice { .. }
-                    )
-            })
+            .filter(|&reg| Some(reg) != keep && self.ty(reg).is_reference())
             .collect();
         // Register allocation order is binding creation order. Release innermost
         // and newest owners first, independent of BTreeMap name ordering.
@@ -1301,6 +1617,14 @@ impl<'a, 'b> Builder<'a, 'b> {
                     .transpose()?;
                 let src = self.expr(value, expected.as_ref())?;
                 let reg = self.copy(src, span)?;
+                // The existing checker conservatively invalidates the previous
+                // binding's refinement on shadow declaration. Identify that
+                // binding before installing the new one, then invalidate by ID.
+                if let Some(shadowed) = self.lookup(name) {
+                    for frame in &mut self.refinements {
+                        frame.remove(&shadowed.reg);
+                    }
+                }
                 self.bind(name, reg, *mutable, span)?;
                 self.preserve.insert(reg);
             }
@@ -1330,10 +1654,14 @@ impl<'a, 'b> Builder<'a, 'b> {
                 let c = self.expr(condition, Some(&ValueType::Bool))?;
                 let branch = self.branch(c, span);
                 let yes = self.pc();
+                self.refinements.push(self.refine(condition, true));
                 let then_falls = self.block(then_body, active)?;
+                self.refinements.pop();
                 let skip = then_falls.then(|| self.jump(span));
                 let no = self.pc();
+                self.refinements.push(self.refine(condition, false));
                 let else_falls = self.block(else_body, active)?;
+                self.refinements.pop();
                 let end = self.pc();
                 self.patch_branch(branch, yes, no);
                 if let Some(skip) = skip {
@@ -1350,7 +1678,9 @@ impl<'a, 'b> Builder<'a, 'b> {
                     scope_depth: self.scopes.len(),
                     ..Loop::default()
                 });
+                self.refinements.push(self.refine(condition, true));
                 self.block(body, active)?;
+                self.refinements.pop();
                 self.emit(Op::Jump { target: start }, span);
                 let end = self.pc();
                 self.patch_branch(branch, yes, end);
@@ -1559,6 +1889,11 @@ impl<'a, 'b> Builder<'a, 'b> {
                 let mut src = self.expr(value, Some(&ty))?;
                 if let (Some(op), Some(old)) = (op, old) {
                     src = self.binary(op, old, src, span)?;
+                }
+                let storage = self.ty(local.reg).clone();
+                src = self.coerce(src, Some(&storage), span)?;
+                for frame in &mut self.refinements {
+                    frame.remove(&local.reg);
                 }
                 self.emit(
                     Op::Copy {
