@@ -490,9 +490,97 @@ fn check_identified(program: &Program) -> Result<SemanticModel> {
             Item::Use(_) => {}
         }
     }
+    c.validate_recursive_layouts()?;
     Ok(c.semantics)
 }
 impl Checker<'_> {
+    /// Reject nominal aggregates whose by-value containment would be infinitely
+    /// large. Recursion through managed/indirect storage (List, Array, Slice,
+    /// Nullable, Task, callable values, Weak) stays legal and is represented by
+    /// the VM's indirect layout table.
+    fn validate_recursive_layouts(&self) -> Result<()> {
+        for (name, declaration) in &self.structs {
+            let args: Vec<Type> = declaration
+                .generics
+                .iter()
+                .map(|generic| Type::Named(generic.name.clone(), vec![]))
+                .collect();
+            let bindings: BTreeMap<String, Type> = declaration
+                .generics
+                .iter()
+                .zip(&args)
+                .map(|(generic, arg)| (generic.name.clone(), arg.clone()))
+                .collect();
+            let mut stack = vec![Type::Named(name.clone(), args)];
+            for field in &declaration.fields {
+                let ty = subst(&field.ty, &bindings);
+                self.check_direct_layout(&ty, &mut stack, 1, field.span)?;
+            }
+        }
+        Ok(())
+    }
+    fn check_direct_layout(
+        &self,
+        ty: &Type,
+        stack: &mut Vec<Type>,
+        depth: usize,
+        span: Span,
+    ) -> Result<()> {
+        if depth > 32 {
+            return Err(err(
+                "recursive aggregate layout exceeds the by-value containment bound",
+                span,
+            ));
+        }
+        match ty {
+            Type::Nullable(_)
+            | Type::Slice(_)
+            | Type::Array(_, _)
+            | Type::Function(_)
+            | Type::Unit
+            | Type::Infer
+            | Type::Dyn(_) => Ok(()),
+            Type::Named(name, args) if matches!(name.as_str(), "List" | "Task" | "Weak") => {
+                let _ = args;
+                Ok(())
+            }
+            Type::Named(name, args) => {
+                if let Some(declaration) = self.structs.get(name) {
+                    if args.len() != declaration.generics.len() {
+                        return Ok(());
+                    }
+                    let key = Type::Named(name.clone(), args.clone());
+                    if stack.iter().any(|previous| norm_eq(previous, &key)) {
+                        return Err(err(
+                            format!(
+                                "recursive aggregate `{name}` embeds itself without indirection"
+                            ),
+                            span,
+                        ));
+                    }
+                    let bindings: BTreeMap<String, Type> = declaration
+                        .generics
+                        .iter()
+                        .map(|generic| generic.name.clone())
+                        .zip(args.iter().cloned())
+                        .collect();
+                    stack.push(key);
+                    for field in &declaration.fields {
+                        let field_ty = subst(&field.ty, &bindings);
+                        self.check_direct_layout(&field_ty, stack, depth + 1, field.span)?;
+                    }
+                    stack.pop();
+                    Ok(())
+                } else if self.enums.contains_key(name) {
+                    // Tagged enum payloads are indirect nominal tables: a
+                    // struct may point at an enum which references it back.
+                    Ok(())
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
     fn push_scope(&mut self, bindings: BTreeMap<String, Binding>) -> Result<()> {
         let id = RegionId(
             u32::try_from(self.semantics.regions.len())

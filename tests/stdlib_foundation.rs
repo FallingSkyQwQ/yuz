@@ -410,6 +410,7 @@ fn malformed_builtin_bytecode_is_rejected_before_dispatch_output_or_allocation()
                 span: Span::default(),
             },
         ],
+        layouts: Vec::new(),
     };
     vm::verify::verify(&original).unwrap();
     for &builtin in yuz::stdlib::BUILTINS {

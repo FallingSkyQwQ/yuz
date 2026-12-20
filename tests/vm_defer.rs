@@ -439,6 +439,7 @@ fn structured_verification_and_dynamic_defer_registration_are_bounded() {
             preserve: vec![],
             span: Default::default(),
         }],
+        layouts: Vec::new(),
     };
     assert!(verify::verify(&m).unwrap_err().message.contains("nesting"));
     rejected(&m);

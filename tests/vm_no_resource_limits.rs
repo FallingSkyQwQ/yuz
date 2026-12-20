@@ -27,6 +27,7 @@ fn module(f: Function) -> Module {
         version: FORMAT_VERSION,
         entry: 0,
         functions: vec![f],
+        layouts: Vec::new(),
     }
 }
 fn integer(dst: Register, value: u64) -> Op {

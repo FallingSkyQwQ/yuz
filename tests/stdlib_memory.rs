@@ -25,6 +25,7 @@ fn module(types: Vec<ValueType>, ret: ValueType, ops: Vec<Op>) -> Module {
             preserve: vec![],
             span: Span::default(),
         }],
+        layouts: Vec::new(),
     }
 }
 fn text(dst: Register, text: impl Into<String>) -> Op {

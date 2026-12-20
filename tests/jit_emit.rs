@@ -49,6 +49,7 @@ fn module(functions: Vec<Function>) -> Module {
         version: FORMAT_VERSION,
         entry: 0,
         functions,
+        layouts: Vec::new(),
     }
 }
 fn int(bits: u8, signed: bool) -> ValueType {

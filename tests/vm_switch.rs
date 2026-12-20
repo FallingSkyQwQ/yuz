@@ -50,6 +50,7 @@ fn raw(registers: Vec<ValueType>, code: Vec<Op>) -> Module {
             preserve: vec![],
             span: Span::default(),
         }],
+        layouts: Vec::new(),
     }
 }
 #[derive(Default)]

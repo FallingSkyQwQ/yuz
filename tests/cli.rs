@@ -195,7 +195,7 @@ fn execution_statistics_identify_vm_and_reference_fallback_without_polluting_std
     assert!(stats["steps"].as_u64().unwrap() > 0);
     std::fs::write(
         d.join("main.yuz"),
-        "func main(){const node=Node{children:[]};std.io.println(7);}struct Node{children List[Node];}",
+        "interface Missing{func value() int;}func main(){var x Missing?=null;if x!=null{std.io.println(x.value());}std.io.println(7);}",
     )
     .unwrap();
     let output = tool(&d, &["run", "main.yuz", "--stats"]);

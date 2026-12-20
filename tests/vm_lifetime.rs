@@ -29,6 +29,7 @@ fn module(f: Function) -> Module {
         version: FORMAT_VERSION,
         entry: 0,
         functions: vec![f],
+        layouts: Vec::new(),
     }
 }
 fn string(dst: Register, value: &str) -> Op {

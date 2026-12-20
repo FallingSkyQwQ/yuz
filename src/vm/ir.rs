@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 pub type Register = u32;
 pub type FunctionId = u32;
-pub const FORMAT_VERSION: u32 = 11;
+pub const FORMAT_VERSION: u32 = 12;
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct CallableParameter {
     pub ty: ValueType,
@@ -45,8 +45,14 @@ pub(crate) fn interface_coercible(source: &ValueType, target: &ValueType) -> boo
         (ValueType::Nullable(source), ValueType::Nullable(target)) => {
             interface_coercible(source, target)
         }
-        (ValueType::Struct { .. } | ValueType::Enum { .. }, ValueType::Interface { .. }) => true,
-        (ValueType::Struct { .. }, ValueType::Error) => true,
+        (
+            ValueType::Struct { .. }
+            | ValueType::StructRef { .. }
+            | ValueType::Enum { .. }
+            | ValueType::EnumRef { .. },
+            ValueType::Interface { .. },
+        ) => true,
+        (ValueType::Struct { .. } | ValueType::StructRef { .. }, ValueType::Error) => true,
         _ => false,
     }
 }
@@ -76,11 +82,27 @@ pub enum ValueType {
         arguments: Vec<ValueType>,
         fields: Vec<StructField>,
     },
+    /// Reference to a cyclic nominal struct layout in `Module::layouts`.
+    /// Non-recursive struct layouts stay inline in `Struct`.
+    StructRef {
+        id: u32,
+        symbol: u32,
+        name: String,
+        arguments: Vec<ValueType>,
+    },
     Enum {
         symbol: u32,
         name: String,
         arguments: Vec<ValueType>,
         variants: Vec<EnumVariant>,
+    },
+    /// Reference to a cyclic nominal enum layout in `Module::layouts`.
+    /// Non-recursive enum layouts stay inline in `Enum`.
+    EnumRef {
+        id: u32,
+        symbol: u32,
+        name: String,
+        arguments: Vec<ValueType>,
     },
     /// Erased interface value. Runtime values retain their concrete struct/enum
     /// representation; dispatch selects the concrete implementor statically
@@ -122,6 +144,15 @@ impl ValueType {
     pub fn is_numeric(&self) -> bool {
         matches!(self, Self::Int { .. } | Self::Float { .. })
     }
+    pub fn is_struct(&self) -> bool {
+        matches!(self, Self::Struct { .. } | Self::StructRef { .. })
+    }
+    pub fn is_enum(&self) -> bool {
+        matches!(self, Self::Enum { .. } | Self::EnumRef { .. })
+    }
+    pub fn is_aggregate(&self) -> bool {
+        self.is_struct() || self.is_enum()
+    }
     pub fn payload(&self) -> &Self {
         let mut ty = self;
         while let Self::Nullable(inner) | Self::Place(inner) = ty {
@@ -141,7 +172,9 @@ impl ValueType {
                     | Self::Weak { .. }
                     | Self::Function(_)
                     | Self::Struct { .. }
+                    | Self::StructRef { .. }
                     | Self::Enum { .. }
+                    | Self::EnumRef { .. }
                     | Self::Interface { .. }
             )
     }
@@ -163,6 +196,24 @@ pub struct StructField {
 pub struct EnumVariant {
     pub name: String,
     pub payload: Vec<ValueType>,
+}
+/// Nominal recursive aggregate layout stored in `Module::layouts` and referenced
+/// by `StructRef`/`EnumRef` ids. Entries are finite trees: recursive edges only
+/// use ids.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum LayoutDefinition {
+    Struct {
+        symbol: u32,
+        name: String,
+        arguments: Vec<ValueType>,
+        fields: Vec<StructField>,
+    },
+    Enum {
+        symbol: u32,
+        name: String,
+        arguments: Vec<ValueType>,
+        variants: Vec<EnumVariant>,
+    },
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Constant {
@@ -560,6 +611,10 @@ pub struct Module {
     pub version: u32,
     pub entry: FunctionId,
     pub functions: Vec<Function>,
+    /// Indirect nominal layouts for recursive aggregates, indexed by the `id`
+    /// carried in `StructRef`/`EnumRef`.
+    #[serde(default)]
+    pub layouts: Vec<LayoutDefinition>,
 }
 #[derive(Debug, Clone, PartialEq)]
 pub enum LowerError {

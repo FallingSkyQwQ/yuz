@@ -908,9 +908,8 @@ fn interface_native_dispatcher_excluded() {
 }
 
 #[test]
-fn custom_errors_use_vm_while_recursive_interface_layouts_stay_unsupported() {
-    let source =
-        "struct Failure impl Error {reason string;func message() string{return this.reason;}}func main() throws{throw Failure{reason:\"custom\"};}";
+fn custom_errors_and_recursive_interface_layouts_use_vm() {
+    let source = "struct Failure impl Error {reason string;func message() string{return this.reason;}}func main() throws{throw Failure{reason:\"custom\"};}";
     let checked = yuz::compile_checked(source).unwrap();
     let module = vm::lower::lower_checked(&checked, "main").unwrap();
     vm::verify::verify(&module).unwrap();
@@ -919,10 +918,5 @@ fn custom_errors_use_vm_while_recursive_interface_layouts_stay_unsupported() {
         "uncaught Error: custom"
     );
     let source = "interface NodeView {func count() int;}struct Node impl NodeView {children List[Node];func count() int{return this.children.len();}}func main(){const node=Node{children:[]};assert_eq(node.count(),0);}";
-    let checked = yuz::compile_checked(source).unwrap_or_else(|e| panic!("{source}\n{e}"));
-    let result = vm::lower::lower_checked(&checked, "main");
-    assert!(
-        matches!(result, Err(vm::ir::LowerError::Unsupported(_))),
-        "{source}: {result:?}"
-    );
+    parity(source);
 }

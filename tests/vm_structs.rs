@@ -222,15 +222,20 @@ fn every_field_opcode_checks_dead_operands_layouts_and_roundtrips() {
     assert!(vm::verify::verify(&broken).is_err());
 }
 #[test]
-fn recursive_layouts_stay_explicitly_unsupported_while_projected_receivers_use_places() {
-    for source in ["struct Node{children List[Node];}func main(){const node=Node{children:[]};}"] {
-        let checked = yuz::compile_checked(source).unwrap();
-        let result = vm::lower::lower_checked(&checked, "main");
-        assert!(
-            matches!(&result, Err(LowerError::Unsupported(_))),
-            "{source}: {result:?}"
-        );
-    }
+fn recursive_layouts_execute_while_projected_receivers_use_places() {
+    let source = "struct Node{children List[Node];}func main(){const node=Node{children:[]};}";
+    let checked = yuz::compile_checked(source).unwrap();
+    let module = vm::lower::lower_checked(&checked, "main").unwrap();
+    vm::verify::verify(&module).unwrap();
+    let stats = MemoryStats::default();
+    let actual = execute::execute_with_memory_stats(&module, &Options::default(), &stats).unwrap();
+    let reference = yuz::runtime::execute(checked.program()).unwrap();
+    assert_eq!(actual.stdout, reference.stdout);
+    assert_eq!(actual.value.to_string(), reference.value.to_string());
+    drop(actual);
+    drop(reference);
+    assert_eq!((stats.live_bytes(), stats.live_allocations()), (0, 0));
+
     let module = differential(
         "struct Box{x int;func get()int{return this.x;}func add(n int)int{this.x+=n;return this.x;}}struct Outer{value Box;}func main(){var outer=Outer{value:Box{x:1}};assert_eq(outer.value.get(),1);assert_eq(outer.value.add(4),5);assert_eq(outer.value.x,5);std.io.println(outer.value);}",
     );

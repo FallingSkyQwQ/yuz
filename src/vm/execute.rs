@@ -266,6 +266,8 @@ pub struct CallableValue {
 #[derive(Debug)]
 struct StructLayout {
     ty: ValueType,
+    name: String,
+    fields: Vec<StructField>,
     display_order: Vec<usize>,
 }
 #[derive(Clone, Debug)]
@@ -273,9 +275,14 @@ pub struct StructValue {
     layout: Rc<StructLayout>,
     storage: Storage,
 }
+#[derive(Debug)]
+struct EnumLayout {
+    ty: ValueType,
+    variants: Vec<EnumVariant>,
+}
 #[derive(Clone, Debug)]
 pub struct EnumValue {
-    layout: Rc<ValueType>,
+    layout: Rc<EnumLayout>,
     tag: u32,
     storage: Storage,
 }
@@ -400,12 +407,11 @@ impl Value {
         let Self::Struct(value) = self else {
             return None;
         };
-        let ValueType::Struct { fields, .. } = &value.layout.ty else {
-            return None;
-        };
         let data = value.storage.try_borrow().ok()?;
         Some(
-            fields
+            value
+                .layout
+                .fields
                 .iter()
                 .zip(data.iter())
                 .map(|(field, value)| (field.name.clone(), value.clone()))
@@ -427,94 +433,237 @@ impl Value {
         Some(data.get(start..start.checked_add(len)?)?.to_vec())
     }
 }
+type ValueIdentity = (u8, usize, usize, usize);
+fn value_identity(value: &Value) -> Option<ValueIdentity> {
+    match value {
+        Value::List(list) => Some((0, Rc::as_ptr(list) as usize, 0, 0)),
+        Value::Array(array) => Some((1, Rc::as_ptr(&array.storage) as usize, 0, 0)),
+        Value::Slice(slice) => Some((
+            2,
+            Rc::as_ptr(&slice.storage) as usize,
+            slice.start,
+            slice.len,
+        )),
+        Value::Struct(structure) => Some((3, Rc::as_ptr(&structure.storage) as usize, 0, 0)),
+        Value::Enum(value) => Some((
+            4,
+            Rc::as_ptr(&value.storage) as usize,
+            value.tag as usize,
+            0,
+        )),
+        _ => None,
+    }
+}
 impl PartialEq for Value {
     fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Unit, Self::Unit) | (Self::Null, Self::Null) => true,
-            (Self::Bool(a), Self::Bool(b)) => a == b,
-            (Self::Char(a), Self::Char(b)) => a == b,
-            (
-                Self::Int {
-                    value: a,
-                    bits: ab,
-                    signed: as_,
-                },
-                Self::Int {
-                    value: b,
-                    bits: bb,
-                    signed: bs,
-                },
-            ) => a == b && ab == bb && as_ == bs,
-            (Self::Float32(a), Self::Float32(b)) => a == b,
-            (Self::Float64(a), Self::Float64(b)) => a == b,
-            (Self::String(a), Self::String(b)) | (Self::Error(a), Self::Error(b)) => a == b,
-            (Self::Enum(a), Self::Enum(b)) => {
-                if a.layout != b.layout || a.tag != b.tag {
-                    return false;
-                }
-                let (Ok(a), Ok(b)) = (a.storage.try_borrow(), b.storage.try_borrow()) else {
-                    return false;
-                };
-                *a == *b
-            }
-            (Self::Struct(a), Self::Struct(b)) => {
-                if a.layout.ty != b.layout.ty {
-                    return false;
-                }
-                let (Ok(a), Ok(b)) = (a.storage.try_borrow(), b.storage.try_borrow()) else {
-                    return false;
-                };
-                *a == *b
-            }
-            (Self::List(_), Self::List(_))
-            | (Self::Array(_), Self::Array(_))
-            | (Self::Slice(_), Self::Slice(_)) => {
-                let (Some((a, ai, an)), Some((b, bi, bn))) = (collection(self), collection(other))
-                else {
-                    return false;
-                };
-                if an != bn {
-                    return false;
-                }
-                let (Ok(a), Ok(b)) = (a.try_borrow(), b.try_borrow()) else {
-                    return false;
-                };
-                match (
-                    a.get(ai..ai.saturating_add(an)),
-                    b.get(bi..bi.saturating_add(bn)),
-                ) {
-                    (Some(a), Some(b)) => a == b,
-                    _ => false,
-                }
-            }
-            (Self::Weak(a), Self::Weak(b)) => a == b,
-            (Self::Function(a), Self::Function(b)) => match (&a.kind, &b.kind) {
-                (CallableKind::Closure { .. }, CallableKind::Closure { .. }) => Rc::ptr_eq(a, b),
-                (
-                    CallableKind::Named {
-                        function: fa,
-                        receiver: ra,
-                        ..
-                    },
-                    CallableKind::Named {
-                        function: fb,
-                        receiver: rb,
-                        ..
-                    },
-                ) => {
-                    fa == fb
-                        && match (ra, rb) {
-                            (None, None) => true,
-                            (Some(a), Some(b)) => a.snapshot == b.snapshot,
-                            _ => false,
-                        }
-                }
-                _ => false,
-            },
-            (Self::Place(a), Self::Place(b)) => a.same(b),
-            _ => false,
-        }
+        values_equal(self, other, 0, &mut std::collections::BTreeSet::new())
     }
+}
+fn values_equal(
+    left: &Value,
+    right: &Value,
+    depth: usize,
+    seen: &mut std::collections::BTreeSet<(ValueIdentity, ValueIdentity)>,
+) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    if let (Some(a), Some(b)) = (value_identity(left), value_identity(right))
+        && !seen.insert((a, b))
+    {
+        return true;
+    }
+    match (left, right) {
+        (Value::Unit, Value::Unit) | (Value::Null, Value::Null) => true,
+        (Value::Bool(a), Value::Bool(b)) => a == b,
+        (Value::Char(a), Value::Char(b)) => a == b,
+        (
+            Value::Int {
+                value: a,
+                bits: ab,
+                signed: as_,
+            },
+            Value::Int {
+                value: b,
+                bits: bb,
+                signed: bs,
+            },
+        ) => a == b && ab == bb && as_ == bs,
+        (Value::Float32(a), Value::Float32(b)) => a == b,
+        (Value::Float64(a), Value::Float64(b)) => a == b,
+        (Value::String(a), Value::String(b)) | (Value::Error(a), Value::Error(b)) => a == b,
+        (Value::Enum(a), Value::Enum(b)) => {
+            if a.layout.ty != b.layout.ty || a.tag != b.tag {
+                return false;
+            }
+            let (Ok(a_data), Ok(b_data)) = (a.storage.try_borrow(), b.storage.try_borrow()) else {
+                return false;
+            };
+            a_data.len() == b_data.len()
+                && a_data
+                    .iter()
+                    .zip(b_data.iter())
+                    .all(|(a, b)| values_equal(a, b, depth + 1, seen))
+        }
+        (Value::Struct(a), Value::Struct(b)) => {
+            if a.layout.ty != b.layout.ty {
+                return false;
+            }
+            let (Ok(a_data), Ok(b_data)) = (a.storage.try_borrow(), b.storage.try_borrow()) else {
+                return false;
+            };
+            a_data.len() == b_data.len()
+                && a_data
+                    .iter()
+                    .zip(b_data.iter())
+                    .all(|(a, b)| values_equal(a, b, depth + 1, seen))
+        }
+        (Value::List(_), Value::List(_))
+        | (Value::Array(_), Value::Array(_))
+        | (Value::Slice(_), Value::Slice(_)) => {
+            let (Some((a, ai, an)), Some((b, bi, bn))) = (collection(left), collection(right))
+            else {
+                return false;
+            };
+            if an != bn {
+                return false;
+            }
+            let (Ok(a_data), Ok(b_data)) = (a.try_borrow(), b.try_borrow()) else {
+                return false;
+            };
+            let (Some(a_values), Some(b_values)) = (
+                a_data.get(ai..ai.saturating_add(an)),
+                b_data.get(bi..bi.saturating_add(bn)),
+            ) else {
+                return false;
+            };
+            a_values
+                .iter()
+                .zip(b_values.iter())
+                .all(|(a, b)| values_equal(a, b, depth + 1, seen))
+        }
+        (Value::Weak(a), Value::Weak(b)) => a == b,
+        (Value::Function(a), Value::Function(b)) => match (&a.kind, &b.kind) {
+            (CallableKind::Closure { .. }, CallableKind::Closure { .. }) => Rc::ptr_eq(a, b),
+            (
+                CallableKind::Named {
+                    function: fa,
+                    receiver: ra,
+                    ..
+                },
+                CallableKind::Named {
+                    function: fb,
+                    receiver: rb,
+                    ..
+                },
+            ) => {
+                fa == fb
+                    && match (ra, rb) {
+                        (None, None) => true,
+                        (Some(a), Some(b)) => {
+                            values_equal(&a.snapshot, &b.snapshot, depth + 1, seen)
+                        }
+                        _ => false,
+                    }
+            }
+            _ => false,
+        },
+        (Value::Place(a), Value::Place(b)) => a.same(b),
+        _ => false,
+    }
+}
+fn format_value_inner(
+    value: &Value,
+    f: &mut fmt::Formatter<'_>,
+    depth: usize,
+    seen: &mut std::collections::BTreeSet<ValueIdentity>,
+) -> fmt::Result {
+    if depth > 64 {
+        return f.write_str("<recursive value>");
+    }
+    let identity = value_identity(value);
+    if let Some(identity) = identity
+        && !seen.insert(identity)
+    {
+        return f.write_str("<cycle>");
+    }
+    let result = match value {
+        Value::Unit => f.write_str("()"),
+        Value::Null => f.write_str("null"),
+        Value::Bool(v) => write!(f, "{v}"),
+        Value::Char(v) => write!(f, "{v}"),
+        Value::Int {
+            value,
+            bits,
+            signed,
+        } => {
+            if *signed {
+                write!(f, "{}", signed_value(*value, *bits))
+            } else {
+                write!(f, "{value}")
+            }
+        }
+        Value::Float32(v) => write!(f, "{v}"),
+        Value::Float64(v) => write!(f, "{v}"),
+        Value::String(v) => f.write_str(v),
+        Value::Error(v) => write!(f, "Error {{ message: {v} }}"),
+        Value::Enum(value) => {
+            let Some(variant) = value.layout.variants.get(value.tag as usize) else {
+                return Err(fmt::Error);
+            };
+            let data = value.storage.try_borrow().map_err(|_| fmt::Error)?;
+            if data.len() != variant.payload.len() {
+                return Err(fmt::Error);
+            }
+            f.write_str(&variant.name)?;
+            if !data.is_empty() {
+                f.write_str("(")?;
+                for (index, value) in data.iter().enumerate() {
+                    if index > 0 {
+                        f.write_str(", ")?;
+                    }
+                    format_value_inner(value, f, depth + 1, seen)?;
+                }
+                f.write_str(")")?;
+            }
+            Ok(())
+        }
+        Value::Struct(value) => {
+            let data = value.storage.try_borrow().map_err(|_| fmt::Error)?;
+            write!(f, "{} {{ ", value.layout.name)?;
+            for (i, &index) in value.layout.display_order.iter().enumerate() {
+                if i > 0 {
+                    f.write_str(", ")?;
+                }
+                write!(f, "{}: ", value.layout.fields[index].name)?;
+                format_value_inner(data.get(index).ok_or(fmt::Error)?, f, depth + 1, seen)?;
+            }
+            f.write_str(" }")
+        }
+        Value::Place(_) => f.write_str("<place>"),
+        Value::Weak(_) => f.write_str("<weak>"),
+        Value::Function(value) => match &value.kind {
+            CallableKind::Closure { .. } => f.write_str("<closure>"),
+            CallableKind::Named { name, .. } => write!(f, "<fn {name}>"),
+        },
+        Value::List(_) | Value::Array(_) | Value::Slice(_) => {
+            let (storage, start, len) = collection(value).ok_or(fmt::Error)?;
+            let data = storage.try_borrow().map_err(|_| fmt::Error)?;
+            let end = start.checked_add(len).ok_or(fmt::Error)?;
+            f.write_str("[")?;
+            for (i, v) in data.get(start..end).ok_or(fmt::Error)?.iter().enumerate() {
+                if i > 0 {
+                    f.write_str(", ")?;
+                }
+                format_value_inner(v, f, depth + 1, seen)?;
+            }
+            f.write_str("]")
+        }
+    };
+    if let Some(identity) = identity {
+        seen.remove(&identity);
+    }
+    result
 }
 impl fmt::Debug for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -523,90 +672,9 @@ impl fmt::Debug for Value {
 }
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Unit => f.write_str("()"),
-            Self::Null => f.write_str("null"),
-            Self::Bool(v) => write!(f, "{v}"),
-            Self::Char(v) => write!(f, "{v}"),
-            Self::Int {
-                value,
-                bits,
-                signed,
-            } => {
-                if *signed {
-                    write!(f, "{}", signed_value(*value, *bits))
-                } else {
-                    write!(f, "{value}")
-                }
-            }
-            Self::Float32(v) => write!(f, "{v}"),
-            Self::Float64(v) => write!(f, "{v}"),
-            Self::String(v) => f.write_str(v),
-            Self::Error(v) => write!(f, "Error {{ message: {v} }}"),
-            Self::Enum(value) => {
-                let ValueType::Enum { variants, .. } = value.layout.as_ref() else {
-                    return Err(fmt::Error);
-                };
-                let variant = variants.get(value.tag as usize).ok_or(fmt::Error)?;
-                let data = value.storage.try_borrow().map_err(|_| fmt::Error)?;
-                if data.len() != variant.payload.len() {
-                    return Err(fmt::Error);
-                }
-                f.write_str(&variant.name)?;
-                if !data.is_empty() {
-                    f.write_str("(")?;
-                    for (index, value) in data.iter().enumerate() {
-                        if index > 0 {
-                            f.write_str(", ")?;
-                        }
-                        write!(f, "{value}")?;
-                    }
-                    f.write_str(")")?;
-                }
-                Ok(())
-            }
-            Self::Struct(value) => {
-                let ValueType::Struct { name, fields, .. } = &value.layout.ty else {
-                    return Err(fmt::Error);
-                };
-                let data = value.storage.try_borrow().map_err(|_| fmt::Error)?;
-                write!(f, "{name} {{ ")?;
-                for (i, &index) in value.layout.display_order.iter().enumerate() {
-                    if i > 0 {
-                        f.write_str(", ")?;
-                    }
-                    write!(
-                        f,
-                        "{}: {}",
-                        fields[index].name,
-                        data.get(index).ok_or(fmt::Error)?
-                    )?;
-                }
-                f.write_str(" }")
-            }
-            Self::Place(_) => f.write_str("<place>"),
-            Self::Weak(_) => f.write_str("<weak>"),
-            Self::Function(value) => match &value.kind {
-                CallableKind::Closure { .. } => f.write_str("<closure>"),
-                CallableKind::Named { name, .. } => write!(f, "<fn {name}>"),
-            },
-            Self::List(_) | Self::Array(_) | Self::Slice(_) => {
-                let (storage, start, len) = collection(self).ok_or(fmt::Error)?;
-                let data = storage.try_borrow().map_err(|_| fmt::Error)?;
-                let end = start.checked_add(len).ok_or(fmt::Error)?;
-                f.write_str("[")?;
-                for (i, v) in data.get(start..end).ok_or(fmt::Error)?.iter().enumerate() {
-                    if i > 0 {
-                        f.write_str(", ")?;
-                    }
-                    write!(f, "{v}")?;
-                }
-                f.write_str("]")
-            }
-        }
+        format_value_inner(self, f, 0, &mut std::collections::BTreeSet::new())
     }
 }
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct Execution {
     pub stdout: String,
@@ -748,7 +816,7 @@ fn index(value: &Value, span: Span) -> Result<usize, Diagnostic> {
 fn value_concrete_type(value: &Value) -> Option<&ValueType> {
     match value {
         Value::Struct(value) => Some(&value.layout.ty),
-        Value::Enum(value) => Some(value.layout.as_ref()),
+        Value::Enum(value) => Some(&value.layout.ty),
         _ => None,
     }
 }
@@ -788,7 +856,7 @@ fn coerce_interface_value(
                 coerce_interface_value(value, source, target, budget, span)
             }
         }
-        (ValueType::Struct { .. } | ValueType::Enum { .. }, ValueType::Interface { .. }) => {
+        (source, ValueType::Interface { .. }) if source.is_aggregate() => {
             if matches!(value, Value::Place(_) | Value::Null) {
                 return Err(error("interface coercion requires a concrete value", span));
             }
@@ -797,7 +865,7 @@ fn coerce_interface_value(
             }
             budget.copy(value, span)
         }
-        (ValueType::Struct { .. }, ValueType::Error) => {
+        (source, ValueType::Error) if source.is_struct() => {
             if matches!(value, Value::Place(_) | Value::Null) {
                 return Err(error("Error coercion requires a concrete value", span));
             }
@@ -945,9 +1013,10 @@ fn validate_place_index(base: &PlaceValue, index: usize, span: Span) -> Result<(
 struct Budget {
     stats: MemoryStats,
     limits: ResourceLimits,
+    definitions: Vec<LayoutDefinition>,
     // Immutable module/type metadata, not language backing allocations.
     layouts: std::collections::BTreeMap<ValueType, Rc<StructLayout>>,
-    enum_layouts: std::collections::BTreeMap<ValueType, Rc<ValueType>>,
+    enum_layouts: std::collections::BTreeMap<ValueType, Rc<EnumLayout>>,
 }
 impl Budget {
     fn values(&mut self, len: usize, span: Span) -> Result<(Vec<Value>, Receipt), Diagnostic> {
@@ -983,6 +1052,42 @@ impl Budget {
         receipt.resize(allocation_bytes(values.capacity())?, span)?;
         Ok((values, receipt))
     }
+    fn struct_definition_parts(
+        &self,
+        ty: &ValueType,
+        span: Span,
+    ) -> Result<(String, Vec<StructField>), Diagnostic> {
+        match ty {
+            ValueType::Struct { name, fields, .. } => Ok((name.clone(), fields.to_vec())),
+            ValueType::StructRef { id, name, .. } => match self.definitions.get(*id as usize) {
+                Some(LayoutDefinition::Struct {
+                    name: entry_name,
+                    fields,
+                    ..
+                }) if entry_name == name => Ok((name.clone(), fields.to_vec())),
+                _ => Err(error("invalid struct layout", span)),
+            },
+            _ => Err(error("invalid struct layout", span)),
+        }
+    }
+    fn enum_definition_variants(
+        &self,
+        ty: &ValueType,
+        span: Span,
+    ) -> Result<Vec<EnumVariant>, Diagnostic> {
+        match ty {
+            ValueType::Enum { variants, .. } => Ok(variants.to_vec()),
+            ValueType::EnumRef { id, name, .. } => match self.definitions.get(*id as usize) {
+                Some(LayoutDefinition::Enum {
+                    name: entry_name,
+                    variants,
+                    ..
+                }) if entry_name == name => Ok(variants.to_vec()),
+                _ => Err(error("invalid enum layout", span)),
+            },
+            _ => Err(error("invalid enum layout", span)),
+        }
+    }
     fn structure(
         &mut self,
         ty: &ValueType,
@@ -993,9 +1098,7 @@ impl Budget {
         let layout = if let Some(layout) = self.layouts.get(ty) {
             Rc::clone(layout)
         } else {
-            let ValueType::Struct { fields, .. } = ty else {
-                return Err(error("invalid struct layout", span));
-            };
+            let (name, fields) = self.struct_definition_parts(ty, span)?;
             let mut display_order = Vec::new();
             display_order
                 .try_reserve_exact(fields.len())
@@ -1004,6 +1107,8 @@ impl Budget {
             display_order.sort_unstable_by(|&a, &b| fields[a].name.cmp(&fields[b].name));
             let layout = Rc::new(StructLayout {
                 ty: ty.clone(),
+                name,
+                fields,
                 display_order,
             });
             self.layouts.insert(ty.clone(), Rc::clone(&layout));
@@ -1025,22 +1130,24 @@ impl Budget {
         receipt: Receipt,
         span: Span,
     ) -> Result<Value, Diagnostic> {
-        let ValueType::Enum { variants, .. } = ty else {
-            return Err(error("invalid enum layout", span));
+        let layout = if let Some(layout) = self.enum_layouts.get(ty) {
+            Rc::clone(layout)
+        } else {
+            let variants = self.enum_definition_variants(ty, span)?;
+            let layout = Rc::new(EnumLayout {
+                ty: ty.clone(),
+                variants,
+            });
+            self.enum_layouts.insert(ty.clone(), Rc::clone(&layout));
+            layout
         };
-        let variant = variants
+        let variant = layout
+            .variants
             .get(tag as usize)
             .ok_or_else(|| error("enum tag out of bounds", span))?;
         if variant.payload.len() != data.len() {
             return Err(error("enum payload count mismatch", span));
         }
-        let layout = if let Some(layout) = self.enum_layouts.get(ty) {
-            Rc::clone(layout)
-        } else {
-            let layout = Rc::new(ty.clone());
-            self.enum_layouts.insert(ty.clone(), Rc::clone(&layout));
-            layout
-        };
         Ok(Value::Enum(EnumValue {
             layout,
             tag,
@@ -1066,10 +1173,10 @@ impl Budget {
             values.push(if deep {
                 self.snapshot(field, true, depth + 1, span)?
             } else {
-                self.copy(field, span)?
+                self.copy_at(field, span, depth + 1)?
             });
         }
-        self.enumeration(&value.layout, value.tag, values, receipt, span)
+        self.enumeration(&value.layout.ty, value.tag, values, receipt, span)
     }
     fn copy_struct(
         &mut self,
@@ -1087,7 +1194,7 @@ impl Budget {
             values.push(if deep {
                 self.snapshot(field, true, depth + 1, span)?
             } else {
-                self.copy(field, span)?
+                self.copy_at(field, span, depth + 1)?
             });
         }
         self.structure(&value.layout.ty, values, receipt, span)
@@ -1126,7 +1233,7 @@ impl Budget {
             return self.copy_enum(value, deep, depth, span);
         }
         let Some((storage, start, len)) = collection(value) else {
-            return self.copy(value, span);
+            return self.copy_at(value, span, depth);
         };
         let data = storage
             .try_borrow()
@@ -1142,7 +1249,7 @@ impl Budget {
             values.push(if deep {
                 self.snapshot(value, true, depth + 1, span)?
             } else {
-                self.copy(value, span)?
+                self.copy_at(value, span, depth + 1)?
             });
         }
         let storage = Rc::new(HeapStorage {
@@ -1385,6 +1492,17 @@ impl Budget {
     /// Shallow value snapshot matching the reference evaluator's receiver
     /// read: nested structs are copied while collection backing is shared.
     fn shallow_copy(&mut self, value: &Value, span: Span) -> Result<Value, Diagnostic> {
+        self.shallow_copy_at(value, span, 0)
+    }
+    fn shallow_copy_at(
+        &mut self,
+        value: &Value,
+        span: Span,
+        depth: usize,
+    ) -> Result<Value, Diagnostic> {
+        if depth > 256 {
+            return Err(error("clone nesting limit exceeded", span));
+        }
         if let Value::Struct(value) = value {
             let data = value
                 .storage
@@ -1392,7 +1510,7 @@ impl Budget {
                 .map_err(|_| error("struct backing is borrowed", span))?;
             let (mut fields, receipt) = self.field_values(data.len(), span)?;
             for field in data.iter() {
-                fields.push(self.shallow_copy(field, span)?);
+                fields.push(self.shallow_copy_at(field, span, depth + 1)?);
             }
             drop(data);
             return self.structure(&value.layout.ty, fields, receipt, span);
@@ -1404,25 +1522,31 @@ impl Budget {
                 .map_err(|_| error("enum backing is borrowed", span))?;
             let (mut fields, receipt) = self.field_values(data.len(), span)?;
             for field in data.iter() {
-                fields.push(self.shallow_copy(field, span)?);
+                fields.push(self.shallow_copy_at(field, span, depth + 1)?);
             }
             drop(data);
-            return self.enumeration(&value.layout, value.tag, fields, receipt, span);
+            return self.enumeration(&value.layout.ty, value.tag, fields, receipt, span);
         }
         Ok(value.clone())
     }
     #[inline]
     fn copy(&mut self, value: &Value, span: Span) -> Result<Value, Diagnostic> {
+        self.copy_at(value, span, 0)
+    }
+    fn copy_at(&mut self, value: &Value, span: Span, depth: usize) -> Result<Value, Diagnostic> {
+        if depth > 256 {
+            return Err(error("clone nesting limit exceeded", span));
+        }
         // A location handle copies as a shallow alias; the referenced value is
         // charged by its own root cell and only copied by LoadPlace/reads.
         if let Value::Place(place) = value {
             return Ok(Value::Place(place.clone()));
         }
         if let Value::Struct(value) = value {
-            return self.copy_struct(value, false, 0, span);
+            return self.copy_struct(value, false, depth, span);
         }
         if let Value::Enum(value) = value {
-            return self.copy_enum(value, false, 0, span);
+            return self.copy_enum(value, false, depth, span);
         }
         if let Value::Array(a) = value {
             let data = a
@@ -1431,7 +1555,7 @@ impl Budget {
                 .map_err(|_| error("array backing is borrowed", span))?;
             let (mut values, receipt) = self.values(data.len(), span)?;
             for v in data.iter() {
-                values.push(self.copy(v, span)?);
+                values.push(self.copy_at(v, span, depth + 1)?);
             }
             Ok(Value::Array(ArrayValue {
                 storage: Rc::new(HeapStorage {
@@ -1933,13 +2057,14 @@ fn struct_error_message(value: &Value) -> Option<Rc<HeapString>> {
     let Value::Struct(structure) = value else {
         return None;
     };
-    let ValueType::Struct { name, fields, .. } = &structure.layout.ty else {
-        return None;
-    };
-    if name != "Error" {
+    if structure.layout.name != "Error" {
         return None;
     }
-    let index = fields.iter().position(|field| field.name == "message")?;
+    let index = structure
+        .layout
+        .fields
+        .iter()
+        .position(|field| field.name == "message")?;
     let data = structure.storage.try_borrow().ok()?;
     match data.get(index) {
         Some(Value::String(message)) => Some(Rc::clone(message)),
@@ -1954,9 +2079,7 @@ fn update_error_message(
     match old {
         Value::Error(_) => Ok(Value::Error(Rc::clone(message))),
         Value::Struct(structure) => {
-            let ValueType::Struct { fields, .. } = &structure.layout.ty else {
-                return Err(error("message update requires an Error struct", span));
-            };
+            let fields = &structure.layout.fields;
             let index = fields
                 .iter()
                 .position(|field| field.name == "message")
@@ -2467,7 +2590,9 @@ pub fn execute_with_resources_and_memory_stats(
 fn contains_aggregate(ty: &ValueType) -> bool {
     match ty {
         ValueType::Struct { .. }
+        | ValueType::StructRef { .. }
         | ValueType::Enum { .. }
+        | ValueType::EnumRef { .. }
         | ValueType::Error
         | ValueType::Interface { .. }
         | ValueType::Weak { .. }
@@ -2585,6 +2710,7 @@ fn execute_inner(
     let mut budget = Budget {
         stats,
         limits: options.limits,
+        definitions: module.layouts.clone(),
         layouts: Default::default(),
         enum_layouts: Default::default(),
     };
@@ -3563,7 +3689,7 @@ fn execute_inner(
                                 &mut steps,
                             );
                             if let Some(value) = result? {
-                                if !value_matches_type(&value, &callee.return_type) {
+                                if !value_matches_type(module, &value, &callee.return_type) {
                                     return Err(error(
                                         "native result does not match callee return type",
                                         span,
@@ -4000,11 +4126,59 @@ fn execute_inner(
 
 // Module types were verified (including their depth bound). Aggregate native
 // values can only expose private VM storage through existing value handles.
-fn value_matches_type(value: &Value, ty: &ValueType) -> bool {
+fn expected_struct_fields<'a>(module: &'a Module, ty: &'a ValueType) -> Option<&'a [StructField]> {
+    match ty {
+        ValueType::Struct { fields, .. } => Some(fields),
+        ValueType::StructRef {
+            id,
+            name,
+            arguments,
+            ..
+        } => match module.layouts.get(*id as usize) {
+            Some(LayoutDefinition::Struct {
+                name: entry_name,
+                arguments: entry_arguments,
+                fields,
+                ..
+            }) if entry_name == name && entry_arguments == arguments => Some(fields),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+fn expected_enum_variants<'a>(module: &'a Module, ty: &'a ValueType) -> Option<&'a [EnumVariant]> {
+    match ty {
+        ValueType::Enum { variants, .. } => Some(variants),
+        ValueType::EnumRef {
+            id,
+            name,
+            arguments,
+            ..
+        } => match module.layouts.get(*id as usize) {
+            Some(LayoutDefinition::Enum {
+                name: entry_name,
+                arguments: entry_arguments,
+                variants,
+                ..
+            }) if entry_name == name && entry_arguments == arguments => Some(variants),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+fn value_matches_type(module: &Module, value: &Value, ty: &ValueType) -> bool {
+    value_matches_type_at(module, value, ty, 0)
+}
+fn value_matches_type_at(module: &Module, value: &Value, ty: &ValueType, depth: usize) -> bool {
+    if depth > 64 {
+        return false;
+    }
     match (value, ty) {
         (Value::Null, ValueType::Nullable(_)) => true,
         (Value::Place(_), ValueType::Place(_)) => true,
-        (value, ValueType::Nullable(inner)) => value_matches_type(value, inner),
+        (value, ValueType::Nullable(inner)) => {
+            value_matches_type_at(module, value, inner, depth + 1)
+        }
         (Value::Unit, ValueType::Unit)
         | (Value::Bool(_), ValueType::Bool)
         | (Value::Char(_), ValueType::Char) => true,
@@ -4025,10 +4199,13 @@ fn value_matches_type(value: &Value, ty: &ValueType) -> bool {
                 || super::ir::callable_compatible(&value.signature, callable)
         }
         (Value::Weak(weak), ValueType::Weak { target }) => target.as_ref() == weak.target_type(),
-        (Value::Enum(value), ty @ ValueType::Enum { variants, .. }) => {
-            if value.layout.as_ref() != ty {
+        (Value::Enum(value), ty) if ty.is_enum() => {
+            if &value.layout.ty != ty {
                 return false;
             }
+            let Some(variants) = expected_enum_variants(module, ty) else {
+                return false;
+            };
             let Some(variant) = variants.get(value.tag as usize) else {
                 return false;
             };
@@ -4039,20 +4216,22 @@ fn value_matches_type(value: &Value, ty: &ValueType) -> bool {
                 && data
                     .iter()
                     .zip(&variant.payload)
-                    .all(|(value, ty)| value_matches_type(value, ty))
+                    .all(|(value, ty)| value_matches_type_at(module, value, ty, depth + 1))
         }
-        (Value::Struct(value), ty @ ValueType::Struct { fields, .. }) => {
+        (Value::Struct(value), ty) if ty.is_struct() => {
             if &value.layout.ty != ty {
                 return false;
             }
+            let Some(fields) = expected_struct_fields(module, ty) else {
+                return false;
+            };
             let Ok(data) = value.storage.try_borrow() else {
                 return false;
             };
             data.len() == fields.len()
-                && data
-                    .iter()
-                    .zip(fields)
-                    .all(|(value, field)| value_matches_type(value, &field.ty))
+                && data.iter().zip(fields).all(|(value, field)| {
+                    value_matches_type_at(module, value, &field.ty, depth + 1)
+                })
         }
         (Value::Array(_), ValueType::Array { element, len }) => {
             let Some((storage, start, actual)) = collection(value) else {
@@ -4067,7 +4246,9 @@ fn value_matches_type(value: &Value, ty: &ValueType) -> bool {
             let Some(values) = data.get(start..start.saturating_add(actual)) else {
                 return false;
             };
-            values.iter().all(|v| value_matches_type(v, element))
+            values
+                .iter()
+                .all(|v| value_matches_type_at(module, v, element, depth + 1))
         }
         (Value::List(_), ValueType::List { element })
         | (Value::Slice(_), ValueType::Slice { element }) => {
@@ -4080,7 +4261,9 @@ fn value_matches_type(value: &Value, ty: &ValueType) -> bool {
             let Some(values) = data.get(start..start.saturating_add(len)) else {
                 return false;
             };
-            values.iter().all(|v| value_matches_type(v, element))
+            values
+                .iter()
+                .all(|v| value_matches_type_at(module, v, element, depth + 1))
         }
         _ => false,
     }
@@ -4394,6 +4577,7 @@ mod step_tests {
             version: FORMAT_VERSION,
             entry: 0,
             functions: vec![],
+            layouts: vec![],
         }
     }
     #[test]

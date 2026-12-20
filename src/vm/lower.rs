@@ -5,6 +5,7 @@ use super::ir::{
 };
 use crate::ast::{self, BinaryOp, Expr, ExprKind, Span, Stmt, StmtKind, Type, UnaryOp};
 use crate::hir::{BindingId, BindingMode, CaptureMode, Resolution, SymbolId};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Deref;
 use std::rc::Rc;
@@ -66,6 +67,7 @@ fn lower_inner<'a>(
         interface_concrete: BTreeMap::new(),
         interface_fixups: Vec::new(),
         active_function: 0,
+        layout_lowering: RefCell::new(LayoutLowering::default()),
     };
     for item in &program.items {
         match item {
@@ -188,10 +190,28 @@ fn lower_inner<'a>(
         }
         break;
     }
+    let layouts = cx
+        .layout_lowering
+        .borrow()
+        .definitions
+        .iter()
+        .map(|definition| {
+            definition
+                .as_ref()
+                .map(|definition| (**definition).clone())
+                .ok_or_else(|| {
+                    LowerError::invalid(
+                        "incomplete recursive aggregate layout table",
+                        Span::default(),
+                    )
+                })
+        })
+        .collect::<Result<Vec<_>>>()?;
     let mut module = ir::Module {
         version: ir::FORMAT_VERSION,
         entry: entry_id,
         functions,
+        layouts,
     };
     super::lifetime::optimize(&mut module).map_err(LowerError::Invalid)?;
     Ok(module)
@@ -266,6 +286,29 @@ struct InterfaceFixup {
     kind: InterfaceFixupKind,
     span: Span,
 }
+type NominalKey = (u32, Vec<ValueType>);
+const MAX_LAYOUT_DEFINITIONS: usize = 16_384;
+struct ConvertingLayout {
+    key: NominalKey,
+    /// Whether this nominal frame is a struct (enums act as indirect tagged
+    /// payload tables for recursion-size purposes).
+    is_struct: bool,
+    /// Whether the edge entering this nominal frame crosses managed/indirect
+    /// storage relative to its parent frame.
+    indirect: bool,
+}
+enum NominalBody {
+    Struct(Vec<ir::StructField>),
+    Enum(Vec<ir::EnumVariant>),
+}
+#[derive(Default)]
+struct LayoutLowering {
+    stack: Vec<ConvertingLayout>,
+    cyclic: BTreeSet<NominalKey>,
+    ids: BTreeMap<NominalKey, u32>,
+    definitions: Vec<Option<Rc<ir::LayoutDefinition>>>,
+    cache: BTreeMap<NominalKey, ValueType>,
+}
 struct Context<'a> {
     checked: bool,
     active_symbol: Option<SymbolId>,
@@ -287,6 +330,7 @@ struct Context<'a> {
     interface_concrete: BTreeMap<ValueType, BTreeSet<ValueType>>,
     interface_fixups: Vec<InterfaceFixup>,
     active_function: ir::FunctionId,
+    layout_lowering: RefCell<LayoutLowering>,
 }
 impl<'a> Context<'a> {
     fn function(&mut self, name: &str, span: Span) -> Result<ir::FunctionId> {
@@ -474,14 +518,71 @@ impl<'a> Context<'a> {
         Ok(id)
     }
     fn value_type(&self, ty: &Type, span: Span) -> Result<ValueType> {
-        self.convert_type(ty, span, 0, &mut BTreeSet::new())
+        self.convert_type(ty, span, 0, false, false)
+    }
+    fn mark_cyclic_layouts(&self, start: usize, end: usize, span: Span) -> Result<()> {
+        let keys: Vec<NominalKey> = {
+            let state = self.layout_lowering.borrow();
+            state.stack[start..end]
+                .iter()
+                .map(|frame| frame.key.clone())
+                .collect()
+        };
+        let mut state = self.layout_lowering.borrow_mut();
+        for key in keys {
+            state.cyclic.insert(key.clone());
+            if !state.ids.contains_key(&key) {
+                if state.definitions.len() >= MAX_LAYOUT_DEFINITIONS {
+                    return Err(LowerError::unsupported(
+                        "recursive aggregate layout table exceeds limit",
+                        span,
+                    ));
+                }
+                let id = u32::try_from(state.definitions.len())
+                    .map_err(|_| LowerError::unsupported("layout ID overflow", span))?;
+                state.ids.insert(key, id);
+                state.definitions.push(None);
+            }
+        }
+        Ok(())
+    }
+    fn layout_ref(
+        &self,
+        key: &NominalKey,
+        symbol: u32,
+        name: &str,
+        arguments: Vec<ValueType>,
+        is_struct: bool,
+        span: Span,
+    ) -> Result<ValueType> {
+        let state = self.layout_lowering.borrow();
+        let id = *state
+            .ids
+            .get(key)
+            .ok_or_else(|| LowerError::invalid("cyclic aggregate has no layout ID", span))?;
+        Ok(if is_struct {
+            ValueType::StructRef {
+                id,
+                symbol,
+                name: name.to_owned(),
+                arguments,
+            }
+        } else {
+            ValueType::EnumRef {
+                id,
+                symbol,
+                name: name.to_owned(),
+                arguments,
+            }
+        })
     }
     fn convert_type(
         &self,
         ty: &Type,
         span: Span,
         depth: usize,
-        path: &mut BTreeSet<Type>,
+        indirect: bool,
+        type_argument: bool,
     ) -> Result<ValueType> {
         // Reuse the existing verifier's host-recursive type safety boundary.
         if depth > super::verify::MAX_TYPE_DEPTH {
@@ -491,16 +592,26 @@ impl<'a> Context<'a> {
             ));
         }
         Ok(match ty {
-            Type::Nullable(t) => {
-                ValueType::Nullable(Box::new(self.convert_type(t, span, depth + 1, path)?))
-            }
+            Type::Nullable(t) => ValueType::Nullable(Box::new(self.convert_type(
+                t,
+                span,
+                depth + 1,
+                true,
+                type_argument,
+            )?)),
             Type::Function(function) => ValueType::Function(ir::CallableType {
                 params: function
                     .params
                     .iter()
                     .map(|parameter| {
                         Ok(ir::CallableParameter {
-                            ty: self.convert_type(&parameter.ty, span, depth + 1, path)?,
+                            ty: self.convert_type(
+                                &parameter.ty,
+                                span,
+                                depth + 1,
+                                true,
+                                type_argument,
+                            )?,
                             mutable: parameter.mutable,
                         })
                     })
@@ -509,19 +620,26 @@ impl<'a> Context<'a> {
                     &function.return_type,
                     span,
                     depth + 1,
-                    path,
+                    true,
+                    type_argument,
                 )?),
                 throws: function.throws,
             }),
             Type::Slice(t) => ValueType::Slice {
-                element: Box::new(self.convert_type(t, span, depth + 1, path)?),
+                element: Box::new(self.convert_type(t, span, depth + 1, true, type_argument)?),
             },
             Type::Array(t, len) => ValueType::Array {
-                element: Box::new(self.convert_type(t, span, depth + 1, path)?),
+                element: Box::new(self.convert_type(t, span, depth + 1, true, type_argument)?),
                 len: *len,
             },
             Type::Named(n, args) if n == "List" && args.len() == 1 => ValueType::List {
-                element: Box::new(self.convert_type(&args[0], span, depth + 1, path)?),
+                element: Box::new(self.convert_type(
+                    &args[0],
+                    span,
+                    depth + 1,
+                    true,
+                    type_argument,
+                )?),
             },
             Type::Named(n, args) if n == "Weak" => {
                 if args.len() != 1 {
@@ -531,10 +649,14 @@ impl<'a> Context<'a> {
                     ));
                 }
                 let target = match &args[0] {
-                    Type::Function(_) => self.convert_type(&args[0], span, depth + 1, path)?,
-                    Type::Slice(_) => self.convert_type(&args[0], span, depth + 1, path)?,
+                    Type::Function(_) => {
+                        self.convert_type(&args[0], span, depth + 1, true, type_argument)?
+                    }
+                    Type::Slice(_) => {
+                        self.convert_type(&args[0], span, depth + 1, true, type_argument)?
+                    }
                     Type::Named(name, _) if name == "List" => {
-                        self.convert_type(&args[0], span, depth + 1, path)?
+                        self.convert_type(&args[0], span, depth + 1, true, type_argument)?
                     }
                     _ => {
                         return Err(LowerError::unsupported(
@@ -571,7 +693,7 @@ impl<'a> Context<'a> {
                     })?;
                 let arguments = args
                     .iter()
-                    .map(|arg| self.convert_type(arg, span, depth + 1, path))
+                    .map(|arg| self.convert_type(arg, span, depth + 1, indirect, true))
                     .collect::<Result<Vec<_>>>()?;
                 ValueType::Interface {
                     symbol: symbol.0,
@@ -602,80 +724,233 @@ impl<'a> Context<'a> {
                         span,
                     ));
                 }
-                if !path.insert(ty.clone()) {
-                    return Err(LowerError::unsupported(
-                        "recursive aggregate layouts require an indirect layout table",
-                        span,
-                    ));
-                }
+                let is_struct = structure.is_some();
                 let arguments = args
                     .iter()
-                    .map(|arg| self.convert_type(arg, span, depth + 1, path))
+                    .map(|arg| self.convert_type(arg, span, depth + 1, indirect, true))
                     .collect::<Result<Vec<_>>>()?;
-                let mut bindings: BTreeMap<_, _> = generics
+                let key: NominalKey = (symbol.0, arguments.clone());
+                if let Some(cached) = self.layout_lowering.borrow().cache.get(&key).cloned() {
+                    return Ok(cached);
+                }
+                let position = self
+                    .layout_lowering
+                    .borrow()
+                    .stack
                     .iter()
-                    .cloned()
-                    .zip(arguments.iter().map(source_type))
-                    .collect();
-                bindings.insert("Self".into(), ty.clone());
-                let result = if let Some(declaration) = structure {
-                    let fields = declaration
-                        .fields
-                        .iter()
-                        .map(|field| {
-                            Ok(ir::StructField {
-                                name: field.name.clone(),
-                                ty: self.convert_type(
-                                    &super::specialize::ty(&field.ty, &bindings),
-                                    span,
-                                    depth + 1,
-                                    path,
-                                )?,
-                            })
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-                    ValueType::Struct {
-                        symbol: symbol.0,
-                        name: name.clone(),
-                        arguments,
-                        fields,
+                    .position(|frame| frame.key == key);
+                if let Some(index) = position {
+                    if type_argument {
+                        self.mark_cyclic_layouts(index, index + 1, span)?;
+                    } else {
+                        let has_indirect = {
+                            let state = self.layout_lowering.borrow();
+                            let path_indirect =
+                                state.stack[index + 1..].iter().any(|frame| frame.indirect);
+                            let enum_in_cycle = !is_struct
+                                || state.stack[index..].iter().any(|frame| !frame.is_struct);
+                            indirect || path_indirect || enum_in_cycle
+                        };
+                        if !has_indirect {
+                            return Err(LowerError::unsupported(
+                                "recursive aggregate layout embeds itself by value without indirection",
+                                span,
+                            ));
+                        }
+                        let end = self.layout_lowering.borrow().stack.len();
+                        self.mark_cyclic_layouts(index, end, span)?;
                     }
-                } else {
-                    let declaration = enumeration.expect("selected enum declaration");
-                    let variants = declaration
-                        .variants
+                    return self.layout_ref(&key, symbol.0, name, arguments, is_struct, span);
+                }
+                {
+                    let mut state = self.layout_lowering.borrow_mut();
+                    if state.definitions.len() >= MAX_LAYOUT_DEFINITIONS {
+                        return Err(LowerError::unsupported(
+                            "recursive aggregate layout table exceeds limit",
+                            span,
+                        ));
+                    }
+                    state.stack.push(ConvertingLayout {
+                        key: key.clone(),
+                        is_struct,
+                        indirect,
+                    });
+                }
+                let body = (|| -> Result<NominalBody> {
+                    let mut bindings: BTreeMap<_, _> = generics
                         .iter()
-                        .map(|variant| {
-                            let payload = variant
-                                .payload
-                                .iter()
-                                .map(|ty| {
-                                    self.convert_type(
-                                        &super::specialize::ty(ty, &bindings),
+                        .cloned()
+                        .zip(arguments.iter().map(source_type))
+                        .collect();
+                    bindings.insert("Self".into(), ty.clone());
+                    if let Some(declaration) = structure {
+                        let fields = declaration
+                            .fields
+                            .iter()
+                            .map(|field| {
+                                Ok(ir::StructField {
+                                    name: field.name.clone(),
+                                    ty: self.convert_type(
+                                        &super::specialize::ty(&field.ty, &bindings),
                                         span,
                                         depth + 1,
-                                        path,
-                                    )
+                                        false,
+                                        false,
+                                    )?,
                                 })
-                                .collect::<Result<Vec<_>>>()?;
-                            Ok(ir::EnumVariant {
-                                name: variant.name.clone(),
-                                payload,
                             })
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-                    ValueType::Enum {
-                        symbol: symbol.0,
-                        name: name.clone(),
-                        arguments,
-                        variants,
+                            .collect::<Result<Vec<_>>>()?;
+                        Ok(NominalBody::Struct(fields))
+                    } else {
+                        let declaration = enumeration.expect("selected enum declaration");
+                        let variants = declaration
+                            .variants
+                            .iter()
+                            .map(|variant| {
+                                let payload = variant
+                                    .payload
+                                    .iter()
+                                    .map(|ty| {
+                                        self.convert_type(
+                                            &super::specialize::ty(ty, &bindings),
+                                            span,
+                                            depth + 1,
+                                            false,
+                                            false,
+                                        )
+                                    })
+                                    .collect::<Result<Vec<_>>>()?;
+                                Ok(ir::EnumVariant {
+                                    name: variant.name.clone(),
+                                    payload,
+                                })
+                            })
+                            .collect::<Result<Vec<_>>>()?;
+                        Ok(NominalBody::Enum(variants))
                     }
-                };
-                path.remove(ty);
-                result
+                })();
+                let popped = self.layout_lowering.borrow_mut().stack.pop();
+                debug_assert!(
+                    popped.as_ref().is_some_and(|frame| frame.key == key),
+                    "layout conversion stack mismatch"
+                );
+                let body = body?;
+                let cyclic = self.layout_lowering.borrow().cyclic.contains(&key);
+                if cyclic {
+                    let layout = match body {
+                        NominalBody::Struct(fields) => ir::LayoutDefinition::Struct {
+                            symbol: symbol.0,
+                            name: name.clone(),
+                            arguments: arguments.clone(),
+                            fields,
+                        },
+                        NominalBody::Enum(variants) => ir::LayoutDefinition::Enum {
+                            symbol: symbol.0,
+                            name: name.clone(),
+                            arguments: arguments.clone(),
+                            variants,
+                        },
+                    };
+                    let reference =
+                        self.layout_ref(&key, symbol.0, name, arguments, is_struct, span)?;
+                    let id;
+                    {
+                        let mut state = self.layout_lowering.borrow_mut();
+                        id = *state.ids.get(&key).ok_or_else(|| {
+                            LowerError::invalid("cyclic aggregate has no layout ID", span)
+                        })?;
+                        if state.definitions[id as usize].is_none() {
+                            state.definitions[id as usize] = Some(Rc::new(layout));
+                        }
+                        state.cache.insert(key, reference.clone());
+                    }
+                    let _ = id;
+                    reference
+                } else {
+                    let inline = match body {
+                        NominalBody::Struct(fields) => ValueType::Struct {
+                            symbol: symbol.0,
+                            name: name.clone(),
+                            arguments,
+                            fields,
+                        },
+                        NominalBody::Enum(variants) => ValueType::Enum {
+                            symbol: symbol.0,
+                            name: name.clone(),
+                            arguments,
+                            variants,
+                        },
+                    };
+                    self.layout_lowering
+                        .borrow_mut()
+                        .cache
+                        .insert(key, inline.clone());
+                    inline
+                }
             }
             _ => value_type(ty, span)?,
         })
+    }
+    fn lowered_layout(&self, id: u32) -> Option<Rc<ir::LayoutDefinition>> {
+        self.layout_lowering
+            .borrow()
+            .definitions
+            .get(id as usize)
+            .and_then(Option::as_ref)
+            .cloned()
+    }
+    fn struct_definition(&self, ty: &ValueType) -> Option<(u32, Vec<ir::StructField>)> {
+        match ty {
+            ValueType::Struct { symbol, fields, .. } => Some((*symbol, fields.to_vec())),
+            ValueType::StructRef { id, symbol, .. } => {
+                let definition = self.lowered_layout(*id)?;
+                match &*definition {
+                    ir::LayoutDefinition::Struct {
+                        symbol: table_symbol,
+                        fields,
+                        ..
+                    } if table_symbol == symbol => Some((*symbol, fields.to_vec())),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+    fn enum_definition(&self, ty: &ValueType) -> Option<(u32, Vec<ir::EnumVariant>)> {
+        match ty {
+            ValueType::Enum {
+                symbol, variants, ..
+            } => Some((*symbol, variants.to_vec())),
+            ValueType::EnumRef { id, symbol, .. } => {
+                let definition = self.lowered_layout(*id)?;
+                match &*definition {
+                    ir::LayoutDefinition::Enum {
+                        symbol: table_symbol,
+                        variants,
+                        ..
+                    } if table_symbol == symbol => Some((*symbol, variants.to_vec())),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+    fn struct_field_type(&self, ty: &ValueType, index: usize) -> Option<ValueType> {
+        match ty {
+            ValueType::Struct { fields, .. } => fields.get(index).map(|field| field.ty.clone()),
+            ValueType::StructRef { id, symbol, .. } => {
+                let definition = self.lowered_layout(*id)?;
+                match &*definition {
+                    ir::LayoutDefinition::Struct {
+                        symbol: table_symbol,
+                        fields,
+                        ..
+                    } if table_symbol == symbol => fields.get(index).map(|field| field.ty.clone()),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
     }
     fn canonical(&self, path: &[String]) -> String {
         let mut expanded = path.to_vec();
@@ -708,7 +983,7 @@ impl<'a> Context<'a> {
             (ValueType::Nullable(source), ValueType::Nullable(target)) => {
                 self.record_interface_coercion(source, target)
             }
-            (ValueType::Struct { .. } | ValueType::Enum { .. }, ValueType::Interface { .. }) => {
+            (source, ValueType::Interface { .. }) if source.is_aggregate() => {
                 self.interface_concrete
                     .entry(target.clone())
                     .or_default()
@@ -761,7 +1036,7 @@ impl<'a> Context<'a> {
                 continue;
             }
             if let Ok(concrete) = self.value_type(&concrete_ast, span)
-                && matches!(&concrete, ValueType::Struct { .. } | ValueType::Enum { .. })
+                && concrete.is_aggregate()
             {
                 types.insert(concrete);
             }
@@ -808,7 +1083,9 @@ impl<'a> Context<'a> {
         method_args: &[Type],
         span: Span,
     ) -> Result<BTreeMap<String, Type>> {
-        let ValueType::Struct { arguments, .. } = concrete else {
+        let (ValueType::Struct { arguments, .. } | ValueType::StructRef { arguments, .. }) =
+            concrete
+        else {
             return Err(LowerError::unsupported(
                 "interface implementor needs a concrete struct layout",
                 span,
@@ -847,7 +1124,7 @@ impl<'a> Context<'a> {
         method_name: &str,
         span: Span,
     ) -> Result<(String, Declaration<'a>, usize)> {
-        let ValueType::Struct { name, .. } = concrete else {
+        let (ValueType::Struct { name, .. } | ValueType::StructRef { name, .. }) = concrete else {
             return Err(LowerError::unsupported(
                 "interface method dispatch requires a concrete struct",
                 span,
@@ -897,7 +1174,7 @@ impl<'a> Context<'a> {
             (ValueType::Nullable(source), ValueType::Nullable(target)) => {
                 self.ensure_error_coercion(source, target, span)
             }
-            (ValueType::Struct { .. }, ValueType::Error) => {
+            (source, ValueType::Error) if source.is_struct() => {
                 self.ensure_error_message(source, span)?;
                 Ok(())
             }
@@ -905,7 +1182,7 @@ impl<'a> Context<'a> {
         }
     }
     fn ensure_error_message(&mut self, concrete: &ValueType, span: Span) -> Result<ir::FunctionId> {
-        if !matches!(concrete, ValueType::Struct { .. }) {
+        if !concrete.is_struct() {
             return Err(LowerError::invalid(
                 "custom Error requires a concrete struct layout",
                 span,
@@ -1023,7 +1300,9 @@ impl<'a> Context<'a> {
         if local_generics.is_empty() {
             return Ok(Vec::new());
         }
-        let ValueType::Struct { arguments, .. } = concrete else {
+        let (ValueType::Struct { arguments, .. } | ValueType::StructRef { arguments, .. }) =
+            concrete
+        else {
             return Err(LowerError::unsupported(
                 "interface implementor needs a concrete struct layout",
                 span,
@@ -1109,7 +1388,7 @@ impl<'a> Context<'a> {
                         .concrete_types_for_interface(receiver_ty, fixup.span)?
                         .into_iter()
                         .collect(),
-                    ValueType::Struct { .. } => vec![(*receiver_ty).clone()],
+                    receiver if receiver.is_struct() => vec![(*receiver_ty).clone()],
                     _ => {
                         return Err(LowerError::unsupported(
                             "bound interface method receiver needs a concrete or interface value",
@@ -1352,7 +1631,13 @@ fn source_type(ty: &ValueType) -> Type {
         ValueType::Struct {
             name, arguments, ..
         }
+        | ValueType::StructRef {
+            name, arguments, ..
+        }
         | ValueType::Enum {
+            name, arguments, ..
+        }
+        | ValueType::EnumRef {
             name, arguments, ..
         }
         | ValueType::Interface {
@@ -3024,10 +3309,9 @@ impl<'a, 'b> Builder<'a, 'b> {
         };
         let receiver_type = self.specialized_checked_type(base)?;
         let receiver_value_ty = self.cx.value_type(&receiver_type, e.span)?;
-        if !matches!(
-            &receiver_value_ty,
-            ValueType::Interface { .. } | ValueType::Struct { .. }
-        ) {
+        if !matches!(&receiver_value_ty, ValueType::Interface { .. })
+            && !receiver_value_ty.is_struct()
+        {
             return Err(LowerError::unsupported(
                 "bound interface method receiver type is not supported by bytecode",
                 e.span,
@@ -3779,7 +4063,9 @@ impl<'a, 'b> Builder<'a, 'b> {
                         | ValueType::Function(_)
                         | ValueType::Slice { .. }
                         | ValueType::Struct { .. }
+                        | ValueType::StructRef { .. }
                         | ValueType::Enum { .. }
+                        | ValueType::EnumRef { .. }
                 ) || interface_target
                     || collection_interface
                 {
@@ -3829,19 +4115,14 @@ impl<'a, 'b> Builder<'a, 'b> {
                     &super::specialize::ty(&checked.ty, &self.cx.active_bindings),
                     span,
                 )?;
-                let ValueType::Struct {
-                    symbol,
-                    fields: layout,
-                    ..
-                } = &ty
-                else {
+                let Some((symbol, layout)) = self.cx.struct_definition(&ty) else {
                     return Err(LowerError::unsupported(
                         "struct constructor collides with a builtin type",
                         span,
                     ));
                 };
                 let construction = self.cx.semantics.struct_constructions[&e.id].clone();
-                if construction.owner.0 != *symbol || construction.fields.len() != fields.len() {
+                if construction.owner.0 != symbol || construction.fields.len() != layout.len() {
                     return Err(LowerError::invalid(
                         "checked struct constructor layout mismatch",
                         span,
@@ -4048,16 +4329,13 @@ impl<'a, 'b> Builder<'a, 'b> {
             &super::specialize::ty(&checked.ty, &self.cx.active_bindings),
             e.span,
         )?;
-        let ValueType::Enum {
-            symbol, variants, ..
-        } = &ty
-        else {
+        let Some((symbol, variants)) = self.cx.enum_definition(&ty) else {
             return Err(LowerError::invalid(
                 "enum constructor must have an enum type",
                 e.span,
             ));
         };
-        if *symbol != owner.0 {
+        if symbol != owner.0 {
             return Err(LowerError::invalid(
                 "checked enum constructor owner mismatch",
                 e.span,
@@ -4122,11 +4400,15 @@ impl<'a, 'b> Builder<'a, 'b> {
                 expression.span,
             ));
         };
-        let ValueType::Struct { symbol, fields, .. } = self.ty(base) else {
-            return Err(LowerError::unsupported(
-                "field receiver needs a struct layout",
-                expression.span,
-            ));
+        let ty = self.ty(base);
+        let symbol = match ty {
+            ValueType::Struct { symbol, .. } | ValueType::StructRef { symbol, .. } => symbol,
+            _ => {
+                return Err(LowerError::unsupported(
+                    "field receiver needs a struct layout",
+                    expression.span,
+                ));
+            }
         };
         if *symbol != owner.0 {
             return Err(LowerError::invalid(
@@ -4134,12 +4416,12 @@ impl<'a, 'b> Builder<'a, 'b> {
                 expression.span,
             ));
         }
-        let field = fields.get(*index).ok_or_else(|| {
+        let field_ty = self.cx.struct_field_type(ty, *index).ok_or_else(|| {
             LowerError::invalid("checked field index out of bounds", expression.span)
         })?;
         let index = u32::try_from(*index)
             .map_err(|_| LowerError::invalid("field index overflow", expression.span))?;
-        Ok((index, field.ty.clone()))
+        Ok((index, field_ty))
     }
     fn place_field_info(
         &self,
@@ -4164,11 +4446,14 @@ impl<'a, 'b> Builder<'a, 'b> {
                 expression.span,
             ));
         };
-        let ValueType::Struct { symbol, fields, .. } = inner.as_ref() else {
-            return Err(LowerError::unsupported(
-                "field place base needs a struct layout",
-                expression.span,
-            ));
+        let symbol = match inner.as_ref() {
+            ValueType::Struct { symbol, .. } | ValueType::StructRef { symbol, .. } => symbol,
+            _ => {
+                return Err(LowerError::unsupported(
+                    "field place base needs a struct layout",
+                    expression.span,
+                ));
+            }
         };
         if *symbol != owner.0 {
             return Err(LowerError::invalid(
@@ -4176,12 +4461,12 @@ impl<'a, 'b> Builder<'a, 'b> {
                 expression.span,
             ));
         }
-        let field = fields.get(*index).ok_or_else(|| {
+        let field_ty = self.cx.struct_field_type(inner, *index).ok_or_else(|| {
             LowerError::invalid("checked field index out of bounds", expression.span)
         })?;
         let index = u32::try_from(*index)
             .map_err(|_| LowerError::invalid("field index overflow", expression.span))?;
-        Ok((index, field.ty.clone()))
+        Ok((index, field_ty))
     }
     // Build a location handle for an addressable expression, evaluating any
     // index expressions exactly once in source order. Temporary values become
@@ -4323,15 +4608,23 @@ impl<'a, 'b> Builder<'a, 'b> {
         }
         if let ExprKind::Index { base, index } = &e.kind
             && !matches!(index.kind, ExprKind::Range { .. })
-            && self
-                .operand_hint(e)
-                .is_some_and(|ty| matches!(ty, ValueType::Array { .. } | ValueType::Struct { .. }))
+            && self.operand_hint(e).is_some_and(|ty| {
+                matches!(
+                    ty,
+                    ValueType::Array { .. }
+                        | ValueType::Struct { .. }
+                        | ValueType::StructRef { .. }
+                )
+            })
         {
             let base = self.receiver(base)?;
             let ty = self.ty(base).element().cloned().ok_or_else(|| {
                 LowerError::invalid("projected receiver is not a collection", e.span)
             })?;
-            if matches!(ty, ValueType::Array { .. } | ValueType::Struct { .. }) {
+            if matches!(
+                ty,
+                ValueType::Array { .. } | ValueType::Struct { .. } | ValueType::StructRef { .. }
+            ) {
                 let index = self.expr(index, None)?;
                 self.integer(index, e.span)?;
                 let dst = self.alloc(ty, e.span)?;
@@ -4505,7 +4798,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         receiver_type: &Type,
     ) -> Result<Register> {
         let receiver_value_ty = self.cx.value_type(receiver_type, e.span)?;
-        if !matches!(&receiver_value_ty, ValueType::Struct { .. }) {
+        if !receiver_value_ty.is_struct() {
             return Err(LowerError::unsupported(
                 "generic bound method receiver needs a concrete struct",
                 e.span,
@@ -5081,7 +5374,9 @@ impl<'a, 'b> Builder<'a, 'b> {
                         ValueType::Interface { .. }
                             | ValueType::Error
                             | ValueType::Struct { .. }
+                            | ValueType::StructRef { .. }
                             | ValueType::Enum { .. }
+                            | ValueType::EnumRef { .. }
                     )
                 ) {
                     let src = self.expr(&args[0].value, hint.as_ref())?;
@@ -5090,7 +5385,9 @@ impl<'a, 'b> Builder<'a, 'b> {
                         ValueType::Interface { .. }
                             | ValueType::Error
                             | ValueType::Struct { .. }
+                            | ValueType::StructRef { .. }
                             | ValueType::Enum { .. }
+                            | ValueType::EnumRef { .. }
                     ) {
                         return Err(LowerError::unsupported(
                             "clone builtin requires an interface value in bytecode",
@@ -5846,7 +6143,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                 let ty = self.ty(src).clone();
                 match &ty {
                     ValueType::Error => {}
-                    ValueType::Struct { .. } => {
+                    ValueType::Struct { .. } | ValueType::StructRef { .. } => {
                         self.cx.ensure_error_message(&ty, value.span)?;
                     }
                     _ => {
@@ -5945,7 +6242,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         let ty = self.ty(value).clone();
         self.scopes.last_mut().unwrap().owned.push(value);
         self.preserve.insert(value);
-        if matches!(ty, ValueType::Enum { .. }) {
+        if ty.is_enum() {
             return self.enum_switch(statement, value, arms, active, span);
         }
         let mut open = true;
@@ -6208,16 +6505,13 @@ impl<'a, 'b> Builder<'a, 'b> {
                 tag,
                 payload,
             } => {
-                let ValueType::Enum {
-                    symbol, variants, ..
-                } = &ty
-                else {
+                let Some((symbol, variants)) = self.cx.enum_definition(&ty) else {
                     return Err(LowerError::invalid(
                         "variant pattern needs enum layout",
                         span,
                     ));
                 };
-                if *symbol != owner.0 {
+                if symbol != owner.0 {
                     return Err(LowerError::invalid(
                         "checked variant pattern owner mismatch",
                         span,

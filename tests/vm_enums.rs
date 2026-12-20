@@ -367,18 +367,11 @@ fn flattened_module_enum_names_keep_nominal_owner_and_constructor_resolution() {
 }
 
 #[test]
-fn recursive_enum_and_cross_aggregate_layouts_remain_explicitly_unsupported() {
+fn recursive_enum_and_cross_aggregate_layouts_execute() {
     for source in [
         "enum Node{children(List[Node]);empty;}func main(){const node=Node.empty;}",
         "enum Node{child(Box);empty;}struct Box{node Node;}func main(){const node=Node.empty;}",
     ] {
-        let checked = yuz::compile_checked(source).unwrap();
-        assert!(
-            matches!(
-                vm::lower::lower_checked(&checked, "main"),
-                Err(LowerError::Unsupported(_))
-            ),
-            "{source}"
-        );
+        parity(source);
     }
 }

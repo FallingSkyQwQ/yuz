@@ -10,6 +10,7 @@ pub(crate) const MAX_CODE: usize = 262_144;
 pub(crate) const MAX_TOTAL: usize = 1_048_576;
 const MAX_CFG_WORDS: usize = 4_194_304;
 const MAX_CFG_WORK: usize = 67_108_864;
+const MAX_LAYOUTS: usize = 16_384;
 pub(crate) const MAX_TYPE_DEPTH: usize = 16;
 
 pub(crate) fn is_method(f: &Function) -> bool {
@@ -27,22 +28,74 @@ fn closure_captures(f: &Function) -> Option<u32> {
         _ => None,
     }
 }
-fn standard_error_struct(ty: &ValueType) -> bool {
-    matches!(
-        ty,
-        ValueType::Struct { name, fields, .. }
-            if name == "Error"
-                && fields
-                    .iter()
-                    .any(|field| field.name == "message" && field.ty == ValueType::String)
-    )
+fn struct_fields<'a>(module: &'a Module, ty: &'a ValueType) -> Option<&'a [StructField]> {
+    match ty {
+        ValueType::Struct { fields, .. } => Some(fields),
+        ValueType::StructRef {
+            id,
+            symbol,
+            name,
+            arguments,
+        } => match module.layouts.get(*id as usize)? {
+            LayoutDefinition::Struct {
+                symbol: entry_symbol,
+                name: entry_name,
+                arguments: entry_arguments,
+                fields,
+            } if entry_symbol == symbol && entry_name == name && entry_arguments == arguments => {
+                Some(fields)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+fn enum_variants<'a>(module: &'a Module, ty: &'a ValueType) -> Option<&'a [EnumVariant]> {
+    match ty {
+        ValueType::Enum { variants, .. } => Some(variants),
+        ValueType::EnumRef {
+            id,
+            symbol,
+            name,
+            arguments,
+        } => match module.layouts.get(*id as usize)? {
+            LayoutDefinition::Enum {
+                symbol: entry_symbol,
+                name: entry_name,
+                arguments: entry_arguments,
+                variants,
+            } if entry_symbol == symbol && entry_name == name && entry_arguments == arguments => {
+                Some(variants)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+fn aggregate_name(ty: &ValueType) -> Option<&str> {
+    match ty {
+        ValueType::Struct { name, .. }
+        | ValueType::StructRef { name, .. }
+        | ValueType::Enum { name, .. }
+        | ValueType::EnumRef { name, .. } => Some(name),
+        _ => None,
+    }
+}
+fn standard_error_struct(module: &Module, ty: &ValueType) -> bool {
+    aggregate_name(ty) == Some("Error")
+        && struct_fields(module, ty).is_some_and(|fields| {
+            fields
+                .iter()
+                .any(|field| field.name == "message" && field.ty == ValueType::String)
+        })
 }
 /// Locate the checked-style `message() string` implementation for a concrete
 /// custom Error struct already present in this verified module.
 pub(crate) fn error_message_function(module: &Module, ty: &ValueType) -> Option<FunctionId> {
-    let ValueType::Struct { name, .. } = ty else {
+    let name = aggregate_name(ty)?;
+    if !ty.is_struct() {
         return None;
-    };
+    }
     let prefix = format!("{name}::message");
     module
         .functions
@@ -74,8 +127,8 @@ pub(crate) fn error_message_function(module: &Module, ty: &ValueType) -> Option<
 fn has_error_contract(module: &Module, ty: &ValueType) -> bool {
     match ty {
         ValueType::Error => true,
-        ValueType::Struct { .. } => {
-            standard_error_struct(ty) || error_message_function(module, ty).is_some()
+        ty if ty.is_struct() => {
+            standard_error_struct(module, ty) || error_message_function(module, ty).is_some()
         }
         _ => false,
     }
@@ -85,7 +138,7 @@ fn error_target_contract(module: &Module, source: &ValueType, target: &ValueType
         (ValueType::Nullable(source), ValueType::Nullable(target)) => {
             error_target_contract(module, source, target)
         }
-        (ValueType::Struct { .. }, ValueType::Error) => has_error_contract(module, source),
+        (source, ValueType::Error) if source.is_struct() => has_error_contract(module, source),
         _ => true,
     }
 }
@@ -124,7 +177,16 @@ fn validate_type(
     nodes: &mut usize,
     allow_place: bool,
 ) -> Result<(), Diagnostic> {
-    let mut todo = vec![(ty, 0usize, 1usize, allow_place)];
+    validate_type_at(ty, span, nodes, allow_place, 0)
+}
+fn validate_type_at(
+    ty: &ValueType,
+    span: Span,
+    nodes: &mut usize,
+    allow_place: bool,
+    initial_depth: usize,
+) -> Result<(), Diagnostic> {
+    let mut todo = vec![(ty, initial_depth, 1usize, allow_place)];
     while let Some((ty, depth, product, allow_place)) = todo.pop() {
         bound(nodes, 1, MAX_TOTAL, "type nodes", span)?;
         if depth > MAX_TYPE_DEPTH {
@@ -181,6 +243,26 @@ fn validate_type(
                     return Err(err("Weak target must be List, View or Function", span));
                 }
                 todo.push((target, depth + 1, product, false));
+            }
+            ValueType::StructRef {
+                name, arguments, ..
+            } => {
+                if name.is_empty() {
+                    return Err(err("empty struct reference name", span));
+                }
+                for argument in arguments {
+                    todo.push((argument, depth + 1, 1, false));
+                }
+            }
+            ValueType::EnumRef {
+                name, arguments, ..
+            } => {
+                if name.is_empty() {
+                    return Err(err("empty enum reference name", span));
+                }
+                for argument in arguments {
+                    todo.push((argument, depth + 1, 1, false));
+                }
             }
             ValueType::Enum {
                 name,
@@ -246,6 +328,123 @@ fn validate_type(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum NominalShape<'a> {
+    Struct {
+        name: &'a str,
+        fields: &'a [StructField],
+    },
+    Enum {
+        name: &'a str,
+        variants: &'a [EnumVariant],
+    },
+    Interface {
+        name: &'a str,
+    },
+}
+fn same_shape(left: NominalShape<'_>, right: NominalShape<'_>) -> bool {
+    match (left, right) {
+        (
+            NominalShape::Struct {
+                name: a,
+                fields: af,
+            },
+            NominalShape::Struct {
+                name: b,
+                fields: bf,
+            },
+        ) => a == b && af == bf,
+        (
+            NominalShape::Enum {
+                name: a,
+                variants: av,
+            },
+            NominalShape::Enum {
+                name: b,
+                variants: bv,
+            },
+        ) => a == b && av == bv,
+        (NominalShape::Interface { name: a }, NominalShape::Interface { name: b }) => a == b,
+        _ => false,
+    }
+}
+fn shape_label(shape: NominalShape<'_>) -> &'static str {
+    match shape {
+        NominalShape::Struct { .. } => "struct",
+        NominalShape::Enum { .. } => "enum",
+        NominalShape::Interface { .. } => "interface",
+    }
+}
+fn validate_layout_definition(
+    definition: &LayoutDefinition,
+    nodes: &mut usize,
+    span: Span,
+) -> Result<(), Diagnostic> {
+    bound(nodes, 1, MAX_TOTAL, "type nodes", span)?;
+    match definition {
+        LayoutDefinition::Struct {
+            name,
+            arguments,
+            fields,
+            ..
+        } => {
+            if name.is_empty() {
+                return Err(err("empty struct layout name", span));
+            }
+            if fields.len() > MAX_TOTAL {
+                return Err(err("struct layout field count exceeds limit", span));
+            }
+            let mut names = std::collections::BTreeSet::new();
+            for field in fields {
+                if field.name.is_empty() || !names.insert(&field.name) {
+                    return Err(err("empty or duplicate struct layout field name", span));
+                }
+                validate_type_at(&field.ty, span, nodes, false, 1)?;
+            }
+            for argument in arguments {
+                validate_type_at(argument, span, nodes, false, 1)?;
+            }
+        }
+        LayoutDefinition::Enum {
+            name,
+            arguments,
+            variants,
+            ..
+        } => {
+            if name.is_empty() {
+                return Err(err("empty enum layout name", span));
+            }
+            if variants.len() > MAX_TOTAL {
+                return Err(err("enum layout variant count exceeds limit", span));
+            }
+            if variants.len() > u32::MAX as usize {
+                return Err(err(
+                    "enum layout discriminant count exceeds representation",
+                    span,
+                ));
+            }
+            let mut names = std::collections::BTreeSet::new();
+            for variant in variants {
+                if variant.name.is_empty() || !names.insert(&variant.name) {
+                    return Err(err("empty or duplicate enum layout variant name", span));
+                }
+                if variant.payload.len() > u32::MAX as usize {
+                    return Err(err(
+                        "enum layout payload count exceeds representation",
+                        span,
+                    ));
+                }
+                for ty in &variant.payload {
+                    validate_type_at(ty, span, nodes, false, 1)?;
+                }
+            }
+            for argument in arguments {
+                validate_type_at(argument, span, nodes, false, 1)?;
+            }
+        }
+    }
+    Ok(())
+}
 /// Verify before any effects or execution allocations. This cannot constrain a
 /// serializer's own allocations; serialized input must also have a byte limit.
 pub fn verify(module: &Module) -> Result<(), Diagnostic> {
@@ -267,6 +466,15 @@ pub fn verify(module: &Module) -> Result<(), Diagnostic> {
         return Err(err("entry function must have no parameters", entry.span));
     }
     let (mut registers, mut code, mut nodes, mut strings, mut operands) = (0, 0, 0, 0, 0);
+    if module.layouts.len() > MAX_LAYOUTS {
+        return Err(err(
+            format!("layout table exceeds limit {MAX_LAYOUTS}"),
+            default,
+        ));
+    }
+    for definition in &module.layouts {
+        validate_layout_definition(definition, &mut nodes, default)?;
+    }
     // Validate ALL types first, including signatures used by earlier functions.
     for f in &module.functions {
         if f.span.start > f.span.end {
@@ -302,13 +510,15 @@ pub fn verify(module: &Module) -> Result<(), Diagnostic> {
         if f.params.len() > f.registers.len() {
             return Err(err("parameter count exceeds register count", f.span));
         }
-        if is_method(f) && !f.params.first().is_some_and(|p| {
-            p.mutable
-                && matches!(
-                    &p.ty,
-                    ValueType::Place(inner) if matches!(inner.as_ref(), ValueType::Struct { .. })
-                )
-        }) {
+        if is_method(f)
+            && !f.params.first().is_some_and(|p| {
+                p.mutable
+                    && matches!(
+                        &p.ty,
+                        ValueType::Place(inner) if inner.is_struct()
+                    )
+            })
+        {
             return Err(err("method requires a concrete receiver signature", f.span));
         }
         if f.preserve.len() > f.registers.len() {
@@ -335,8 +545,7 @@ pub fn verify(module: &Module) -> Result<(), Diagnostic> {
                 if receiver_param {
                     if !matches!(
                         &p.ty,
-                        ValueType::Place(inner)
-                            if matches!(inner.as_ref(), ValueType::Struct { .. })
+                        ValueType::Place(inner) if inner.is_struct()
                     ) {
                         return Err(err(
                             "method receiver parameter must be a struct place",
@@ -361,69 +570,293 @@ pub fn verify(module: &Module) -> Result<(), Diagnostic> {
             }
         }
     }
-    let mut layouts = std::collections::BTreeMap::new();
+    let mut nominal: std::collections::BTreeMap<(u32, &[ValueType]), NominalShape<'_>> =
+        std::collections::BTreeMap::new();
+    let mut layout_ids: std::collections::BTreeMap<(u32, &[ValueType]), usize> =
+        std::collections::BTreeMap::new();
+    for (index, definition) in module.layouts.iter().enumerate() {
+        let (symbol, arguments) = match definition {
+            LayoutDefinition::Struct {
+                symbol, arguments, ..
+            }
+            | LayoutDefinition::Enum {
+                symbol, arguments, ..
+            } => (*symbol, arguments.as_slice()),
+        };
+        if layout_ids.insert((symbol, arguments), index).is_some() {
+            return Err(err("duplicate nominal layout table entry", default));
+        }
+    }
+    for definition in &module.layouts {
+        let (shape, arguments) = match definition {
+            LayoutDefinition::Struct {
+                symbol: _,
+                name,
+                arguments,
+                fields,
+            } => (
+                NominalShape::Struct {
+                    name: name.as_str(),
+                    fields: fields.as_slice(),
+                },
+                arguments.as_slice(),
+            ),
+            LayoutDefinition::Enum {
+                symbol: _,
+                name,
+                arguments,
+                variants,
+            } => (
+                NominalShape::Enum {
+                    name: name.as_str(),
+                    variants: variants.as_slice(),
+                },
+                arguments.as_slice(),
+            ),
+        };
+        let symbol = match definition {
+            LayoutDefinition::Struct { symbol, .. } | LayoutDefinition::Enum { symbol, .. } => {
+                *symbol
+            }
+        };
+        let key = (symbol, arguments);
+        if let Some(previous) = nominal.insert(key, shape)
+            && !same_shape(previous, shape)
+        {
+            return Err(err(
+                format!("inconsistent nominal {} layout", shape_label(shape)),
+                default,
+            ));
+        }
+    }
+    let mut todo: Vec<&ValueType> = Vec::new();
+    for definition in &module.layouts {
+        match definition {
+            LayoutDefinition::Struct {
+                arguments, fields, ..
+            } => {
+                todo.extend(arguments);
+                todo.extend(fields.iter().map(|field| &field.ty));
+            }
+            LayoutDefinition::Enum {
+                arguments,
+                variants,
+                ..
+            } => {
+                todo.extend(arguments);
+                todo.extend(variants.iter().flat_map(|variant| variant.payload.iter()));
+            }
+        }
+    }
     for f in &module.functions {
-        let mut todo = vec![&f.return_type];
+        todo.push(&f.return_type);
         todo.extend(f.registers.iter());
         todo.extend(f.params.iter().map(|p| &p.ty));
-        while let Some(ty) = todo.pop() {
+    }
+    while let Some(ty) = todo.pop() {
+        match ty {
+            ValueType::Struct {
+                symbol,
+                arguments,
+                name,
+                fields,
+            } => {
+                let key = (*symbol, arguments.as_slice());
+                if layout_ids.contains_key(&key) {
+                    return Err(err("inconsistent nominal struct layout", default));
+                }
+                let shape = NominalShape::Struct {
+                    name: name.as_str(),
+                    fields: fields.as_slice(),
+                };
+                if let Some(previous) = nominal.insert(key, shape)
+                    && !same_shape(previous, shape)
+                {
+                    return Err(err("inconsistent nominal struct layout", default));
+                }
+                todo.extend(arguments.iter());
+                todo.extend(fields.iter().map(|field| &field.ty));
+            }
+            ValueType::StructRef {
+                id,
+                symbol,
+                name,
+                arguments,
+            } => {
+                let valid = matches!(
+                    module.layouts.get(*id as usize),
+                    Some(LayoutDefinition::Struct {
+                        symbol: entry_symbol,
+                        name: entry_name,
+                        arguments: entry_arguments,
+                        ..
+                    }) if entry_symbol == symbol
+                        && entry_name == name
+                        && entry_arguments == arguments
+                );
+                if !valid {
+                    return Err(err("invalid struct layout reference", default));
+                }
+                let key = (*symbol, arguments.as_slice());
+                let shape = match nominal.get(&key) {
+                    Some(shape) => *shape,
+                    None => return Err(err("dangling struct layout reference", default)),
+                };
+                if !matches!(shape, NominalShape::Struct { .. }) {
+                    return Err(err("inconsistent nominal struct layout", default));
+                }
+                todo.extend(arguments.iter());
+            }
+            ValueType::Enum {
+                symbol,
+                arguments,
+                name,
+                variants,
+            } => {
+                let key = (*symbol, arguments.as_slice());
+                if layout_ids.contains_key(&key) {
+                    return Err(err("inconsistent nominal enum layout", default));
+                }
+                let shape = NominalShape::Enum {
+                    name: name.as_str(),
+                    variants: variants.as_slice(),
+                };
+                if let Some(previous) = nominal.insert(key, shape)
+                    && !same_shape(previous, shape)
+                {
+                    return Err(err("inconsistent nominal enum layout", default));
+                }
+                todo.extend(arguments.iter());
+                todo.extend(variants.iter().flat_map(|variant| variant.payload.iter()));
+            }
+            ValueType::EnumRef {
+                id,
+                symbol,
+                name,
+                arguments,
+            } => {
+                let valid = matches!(
+                    module.layouts.get(*id as usize),
+                    Some(LayoutDefinition::Enum {
+                        symbol: entry_symbol,
+                        name: entry_name,
+                        arguments: entry_arguments,
+                        ..
+                    }) if entry_symbol == symbol
+                        && entry_name == name
+                        && entry_arguments == arguments
+                );
+                if !valid {
+                    return Err(err("invalid enum layout reference", default));
+                }
+                let key = (*symbol, arguments.as_slice());
+                let shape = match nominal.get(&key) {
+                    Some(shape) => *shape,
+                    None => return Err(err("dangling enum layout reference", default)),
+                };
+                if !matches!(shape, NominalShape::Enum { .. }) {
+                    return Err(err("inconsistent nominal enum layout", default));
+                }
+                todo.extend(arguments.iter());
+            }
+            ValueType::Interface {
+                symbol,
+                arguments,
+                name,
+            } => {
+                let key = (*symbol, arguments.as_slice());
+                let shape = NominalShape::Interface {
+                    name: name.as_str(),
+                };
+                if let Some(previous) = nominal.insert(key, shape)
+                    && !same_shape(previous, shape)
+                {
+                    return Err(err("inconsistent nominal interface layout", default));
+                }
+                todo.extend(arguments.iter());
+            }
+            ValueType::Nullable(t)
+            | ValueType::Array { element: t, .. }
+            | ValueType::List { element: t }
+            | ValueType::Slice { element: t }
+            | ValueType::Weak { target: t }
+            | ValueType::Place(t) => todo.push(t),
+            ValueType::Function(callable) => {
+                for parameter in &callable.params {
+                    todo.push(&parameter.ty);
+                }
+                todo.push(callable.return_type.as_ref());
+            }
+            _ => {}
+        }
+    }
+    // A nominal value layout may only recurse through managed/indirect storage.
+    // Build the direct by-value containment graph and reject any cycle.
+    let keys: Vec<(u32, &[ValueType])> = nominal.keys().copied().collect();
+    let mut index_of: std::collections::BTreeMap<(u32, &[ValueType]), usize> =
+        std::collections::BTreeMap::new();
+    for (index, key) in keys.iter().copied().enumerate() {
+        index_of.insert(key, index);
+    }
+    let mut adjacency: Vec<Vec<usize>> = vec![Vec::new(); keys.len()];
+    for (index, key) in keys.iter().copied().enumerate() {
+        let Some(shape) = nominal.get(&key) else {
+            continue;
+        };
+        let mut roots: Vec<&ValueType> = Vec::new();
+        match *shape {
+            NominalShape::Struct { fields, .. } => {
+                roots.extend(fields.iter().map(|field| &field.ty));
+            }
+            NominalShape::Enum { .. } | NominalShape::Interface { .. } => {}
+        }
+        while let Some(ty) = roots.pop() {
             match ty {
                 ValueType::Struct {
-                    symbol,
-                    arguments,
-                    fields,
-                    ..
-                } => {
-                    let key = (*symbol, arguments.as_slice());
-                    if let Some(previous) = layouts.insert(key, ty)
-                        && previous != ty
-                    {
-                        return Err(err("inconsistent nominal struct layout", f.span));
-                    }
-                    todo.extend(arguments.iter());
-                    todo.extend(fields.iter().map(|field| &field.ty));
+                    symbol, arguments, ..
                 }
-                ValueType::Enum {
-                    symbol,
-                    arguments,
-                    variants,
-                    ..
-                } => {
-                    let key = (*symbol, arguments.as_slice());
-                    if let Some(previous) = layouts.insert(key, ty)
-                        && previous != ty
-                    {
-                        return Err(err("inconsistent nominal enum layout", f.span));
-                    }
-                    todo.extend(arguments.iter());
-                    todo.extend(variants.iter().flat_map(|variant| variant.payload.iter()));
-                }
-                ValueType::Interface {
+                | ValueType::StructRef {
                     symbol, arguments, ..
                 } => {
-                    let key = (*symbol, arguments.as_slice());
-                    if let Some(previous) = layouts.insert(key, ty)
-                        && previous != ty
+                    if let Some(&dependency) = index_of.get(&(*symbol, arguments.as_slice()))
+                        && matches!(
+                            nominal.get(&keys[dependency]).copied(),
+                            Some(NominalShape::Struct { .. })
+                        )
                     {
-                        return Err(err("inconsistent nominal interface layout", f.span));
+                        adjacency[index].push(dependency);
                     }
-                    todo.extend(arguments.iter());
-                }
-                ValueType::Nullable(t)
-                | ValueType::Array { element: t, .. }
-                | ValueType::List { element: t }
-                | ValueType::Slice { element: t }
-                | ValueType::Weak { target: t }
-                | ValueType::Place(t) => todo.push(t),
-                ValueType::Function(callable) => {
-                    for parameter in &callable.params {
-                        todo.push(&parameter.ty);
-                    }
-                    todo.push(callable.return_type.as_ref());
                 }
                 _ => {}
             }
         }
+    }
+    let mut indegree = vec![0usize; keys.len()];
+    for edges in &adjacency {
+        for &target in edges {
+            indegree[target] = indegree[target].saturating_add(1);
+        }
+    }
+    let mut queue: VecDeque<usize> = indegree
+        .iter()
+        .enumerate()
+        .filter_map(|(index, &degree)| (degree == 0).then_some(index))
+        .collect();
+    let mut processed = 0usize;
+    while let Some(index) = queue.pop_front() {
+        processed += 1;
+        for &target in &adjacency[index] {
+            indegree[target] -= 1;
+            if indegree[target] == 0 {
+                queue.push_back(target);
+            }
+        }
+    }
+    if processed != keys.len() {
+        return Err(err(
+            "cyclic by-value aggregate layout in layout table",
+            default,
+        ));
     }
     let mut cfg_work = 0;
     for f in &module.functions {
@@ -542,7 +975,7 @@ fn validate_instruction(module: &Module, f: &Function, i: &Instruction) -> Resul
                 p.mutable
                     && matches!(
                         &p.ty,
-                        T::Place(inner) if matches!(inner.as_ref(), T::Struct { .. })
+                        T::Place(inner) if inner.is_struct()
                     )
             }),
             "Method requires a concrete mutable receiver parameter",
@@ -612,7 +1045,7 @@ fn validate_instruction(module: &Module, f: &Function, i: &Instruction) -> Resul
                 return Err(err("bound method receiver must be a place", span));
             };
             require(
-                matches!(inner.as_ref(), T::Struct { .. }),
+                inner.is_struct(),
                 "bound method receiver must reference a struct",
             )?;
             require(
@@ -786,7 +1219,7 @@ fn validate_instruction(module: &Module, f: &Function, i: &Instruction) -> Resul
             let mut seen = std::collections::BTreeSet::new();
             for candidate in candidates {
                 require(
-                    matches!(&candidate.concrete, T::Struct { .. }),
+                    candidate.concrete.is_struct(),
                     "interface implementation must be a concrete struct",
                 )?;
                 require(
@@ -807,7 +1240,7 @@ fn validate_instruction(module: &Module, f: &Function, i: &Instruction) -> Resul
                     return Err(err("interface target must use a receiver parameter", span));
                 };
                 require(
-                    matches!(actual_receiver.as_ref(), T::Struct { .. }),
+                    actual_receiver.is_struct(),
                     "interface target receiver must reference a struct",
                 )?;
                 same(actual_receiver.as_ref(), &candidate.concrete)?;
@@ -849,7 +1282,7 @@ fn validate_instruction(module: &Module, f: &Function, i: &Instruction) -> Resul
                 ty(*receiver)?
             };
             let receiver_is_interface = matches!(receiver_ty, T::Interface { .. });
-            let receiver_is_struct = matches!(receiver_ty, T::Struct { .. });
+            let receiver_is_struct = receiver_ty.is_struct();
             require(
                 receiver_is_interface || receiver_is_struct,
                 "bound interface method receiver type mismatch",
@@ -867,7 +1300,7 @@ fn validate_instruction(module: &Module, f: &Function, i: &Instruction) -> Resul
             let mut seen = std::collections::BTreeSet::new();
             for candidate in candidates {
                 require(
-                    matches!(&candidate.concrete, T::Struct { .. }),
+                    candidate.concrete.is_struct(),
                     "interface implementation must be a concrete struct",
                 )?;
                 require(
@@ -888,7 +1321,7 @@ fn validate_instruction(module: &Module, f: &Function, i: &Instruction) -> Resul
                     return Err(err("interface target must use a receiver parameter", span));
                 };
                 require(
-                    matches!(actual_receiver.as_ref(), T::Struct { .. }),
+                    actual_receiver.is_struct(),
                     "interface target receiver must reference a struct",
                 )?;
                 same(actual_receiver.as_ref(), &candidate.concrete)?;
@@ -1131,9 +1564,8 @@ fn validate_instruction(module: &Module, f: &Function, i: &Instruction) -> Resul
         Op::Return { src } => same(ty(*src)?, &f.return_type),
         Op::Trap { .. } => Ok(()),
         Op::Enum { dst, tag, values } => {
-            let T::Enum { variants, .. } = ty(*dst)? else {
-                return Err(err("enum destination must have an enum type", span));
-            };
+            let variants = enum_variants(module, ty(*dst)?)
+                .ok_or_else(|| err("enum destination must have an enum type", span))?;
             let variant = variants
                 .get(*tag as usize)
                 .ok_or_else(|| err("enum tag out of bounds", span))?;
@@ -1147,10 +1579,7 @@ fn validate_instruction(module: &Module, f: &Function, i: &Instruction) -> Resul
             Ok(())
         }
         Op::EnumTag { dst, src } => {
-            require(
-                matches!(ty(*src)?, T::Enum { .. }),
-                "enum tag source must be enum",
-            )?;
+            require(ty(*src)?.is_enum(), "enum tag source must be enum")?;
             same(ty(*dst)?, &T::int())
         }
         Op::EnumPayload {
@@ -1159,9 +1588,8 @@ fn validate_instruction(module: &Module, f: &Function, i: &Instruction) -> Resul
             tag,
             index,
         } => {
-            let T::Enum { variants, .. } = ty(*src)? else {
-                return Err(err("enum payload source must be enum", span));
-            };
+            let variants = enum_variants(module, ty(*src)?)
+                .ok_or_else(|| err("enum payload source must be enum", span))?;
             let variant = variants
                 .get(*tag as usize)
                 .ok_or_else(|| err("enum tag out of bounds", span))?;
@@ -1172,9 +1600,8 @@ fn validate_instruction(module: &Module, f: &Function, i: &Instruction) -> Resul
             same(ty(*dst)?, payload)
         }
         Op::Struct { dst, values } => {
-            let T::Struct { fields, .. } = ty(*dst)? else {
-                return Err(err("struct destination must have a struct type", span));
-            };
+            let fields = struct_fields(module, ty(*dst)?)
+                .ok_or_else(|| err("struct destination must have a struct type", span))?;
             require(fields.len() == values.len(), "struct field count mismatch")?;
             for (field, src) in fields.iter().zip(values) {
                 same(ty(*src)?, &field.ty)?;
@@ -1182,18 +1609,16 @@ fn validate_instruction(module: &Module, f: &Function, i: &Instruction) -> Resul
             Ok(())
         }
         Op::Field { dst, base, field } | Op::ProjectField { dst, base, field } => {
-            let T::Struct { fields, .. } = ty(*base)? else {
-                return Err(err("field base must have a struct type", span));
-            };
+            let fields = struct_fields(module, ty(*base)?)
+                .ok_or_else(|| err("field base must have a struct type", span))?;
             let field = fields
                 .get(*field as usize)
                 .ok_or_else(|| err("struct field index out of bounds", span))?;
             same(ty(*dst)?, &field.ty)
         }
         Op::StoreField { base, field, value } => {
-            let T::Struct { fields, .. } = ty(*base)? else {
-                return Err(err("store field base must have a struct type", span));
-            };
+            let fields = struct_fields(module, ty(*base)?)
+                .ok_or_else(|| err("store field base must have a struct type", span))?;
             let field = fields
                 .get(*field as usize)
                 .ok_or_else(|| err("struct field index out of bounds", span))?;
@@ -1224,9 +1649,8 @@ fn validate_instruction(module: &Module, f: &Function, i: &Instruction) -> Resul
             let T::Place(inner) = ty(*base)? else {
                 return Err(err("place field base must be a place", span));
             };
-            let T::Struct { fields, .. } = inner.as_ref() else {
-                return Err(err("place field base must reference a struct", span));
-            };
+            let fields = struct_fields(module, inner.as_ref())
+                .ok_or_else(|| err("place field base must reference a struct", span))?;
             let field = fields
                 .get(*field as usize)
                 .ok_or_else(|| err("struct field index out of bounds", span))?;
@@ -1256,7 +1680,7 @@ fn validate_instruction(module: &Module, f: &Function, i: &Instruction) -> Resul
                 .element()
                 .ok_or_else(|| err("projected index base must be a collection", span))?;
             require(
-                matches!(element, T::Array { .. } | T::Struct { .. }),
+                matches!(element, T::Array { .. }) || element.is_struct(),
                 "projected index requires an aggregate element",
             )?;
             require(
@@ -1295,10 +1719,8 @@ fn validate_instruction(module: &Module, f: &Function, i: &Instruction) -> Resul
         Op::Clone { dst, src } => {
             require(
                 ty(*src)?.element().is_some()
-                    || matches!(
-                        ty(*src)?,
-                        T::Interface { .. } | T::Error | T::Struct { .. } | T::Enum { .. }
-                    ),
+                    || matches!(ty(*src)?, T::Interface { .. } | T::Error)
+                    || ty(*src)?.is_aggregate(),
                 "clone requires a collection or interface",
             )?;
             same(ty(*dst)?, ty(*src)?)
