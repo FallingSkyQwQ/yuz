@@ -229,7 +229,7 @@ pub enum Value {
     /// Standard language error; diagnostics never use this representation.
     Error(Rc<HeapString>),
     Struct(Rc<StructValue>),
-    Enum(EnumValue),
+    Enum(Rc<EnumValue>),
     List(Rc<HeapList>),
     Array(ArrayValue),
     Slice(Rc<SliceValue>),
@@ -788,6 +788,13 @@ pub trait NativeDispatcher {
     fn enforces_call_depth(&self) -> bool {
         false
     }
+    /// Whether this dispatcher implements the native managed ABI for
+    /// by-value aggregate types (non-generic inline Struct/Enum with native
+    /// scalar/String fields/payloads). Trusted custom dispatchers default to
+    /// false, preserving the managed-only classification for those types.
+    fn supports_aggregate_abi(&self) -> bool {
+        false
+    }
 }
 
 // Count native work even on error; terminal failures must not replay the callee.
@@ -1268,14 +1275,14 @@ impl Budget {
         if variant.payload.len() != data.len() {
             return Err(error("enum payload count mismatch", span));
         }
-        Ok(Value::Enum(EnumValue {
+        Ok(Value::Enum(Rc::new(EnumValue {
             layout,
             tag,
             storage: Rc::new(HeapStorage {
                 data: RefCell::new(data),
                 _receipt: receipt,
             }),
-        }))
+        })))
     }
     fn copy_enum(
         &mut self,
@@ -1898,6 +1905,73 @@ pub(crate) fn native_slice_join(slice: &SliceValue, separator: &str) -> Result<V
         }),
         span,
     )
+}
+#[cfg(feature = "llvm-jit")]
+pub(crate) fn native_enum_ptr(value: &Value) -> Option<*const EnumValue> {
+    match value {
+        Value::Enum(value) => Some(Rc::as_ptr(value)),
+        _ => None,
+    }
+}
+#[cfg(feature = "llvm-jit")]
+pub(crate) fn native_enum_from_ptr(ptr: *const EnumValue) -> Value {
+    Value::Enum(unsafe { Rc::from_raw(ptr) })
+}
+#[cfg(feature = "llvm-jit")]
+pub(crate) fn native_enum_into_raw(value: Value) -> Option<*mut EnumValue> {
+    match value {
+        Value::Enum(value) => Some(Rc::into_raw(value) as *mut EnumValue),
+        _ => None,
+    }
+}
+#[cfg(feature = "llvm-jit")]
+pub(crate) fn native_enum_new(
+    ty: ValueType,
+    tag: u32,
+    values: Vec<Value>,
+) -> Result<Value, Diagnostic> {
+    let span = Span::default();
+    let mut budget = native_budget();
+    let (mut data, receipt) = budget.field_values(values.len(), span)?;
+    data.extend(values);
+    budget.enumeration(&ty, tag, data, receipt, span)
+}
+#[cfg(feature = "llvm-jit")]
+pub(crate) fn native_enum_clone(value: &EnumValue) -> Result<Value, Diagnostic> {
+    let span = Span::default();
+    let data = value
+        .storage
+        .try_borrow()
+        .map_err(|_| error("enum backing is borrowed", span))?;
+    let mut budget = native_budget();
+    let (mut values, receipt) = budget.field_values(data.len(), span)?;
+    for field in data.iter() {
+        values.push(field.clone());
+    }
+    drop(data);
+    budget.enumeration(&value.layout.ty, value.tag, values, receipt, span)
+}
+#[cfg(feature = "llvm-jit")]
+pub(crate) fn native_enum_tag(value: &EnumValue) -> u32 {
+    value.tag
+}
+#[cfg(feature = "llvm-jit")]
+pub(crate) fn native_enum_payload(
+    value: &EnumValue,
+    tag: u32,
+    index: u32,
+) -> Result<Value, Diagnostic> {
+    let span = Span::default();
+    if value.tag != tag {
+        return Err(error("enum payload tag mismatch", span));
+    }
+    let data = value
+        .storage
+        .try_borrow()
+        .map_err(|_| error("enum backing is borrowed", span))?;
+    data.get(index as usize)
+        .cloned()
+        .ok_or_else(|| error("enum payload index out of bounds", span))
 }
 #[cfg(feature = "llvm-jit")]
 pub(crate) fn native_struct_ptr(value: &Value) -> Option<*const StructValue> {
@@ -3331,9 +3405,36 @@ fn native_struct_type(ty: &ValueType) -> bool {
             )
         })
 }
-fn contains_aggregate(ty: &ValueType) -> bool {
+fn native_enum_type(ty: &ValueType) -> bool {
+    let ValueType::Enum {
+        arguments, variants, ..
+    } = ty
+    else {
+        return false;
+    };
+    arguments.is_empty()
+        && variants.iter().all(|variant| {
+            variant.payload.iter().all(|payload| {
+                matches!(
+                    payload,
+                    ValueType::Unit
+                        | ValueType::Bool
+                        | ValueType::Char
+                        | ValueType::Int { .. }
+                        | ValueType::Float { .. }
+                        | ValueType::String
+                )
+            })
+        })
+}
+fn contains_aggregate(ty: &ValueType, native_aggregates: bool) -> bool {
     match ty {
-        ValueType::Struct { .. } if native_struct_type(ty) => false,
+        ValueType::Struct { .. }
+            if native_aggregates && native_struct_type(ty) =>
+        {
+            false
+        }
+        ValueType::Enum { .. } if native_aggregates && native_enum_type(ty) => false,
         ValueType::Struct { .. }
         | ValueType::StructRef { .. }
         | ValueType::Enum { .. }
@@ -3347,7 +3448,7 @@ fn contains_aggregate(ty: &ValueType) -> bool {
         ValueType::Nullable(t)
         | ValueType::Array { element: t, .. }
         | ValueType::List { element: t }
-        | ValueType::Slice { element: t } => contains_aggregate(t),
+        | ValueType::Slice { element: t } => contains_aggregate(t, native_aggregates),
         _ => false,
     }
 }
@@ -3383,12 +3484,17 @@ fn execute_inner(
                 .collect()
         })
         .collect::<Result<Vec<_>, Diagnostic>>()?;
+    let native_aggregates = dispatcher
+        .as_deref()
+        .is_some_and(|native| native.supports_aggregate_abi());
     let managed = module
         .functions
         .iter()
         .map(|f| {
-            f.registers.iter().any(contains_aggregate)
-                || contains_aggregate(&f.return_type)
+            f.registers
+                .iter()
+                .any(|ty| contains_aggregate(ty, native_aggregates))
+                || contains_aggregate(&f.return_type, native_aggregates)
                 || f.code.iter().any(|i| {
                     matches!(
                         i.op,

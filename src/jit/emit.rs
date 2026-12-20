@@ -239,6 +239,19 @@ fn native_struct(ty: &ValueType) -> bool {
         } if arguments.is_empty() && fields.iter().all(|field| native_element(&field.ty))
     )
 }
+fn native_enum(ty: &ValueType) -> bool {
+    matches!(
+        ty,
+        ValueType::Enum {
+            arguments,
+            variants,
+            ..
+        } if arguments.is_empty()
+            && variants
+                .iter()
+                .all(|variant| variant.payload.iter().all(native_element))
+    )
+}
 fn native_collection(ty: &ValueType) -> bool {
     matches!(ty, ValueType::String)
         || native_list(ty)
@@ -251,6 +264,7 @@ fn native_type(ty: &ValueType) -> bool {
         || native_slice(ty)
         || native_array(ty)
         || native_struct(ty)
+        || native_enum(ty)
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HandleKind {
@@ -259,6 +273,7 @@ enum HandleKind {
     Slice,
     Array,
     Struct,
+    Enum,
 }
 impl HandleKind {
     fn retain(self) -> &'static str {
@@ -268,6 +283,7 @@ impl HandleKind {
             Self::Slice => "yuz_rt_slice_retain",
             Self::Array => "yuz_rt_array_retain",
             Self::Struct => "yuz_rt_struct_retain",
+            Self::Enum => "yuz_rt_enum_retain",
         }
     }
     fn release(self) -> &'static str {
@@ -277,6 +293,7 @@ impl HandleKind {
             Self::Slice => "yuz_rt_slice_release",
             Self::Array => "yuz_rt_array_release",
             Self::Struct => "yuz_rt_struct_release",
+            Self::Enum => "yuz_rt_enum_release",
         }
     }
 }
@@ -287,6 +304,7 @@ fn handle_kind(ty: &ValueType) -> Option<HandleKind> {
         ValueType::Slice { element } if native_element(element) => Some(HandleKind::Slice),
         ValueType::Array { element, .. } if native_element(element) => Some(HandleKind::Array),
         ValueType::Struct { .. } if native_struct(ty) => Some(HandleKind::Struct),
+        ValueType::Enum { .. } if native_enum(ty) => Some(HandleKind::Enum),
         _ => None,
     }
 }
@@ -331,17 +349,22 @@ fn native_candidate(f: &Function) -> bool {
                         | ValueType::Slice { .. }
                         | ValueType::Array { .. }
                         | ValueType::Struct { .. }
+                        | ValueType::Enum { .. }
                 ),
                 Op::Len { base, .. } => native_collection(register(*base)),
                 Op::List { dst, .. } => native_list(register(*dst)),
                 Op::Array { dst, .. } => native_array(register(*dst)),
                 Op::Struct { dst, .. } => native_struct(register(*dst)),
+                Op::Enum { dst, .. } => native_enum(register(*dst)),
+                Op::EnumTag { src, .. } => native_enum(register(*src)),
+                Op::EnumPayload { src, .. } => native_enum(register(*src)),
                 Op::Field { base, .. } => native_struct(register(*base)),
                 Op::StoreField { base, .. } => native_struct(register(*base)),
                 Op::Clone { src, .. } => {
                     native_array(register(*src))
                         || native_list(register(*src))
                         || native_struct(register(*src))
+                        || native_enum(register(*src))
                 }
                 Op::Index { base, .. } => native_collection(register(*base)),
                 Op::StoreIndex { base, .. } => {
@@ -416,6 +439,7 @@ fn native_candidate(f: &Function) -> bool {
                                 | ValueType::Slice { .. }
                                 | ValueType::Array { .. }
                                 | ValueType::Struct { .. }
+                                | ValueType::Enum { .. }
                         ))
                 }
                 _ => false,
@@ -435,9 +459,10 @@ fn ty(ty: &ValueType) -> String {
         ValueType::Slice { element } if native_element(element) => "ptr".into(),
         ValueType::Array { element, .. } if native_element(element) => "ptr".into(),
         ValueType::Struct { .. } if native_struct(ty) => "ptr".into(),
+        ValueType::Enum { .. } if native_enum(ty) => "ptr".into(),
         _ => {
             unreachable!(
-                "only verified scalar/string/list/view/array/struct functions are emitted"
+                "only verified scalar/string/list/view/array/struct/enum functions are emitted"
             )
         }
     }
@@ -875,6 +900,7 @@ impl Kernel<'_> {
         let clone_symbol = match handle_kind(ty) {
             Some(HandleKind::Array) => Some("yuz_rt_array_clone"),
             Some(HandleKind::Struct) => Some("yuz_rt_struct_clone"),
+            Some(HandleKind::Enum) => Some("yuz_rt_enum_clone"),
             _ => None,
         };
         if let Some(symbol) = clone_symbol {
@@ -908,6 +934,19 @@ impl Kernel<'_> {
             .line(format_args!("struct_clone_failed{pc}:"))?;
         self.status(pc, 12)?;
         self.text.line(format_args!("struct_clone_ok{pc}:"))?;
+        Ok(cloned)
+    }
+    fn clone_enum_checked(&mut self, pc: usize, ptr: &str) -> Result<String, Diagnostic> {
+        self.declare("declare ptr @yuz_rt_enum_clone(ptr)");
+        let cloned = self.value(format_args!("call ptr @yuz_rt_enum_clone(ptr {ptr})"))?;
+        let failed = self.value(format_args!("icmp eq ptr {cloned}, null"))?;
+        self.text.line(format_args!(
+            "  br i1 {failed}, label %enum_clone_failed{pc}, label %enum_clone_ok{pc}"
+        ))?;
+        self.text
+            .line(format_args!("enum_clone_failed{pc}:"))?;
+        self.status(pc, 12)?;
+        self.text.line(format_args!("enum_clone_ok{pc}:"))?;
         Ok(cloned)
     }
     fn clone_array_checked(&mut self, pc: usize, ptr: &str) -> Result<String, Diagnostic> {
@@ -1019,6 +1058,47 @@ impl Kernel<'_> {
         let global = self.bytes_global("yuz_struct_desc", &bytes);
         Ok((global, len))
     }
+    fn enum_descriptor(&mut self, ty: &ValueType) -> Result<(String, usize), Diagnostic> {
+        let ValueType::Enum {
+            symbol,
+            name,
+            variants,
+            ..
+        } = ty
+        else {
+            unreachable!("native enum descriptor requires an enum type")
+        };
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&symbol.to_le_bytes());
+        let name_len = u32::try_from(name.len())
+            .map_err(|_| error("enum descriptor name exceeds 4 GiB", Span::default()))?;
+        bytes.extend_from_slice(&name_len.to_le_bytes());
+        bytes.extend_from_slice(name.as_bytes());
+        let variant_count = u32::try_from(variants.len())
+            .map_err(|_| error("enum descriptor has too many variants", Span::default()))?;
+        bytes.extend_from_slice(&variant_count.to_le_bytes());
+        for variant in variants {
+            let variant_name_len = u32::try_from(variant.name.len())
+                .map_err(|_| error("enum variant name exceeds 4 GiB", Span::default()))?;
+            bytes.extend_from_slice(&variant_name_len.to_le_bytes());
+            bytes.extend_from_slice(variant.name.as_bytes());
+            let payload_count = u32::try_from(variant.payload.len())
+                .map_err(|_| error("enum variant has too many payload fields", Span::default()))?;
+            bytes.extend_from_slice(&payload_count.to_le_bytes());
+            for payload in &variant.payload {
+                let kind = list_kind(payload).ok_or_else(|| {
+                    error(
+                        "enum payload type is not a native scalar or string",
+                        Span::default(),
+                    )
+                })?;
+                bytes.extend_from_slice(&(kind as u32).to_le_bytes());
+            }
+        }
+        let len = bytes.len();
+        let global = self.bytes_global("yuz_enum_desc", &bytes);
+        Ok((global, len))
+    }
     fn string_bool_call(&mut self, symbol: &str, a: &str, b: &str) -> Result<String, Diagnostic> {
         self.declare(&format!("declare i32 @{symbol}(ptr, ptr)"));
         let result = self.value(format_args!("call i32 @{symbol}(ptr {a}, ptr {b})"))?;
@@ -1114,6 +1194,9 @@ impl Kernel<'_> {
                 Op::Struct { values, .. } => {
                     scratch_slots = scratch_slots.max(values.len().max(1));
                 }
+                Op::Enum { values, .. } => {
+                    scratch_slots = scratch_slots.max(values.len().max(1));
+                }
                 Op::Index { base, .. }
                     if list_element(&self.f.registers[*base as usize]).is_some()
                         || slice_element(&self.f.registers[*base as usize]).is_some()
@@ -1123,6 +1206,11 @@ impl Kernel<'_> {
                 }
                 Op::Field { base, .. }
                     if native_struct(&self.f.registers[*base as usize]) =>
+                {
+                    scratch_slots = scratch_slots.max(1);
+                }
+                Op::EnumPayload { src, .. }
+                    if native_enum(&self.f.registers[*src as usize]) =>
                 {
                     scratch_slots = scratch_slots.max(1);
                 }
@@ -1160,11 +1248,23 @@ impl Kernel<'_> {
                         "  %struct_values_{pc} = getelementptr i64, ptr %scratch, i64 0"
                     ))?;
                 }
+                Op::Enum { .. } => {
+                    self.text.line(format_args!(
+                        "  %enum_values_{pc} = getelementptr i64, ptr %scratch, i64 0"
+                    ))?;
+                }
                 Op::Field { base, .. }
                     if native_struct(&self.f.registers[*base as usize]) =>
                 {
                     self.text.line(format_args!(
                         "  %struct_field_out_{pc} = getelementptr i64, ptr %scratch, i64 0"
+                    ))?;
+                }
+                Op::EnumPayload { src, .. }
+                    if native_enum(&self.f.registers[*src as usize]) =>
+                {
+                    self.text.line(format_args!(
+                        "  %enum_payload_out_{pc} = getelementptr i64, ptr %scratch, i64 0"
                     ))?;
                 }
                 Op::Index { base, .. }
@@ -1347,6 +1447,9 @@ impl Kernel<'_> {
                 } else if handle_kind(&source) == Some(HandleKind::Struct) {
                     let cloned = self.clone_struct_checked(pc, &value)?;
                     self.assign(*dst, &cloned)?;
+                } else if handle_kind(&source) == Some(HandleKind::Enum) {
+                    let cloned = self.clone_enum_checked(pc, &value)?;
+                    self.assign(*dst, &cloned)?;
                 } else {
                     let value = if handle_kind(&source).is_some() {
                         self.retain(&source, &value)?
@@ -1493,6 +1596,80 @@ impl Kernel<'_> {
                 self.text.line(format_args!("struct_new_ok{pc}:"))?;
                 self.assign(*dst, &created)?;
             }
+            Op::Enum { dst, tag, values } => {
+                let target = self.f.registers[*dst as usize].clone();
+                let ValueType::Enum { variants, .. } = &target else {
+                    unreachable!("eligible Enum destination is an enum")
+                };
+                let payload_types = variants
+                    .get(*tag as usize)
+                    .expect("verified enum tag")
+                    .payload
+                    .clone();
+                for (slot, r) in values.iter().enumerate() {
+                    let payload_ty = payload_types[slot].clone();
+                    let value = self.load(*r)?;
+                    let raw = self.encode(&payload_ty, &value)?;
+                    let pointer = self.value(format_args!(
+                        "getelementptr i64, ptr %enum_values_{pc}, i64 {slot}"
+                    ))?;
+                    self.text
+                        .line(format_args!("  store i64 {raw}, ptr {pointer}, align 8"))?;
+                }
+                let (descriptor, descriptor_len) = self.enum_descriptor(&target)?;
+                let payload_count = values.len();
+                self.declare(
+                    "declare ptr @yuz_rt_enum_new(ptr, i64, i64, ptr, i64)",
+                );
+                let created = self.value(format_args!(
+                    "call ptr @yuz_rt_enum_new(ptr @{descriptor}, i64 {descriptor_len}, i64 {tag}, ptr %enum_values_{pc}, i64 {payload_count})"
+                ))?;
+                let failed = self.value(format_args!("icmp eq ptr {created}, null"))?;
+                self.text.line(format_args!(
+                    "  br i1 {failed}, label %enum_new_failed{pc}, label %enum_new_ok{pc}"
+                ))?;
+                self.text.line(format_args!("enum_new_failed{pc}:"))?;
+                self.status(pc, 12)?;
+                self.text.line(format_args!("enum_new_ok{pc}:"))?;
+                self.assign(*dst, &created)?;
+            }
+            Op::EnumTag { dst, src } => {
+                let source_ty = self.f.registers[*src as usize].clone();
+                debug_assert!(native_enum(&source_ty));
+                let source = self.load(*src)?;
+                self.declare("declare i64 @yuz_rt_enum_tag(ptr)");
+                let tag = self.value(format_args!("call i64 @yuz_rt_enum_tag(ptr {source})"))?;
+                self.assign(*dst, &tag)?;
+            }
+            Op::EnumPayload {
+                dst,
+                src,
+                tag,
+                index,
+            } => {
+                let field_ty = self.f.registers[*dst as usize].clone();
+                let kind = list_kind(&field_ty).expect("supported enum payload kind");
+                let source = self.load(*src)?;
+                self.declare(
+                    "declare i32 @yuz_rt_enum_payload(ptr, i64, i64, ptr, i32)",
+                );
+                let status = self.value(format_args!(
+                    "call i32 @yuz_rt_enum_payload(ptr {source}, i64 {tag}, i64 {index}, ptr %enum_payload_out_{pc}, i32 {kind})"
+                ))?;
+                let failed = self.value(format_args!("icmp ne i32 {status}, 0"))?;
+                self.text.line(format_args!(
+                    "  br i1 {failed}, label %enum_payload_failed{pc}, label %enum_payload_ok{pc}"
+                ))?;
+                self.text
+                    .line(format_args!("enum_payload_failed{pc}:"))?;
+                self.status(pc, 7)?;
+                self.text.line(format_args!("enum_payload_ok{pc}:"))?;
+                let raw = self.value(format_args!(
+                    "load i64, ptr %enum_payload_out_{pc}, align 8"
+                ))?;
+                let value = self.decode(&field_ty, &raw)?;
+                self.assign(*dst, &value)?;
+            }
             Op::Field { dst, base, field } => {
                 let base_ty = self.f.registers[*base as usize].clone();
                 let ValueType::Struct { fields, .. } = &base_ty else {
@@ -1548,6 +1725,8 @@ impl Kernel<'_> {
                     self.clone_array_checked(pc, &source)?
                 } else if native_struct(&source_ty) {
                     self.clone_struct_checked(pc, &source)?
+                } else if native_enum(&source_ty) {
+                    self.clone_enum_checked(pc, &source)?
                 } else {
                     debug_assert!(native_list(&source_ty));
                     self.clone_list_checked(pc, &source)?
@@ -2162,7 +2341,8 @@ impl Kernel<'_> {
             | ValueType::List { .. }
             | ValueType::Slice { .. }
             | ValueType::Array { .. }
-            | ValueType::Struct { .. } => {
+            | ValueType::Struct { .. }
+            | ValueType::Enum { .. } => {
                 self.value(format_args!("ptrtoint ptr {value} to i64"))
             }
             _ => unreachable!(),
@@ -2186,11 +2366,12 @@ impl Kernel<'_> {
             | ValueType::List { .. }
             | ValueType::Slice { .. }
             | ValueType::Array { .. }
-            | ValueType::Struct { .. } => {
+            | ValueType::Struct { .. }
+            | ValueType::Enum { .. } => {
                 self.value(format_args!("inttoptr i64 {raw} to ptr"))
             }
             _ => unreachable!(
-                "only verified scalar/string/list/view/array/struct result types are decoded"
+                "only verified scalar/string/list/view/array/struct/enum result types are decoded"
             ),
         }
     }
@@ -2211,6 +2392,11 @@ impl Kernel<'_> {
                 // Struct values copy by value; a live source cast clones the
                 // struct handle backing.
                 return self.clone_struct_checked(pc, value);
+            }
+            if handle_kind(source) == Some(HandleKind::Enum) {
+                // Enum values copy by value; a live source cast clones the
+                // enum handle backing.
+                return self.clone_enum_checked(pc, value);
             }
             if handle_kind(source).is_some() {
                 // Same-type managed casts copy the handle like Op::Copy:

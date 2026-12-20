@@ -2,10 +2,10 @@ use super::emit::{self, ListElementKind};
 use crate::ast::{Diagnostic, Span};
 use crate::vm::{
     execute::{
-        self, Execution, HeapList, HeapStorage, HeapString, NativeDispatcher, Options, SliceValue,
-        StructValue, Value,
+        self, EnumValue, Execution, HeapList, HeapStorage, HeapString, NativeDispatcher,
+        Options, SliceValue, StructValue, Value,
     },
-    ir::{Function, FunctionId, Module, Op, StructField, ValueType},
+    ir::{EnumVariant, Function, FunctionId, Module, Op, StructField, ValueType},
 };
 use libloading::Library;
 use std::{
@@ -974,6 +974,177 @@ extern "C" fn yuz_rt_struct_set(
     }
     0
 }
+fn owned_enum_result(result: Result<Value, Diagnostic>) -> *mut c_void {
+    match result {
+        Ok(value) => execute::native_enum_into_raw(value)
+            .map(|ptr| ptr as *mut c_void)
+            .unwrap_or(ptr::null_mut()),
+        Err(error) => {
+            execute::set_native_failure(&error);
+            ptr::null_mut()
+        }
+    }
+}
+extern "C" fn yuz_rt_enum_retain(ptr: *const c_void) -> *const c_void {
+    if !ptr.is_null() {
+        unsafe { Rc::increment_strong_count(ptr as *const EnumValue) };
+    }
+    ptr
+}
+extern "C" fn yuz_rt_enum_release(ptr: *const c_void) {
+    if !ptr.is_null() {
+        unsafe { drop(Rc::from_raw(ptr as *const EnumValue)) };
+    }
+}
+fn parse_enum_descriptor(bytes: &[u8]) -> Option<ValueType> {
+    let mut offset = 0usize;
+    let symbol = read_u32(bytes, &mut offset)?;
+    let name_len = usize::try_from(read_u32(bytes, &mut offset)?).ok()?;
+    let name = String::from_utf8(read_bytes(bytes, &mut offset, name_len)?.to_vec()).ok()?;
+    let variant_count = usize::try_from(read_u32(bytes, &mut offset)?).ok()?;
+    let mut variants = Vec::new();
+    variants.try_reserve_exact(variant_count).ok()?;
+    for _ in 0..variant_count {
+        let variant_name_len = usize::try_from(read_u32(bytes, &mut offset)?).ok()?;
+        let variant_name =
+            String::from_utf8(read_bytes(bytes, &mut offset, variant_name_len)?.to_vec()).ok()?;
+        let payload_count = usize::try_from(read_u32(bytes, &mut offset)?).ok()?;
+        let mut payload = Vec::new();
+        payload.try_reserve_exact(payload_count).ok()?;
+        for _ in 0..payload_count {
+            let kind = i32::try_from(read_u32(bytes, &mut offset)?).ok()?;
+            payload.push(descriptor_type(kind)?);
+        }
+        variants.push(EnumVariant {
+            name: variant_name,
+            payload,
+        });
+    }
+    if offset != bytes.len() {
+        return None;
+    }
+    Some(ValueType::Enum {
+        symbol,
+        name,
+        arguments: Vec::new(),
+        variants,
+    })
+}
+extern "C" fn yuz_rt_enum_new(
+    descriptor: *const u8,
+    descriptor_len: i64,
+    tag: i64,
+    slots: *const c_void,
+    payload_count: i64,
+) -> *mut c_void {
+    let Ok(descriptor_len) = usize::try_from(descriptor_len) else {
+        execute::set_native_failure_message("invalid native enum descriptor");
+        return ptr::null_mut();
+    };
+    if descriptor.is_null() || descriptor_len == 0 {
+        execute::set_native_failure_message("invalid native enum descriptor");
+        return ptr::null_mut();
+    }
+    let Ok(tag) = u32::try_from(tag) else {
+        execute::set_native_failure_message("enum tag out of bounds");
+        return ptr::null_mut();
+    };
+    let Ok(payload_count) = usize::try_from(payload_count) else {
+        execute::set_native_failure_message("enum payload count mismatch");
+        return ptr::null_mut();
+    };
+    let bytes = unsafe { std::slice::from_raw_parts(descriptor, descriptor_len) };
+    let Some(ty) = parse_enum_descriptor(bytes) else {
+        execute::set_native_failure_message("invalid native enum descriptor");
+        return ptr::null_mut();
+    };
+    let ValueType::Enum { variants, .. } = &ty else {
+        unreachable!()
+    };
+    let Some(variant) = variants.get(tag as usize) else {
+        execute::set_native_failure_message("enum tag out of bounds");
+        return ptr::null_mut();
+    };
+    if variant.payload.len() != payload_count {
+        execute::set_native_failure_message("enum payload count mismatch");
+        return ptr::null_mut();
+    }
+    let mut values = Vec::new();
+    if values.try_reserve_exact(payload_count).is_err() {
+        execute::set_native_failure_message("enum allocation failed");
+        return ptr::null_mut();
+    }
+    if payload_count > 0 && slots.is_null() {
+        execute::set_native_failure_message("invalid native enum slots");
+        return ptr::null_mut();
+    }
+    let raw = if payload_count > 0 {
+        Some(unsafe { std::slice::from_raw_parts(slots as *const i64, payload_count) })
+    } else {
+        None
+    };
+    for (index, field_ty) in variant.payload.iter().enumerate() {
+        let Some(kind) = emit::list_kind(field_ty) else {
+            return ptr::null_mut();
+        };
+        let bits = raw
+            .and_then(|slots| slots.get(index))
+            .copied()
+            .unwrap_or(0);
+        let Some(value) = decode_list_slot(bits as u64, kind) else {
+            execute::set_native_failure_message("invalid native enum slot");
+            return ptr::null_mut();
+        };
+        values.push(value);
+    }
+    owned_enum_result(execute::native_enum_new(ty, tag, values))
+}
+extern "C" fn yuz_rt_enum_clone(ptr: *const c_void) -> *mut c_void {
+    if ptr.is_null() {
+        return ptr::null_mut();
+    }
+    let value = unsafe { &*(ptr as *const EnumValue) };
+    owned_enum_result(execute::native_enum_clone(value))
+}
+extern "C" fn yuz_rt_enum_tag(ptr: *const c_void) -> i64 {
+    if ptr.is_null() {
+        return -1;
+    }
+    let value = unsafe { &*(ptr as *const EnumValue) };
+    i64::from(execute::native_enum_tag(value))
+}
+extern "C" fn yuz_rt_enum_payload(
+    ptr: *const c_void,
+    tag: i64,
+    index: i64,
+    out_slot: *mut c_void,
+    kind: i32,
+) -> i32 {
+    if ptr.is_null() || out_slot.is_null() || emit::list_kind_spec(kind).is_none() {
+        return 1;
+    }
+    let (Ok(tag), Ok(index)) = (u32::try_from(tag), usize::try_from(index)) else {
+        execute::set_native_failure_message("enum payload tag mismatch");
+        return 1;
+    };
+    let Ok(index) = u32::try_from(index) else {
+        execute::set_native_failure_message("enum payload index out of bounds");
+        return 1;
+    };
+    let value = unsafe { &*(ptr as *const EnumValue) };
+    let payload = match execute::native_enum_payload(value, tag, index) {
+        Ok(payload) => payload,
+        Err(error) => {
+            execute::set_native_failure(&error);
+            return 1;
+        }
+    };
+    let Some(bits) = encode_list_slot(payload, kind) else {
+        return 1;
+    };
+    unsafe { *(out_slot as *mut i64) = bits as i64 };
+    0
+}
 // Status: 0 success, 2 division by zero, 3 invalid Unicode scalar cast,
 // 4 assertion failed, 5 assert_eq failed, 6 terminal trap diagnostic whose
 // message is read from the trap instruction at the reported PC, 7 invalid or
@@ -1397,6 +1568,34 @@ fn register_runtime_symbols(api: &Api, jit: Handle) -> Result<(), Diagnostic> {
             c"yuz_rt_struct_set",
             yuz_rt_struct_set as extern "C" fn(*const c_void, i64, i64, i32) -> i32 as usize as u64,
         ),
+        (
+            c"yuz_rt_enum_retain",
+            yuz_rt_enum_retain as extern "C" fn(*const c_void) -> *const c_void as usize as u64,
+        ),
+        (
+            c"yuz_rt_enum_release",
+            yuz_rt_enum_release as extern "C" fn(*const c_void) as usize as u64,
+        ),
+        (
+            c"yuz_rt_enum_new",
+            yuz_rt_enum_new
+                as extern "C" fn(*const u8, i64, i64, *const c_void, i64) -> *mut c_void
+                as usize as u64,
+        ),
+        (
+            c"yuz_rt_enum_clone",
+            yuz_rt_enum_clone as extern "C" fn(*const c_void) -> *mut c_void as usize as u64,
+        ),
+        (
+            c"yuz_rt_enum_tag",
+            yuz_rt_enum_tag as extern "C" fn(*const c_void) -> i64 as usize as u64,
+        ),
+        (
+            c"yuz_rt_enum_payload",
+            yuz_rt_enum_payload
+                as extern "C" fn(*const c_void, i64, i64, *mut c_void, i32) -> i32
+                as usize as u64,
+        ),
     ];
     let mut pairs = Vec::with_capacity(entries.len());
     for (name, address) in entries {
@@ -1765,6 +1964,7 @@ fn value_matches(value: &Value, ty: &ValueType) -> bool {
         | (Value::Slice(_), ValueType::Slice { .. })
         | (Value::Array(_), ValueType::Array { .. })
         | (Value::Struct(_), ValueType::Struct { .. })
+        | (Value::Enum(_), ValueType::Enum { .. })
         | (Value::Float32(_), ValueType::Float { bits: 32 })
         | (Value::Float64(_), ValueType::Float { bits: 64 }) => true,
         (
@@ -1795,9 +1995,11 @@ fn encode(value: &Value) -> Result<u64, Diagnostic> {
             .ok_or_else(|| error("invalid native array argument"))? as usize as u64,
         Value::Struct(_) => execute::native_struct_ptr(value)
             .ok_or_else(|| error("invalid native struct argument"))? as usize as u64,
+        Value::Enum(_) => execute::native_enum_ptr(value)
+            .ok_or_else(|| error("invalid native enum argument"))? as usize as u64,
         _ => {
             return Err(error(
-                "native arguments must be scalar, string, list, view, array or struct",
+                "native arguments must be scalar, string, list, view, array, struct or enum",
             ));
         }
     })
@@ -1864,9 +2066,16 @@ fn decode(bits: u64, ty: &ValueType) -> Result<Value, Diagnostic> {
             // `%out` transfers exactly one owned strong reference to us.
             execute::native_struct_from_ptr(bits as usize as *const StructValue)
         }
+        ValueType::Enum { .. } => {
+            if bits == 0 {
+                return Err(error("native enum result is null"));
+            }
+            // `%out` transfers exactly one owned strong reference to us.
+            execute::native_enum_from_ptr(bits as usize as *const EnumValue)
+        }
         _ => {
             return Err(error(
-                "native result must be scalar, string, list, view, array or struct",
+                "native result must be scalar, string, list, view, array, struct or enum",
             ));
         }
     })
@@ -1942,6 +2151,9 @@ impl NativeDispatcher for Dispatcher<'_> {
     fn enforces_call_depth(&self) -> bool {
         true
     }
+    fn supports_aggregate_abi(&self) -> bool {
+        true
+    }
 }
 fn is_backward_target(f: &Function, target: u32) -> bool {
     f.code
@@ -1997,7 +2209,9 @@ fn kernel_value(
         }
         7 => {
             let span = f.code.get(out as usize).map(|i| i.span).unwrap_or(f.span);
-            Err(Diagnostic::new("LLVM: index out of bounds", span))
+            let message =
+                execute::take_native_failure().unwrap_or_else(|| "index out of bounds".into());
+            Err(Diagnostic::new(format!("LLVM: {message}"), span))
         }
         8 => {
             let span = f.code.get(out as usize).map(|i| i.span).unwrap_or(f.span);
@@ -2563,6 +2777,9 @@ impl NativeDispatcher for TieredDispatcher<'_> {
         self.call_depth_limit = call_depth_limit;
     }
     fn enforces_call_depth(&self) -> bool {
+        true
+    }
+    fn supports_aggregate_abi(&self) -> bool {
         true
     }
 }

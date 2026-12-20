@@ -180,7 +180,12 @@ fn enum_functions_stay_on_managed_abi_and_never_replay_through_dispatcher() {
     let result = execute::execute_with_native(&module, &Options::default(), &mut witness).unwrap();
     assert_eq!(result.value.as_int(), Some(7));
     assert!(witness.0.is_empty());
-    assert!(yuz::jit::emit(&module).unwrap().functions.is_empty());
+    // The LLVM dispatcher advertises the native aggregate ABI separately;
+    // legacy/trusted custom dispatchers still never receive managed enum calls.
+    assert!(
+        !yuz::jit::emit(&module).unwrap().functions.is_empty(),
+        "native enum functions are emitted for dispatchers that opt into aggregate ABI"
+    );
 }
 
 #[test]
