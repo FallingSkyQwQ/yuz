@@ -151,7 +151,10 @@ fn native_min_max_match_vm_for_integers_and_floats_including_nan_and_infinities(
             "math helper {expected} should be native eligible"
         );
     }
-    assert!(!eligible.contains(&"main"), "main uses VM-only builtins");
+    assert!(
+        eligible.contains(&"main"),
+        "main uses only scalar math and assertions, which are now native eligible"
+    );
     let expected = execute::execute(&m).unwrap();
     let report = native::execute_report(&m, &Default::default()).unwrap();
     assert_eq!(report.execution, expected);
@@ -382,7 +385,10 @@ fn native_is_finite_and_is_nan_match_vm_across_every_numeric_width() {
             "finite/NaN helper {expected} should be native eligible"
         );
     }
-    assert!(!eligible.contains(&"main"), "main uses VM-only builtins");
+    assert!(
+        eligible.contains(&"main"),
+        "main uses only scalar math and assertions, which are now native eligible"
+    );
     let expected = execute::execute(&m).unwrap();
     let report = native::execute_report(&m, &Default::default()).unwrap();
     assert_eq!(report.execution, expected);

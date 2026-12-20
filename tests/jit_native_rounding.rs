@@ -155,7 +155,10 @@ fn native_rounding_builtins_match_vm_for_float64_cases() {
             "rounding helper {expected} should be native eligible"
         );
     }
-    assert!(!eligible.contains(&"main"), "main uses VM-only builtins");
+    assert!(
+        eligible.contains(&"main"),
+        "main uses only scalar math and assertions, which are now native eligible"
+    );
     let expected_execution = execute::execute(&m).unwrap();
     let report = native::execute_report(&m, &Default::default()).unwrap();
     assert_eq!(report.execution, expected_execution);
@@ -280,7 +283,10 @@ fn native_rounding_builtins_match_vm_for_integer_and_float32_inputs() {
             );
         }
     }
-    assert!(!eligible.contains(&"main"), "main uses VM-only builtins");
+    assert!(
+        eligible.contains(&"main"),
+        "main uses only scalar math and assertions, which are now native eligible"
+    );
     let expected_execution = execute::execute(&m).unwrap();
     let report = native::execute_report(&m, &Default::default()).unwrap();
     assert_eq!(report.execution, expected_execution);

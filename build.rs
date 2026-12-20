@@ -161,7 +161,7 @@ fn main() {
     }
     assert_eq!(
         fields.len(),
-        29,
+        33,
         "LLVM binding table changed; review the static SDK ABI"
     );
     generated.push_str(&format!(

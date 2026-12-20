@@ -33,6 +33,60 @@ fn shared_api(path: &Path) -> Result<std::sync::Arc<Api>, Diagnostic> {
     Ok(api)
 }
 static TARGET_INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+// Host runtime wrappers for floating-point math and remainder. The JIT
+// registers these as absolute symbols (@yuz_rt_*) in the main JITDylib so
+// emitted kernels never need dynamic libm symbol lookup.
+extern "C" fn yuz_rt_sin_f64(x: f64) -> f64 {
+    x.sin()
+}
+extern "C" fn yuz_rt_cos_f64(x: f64) -> f64 {
+    x.cos()
+}
+extern "C" fn yuz_rt_tan_f64(x: f64) -> f64 {
+    x.tan()
+}
+extern "C" fn yuz_rt_asin_f64(x: f64) -> f64 {
+    x.asin()
+}
+extern "C" fn yuz_rt_acos_f64(x: f64) -> f64 {
+    x.acos()
+}
+extern "C" fn yuz_rt_atan_f64(x: f64) -> f64 {
+    x.atan()
+}
+extern "C" fn yuz_rt_exp_f64(x: f64) -> f64 {
+    x.exp()
+}
+extern "C" fn yuz_rt_log_f64(x: f64) -> f64 {
+    x.ln()
+}
+extern "C" fn yuz_rt_log10_f64(x: f64) -> f64 {
+    x.log10()
+}
+extern "C" fn yuz_rt_log2_f64(x: f64) -> f64 {
+    x.log2()
+}
+extern "C" fn yuz_rt_sinh_f64(x: f64) -> f64 {
+    x.sinh()
+}
+extern "C" fn yuz_rt_cosh_f64(x: f64) -> f64 {
+    x.cosh()
+}
+extern "C" fn yuz_rt_tanh_f64(x: f64) -> f64 {
+    x.tanh()
+}
+extern "C" fn yuz_rt_pow_f64(x: f64, y: f64) -> f64 {
+    x.powf(y)
+}
+extern "C" fn yuz_rt_atan2_f64(y: f64, x: f64) -> f64 {
+    y.atan2(x)
+}
+extern "C" fn yuz_rt_fmod_f32(a: f32, b: f32) -> f32 {
+    a % b
+}
+extern "C" fn yuz_rt_fmod_f64(a: f64, b: f64) -> f64 {
+    a % b
+}
 // Status: 0 success, 2 division by zero, 3 invalid Unicode scalar cast,
 // 4 assertion failed, 5 assert_eq failed, 6 terminal trap diagnostic whose
 // message is read from the trap instruction at the reported PC. On nonzero
@@ -73,6 +127,10 @@ api! {
     layout:unsafe extern "C" fn(Handle)->*const c_char=b"LLVMOrcLLJITGetDataLayoutStr\0",
     add:unsafe extern "C" fn(Handle,Handle,Handle)->Handle=b"LLVMOrcLLJITAddLLVMIRModule\0",
     lookup:unsafe extern "C" fn(Handle,*mut u64,*const c_char)->Handle=b"LLVMOrcLLJITLookup\0",
+    mangle_and_intern:unsafe extern "C" fn(Handle,*const c_char)->Handle=b"LLVMOrcLLJITMangleAndIntern\0",
+    define:unsafe extern "C" fn(Handle,Handle)->Handle=b"LLVMOrcJITDylibDefine\0",
+    absolute_symbols:unsafe extern "C" fn(*const OrcSymbolMapPair,usize)->Handle=b"LLVMOrcAbsoluteSymbols\0",
+    dispose_materialization_unit:unsafe extern "C" fn(Handle)=b"LLVMOrcDisposeMaterializationUnit\0",
     context:unsafe extern "C" fn()->Handle=b"LLVMContextCreate\0",
     dispose_context:unsafe extern "C" fn(Handle)=b"LLVMContextDispose\0",
     thread_context:unsafe extern "C" fn(Handle)->Handle=b"LLVMOrcCreateNewThreadSafeContextFromLLVMContext\0",
@@ -95,6 +153,132 @@ api! {
 include!(concat!(env!("OUT_DIR"), "/llvm-static.rs"));
 fn is_linked(path: &Path) -> bool {
     cfg!(feature = "llvm-static") && path == Path::new("<linked-llvm>")
+}
+// C ABI layouts mirrored from llvm-c/Orc.h for LLVM 23.1.8.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct JitSymbolFlags {
+    generic: u8,
+    target: u8,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct JitEvaluatedSymbol {
+    address: u64,
+    flags: JitSymbolFlags,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct OrcSymbolMapPair {
+    name: Handle,
+    symbol: JitEvaluatedSymbol,
+}
+const _: [(); 24] = [(); std::mem::size_of::<OrcSymbolMapPair>()];
+const _: [(); 16] = [(); std::mem::size_of::<JitEvaluatedSymbol>()];
+fn register_runtime_symbols(api: &Api, jit: Handle) -> Result<(), Diagnostic> {
+    const EXPORTED_CALLABLE: u8 = 1 | 4;
+    let entries: [(&CStr, u64); 17] = [
+        (
+            c"yuz_rt_sin_f64",
+            yuz_rt_sin_f64 as extern "C" fn(f64) -> f64 as usize as u64,
+        ),
+        (
+            c"yuz_rt_cos_f64",
+            yuz_rt_cos_f64 as extern "C" fn(f64) -> f64 as usize as u64,
+        ),
+        (
+            c"yuz_rt_tan_f64",
+            yuz_rt_tan_f64 as extern "C" fn(f64) -> f64 as usize as u64,
+        ),
+        (
+            c"yuz_rt_asin_f64",
+            yuz_rt_asin_f64 as extern "C" fn(f64) -> f64 as usize as u64,
+        ),
+        (
+            c"yuz_rt_acos_f64",
+            yuz_rt_acos_f64 as extern "C" fn(f64) -> f64 as usize as u64,
+        ),
+        (
+            c"yuz_rt_atan_f64",
+            yuz_rt_atan_f64 as extern "C" fn(f64) -> f64 as usize as u64,
+        ),
+        (
+            c"yuz_rt_exp_f64",
+            yuz_rt_exp_f64 as extern "C" fn(f64) -> f64 as usize as u64,
+        ),
+        (
+            c"yuz_rt_log_f64",
+            yuz_rt_log_f64 as extern "C" fn(f64) -> f64 as usize as u64,
+        ),
+        (
+            c"yuz_rt_log10_f64",
+            yuz_rt_log10_f64 as extern "C" fn(f64) -> f64 as usize as u64,
+        ),
+        (
+            c"yuz_rt_log2_f64",
+            yuz_rt_log2_f64 as extern "C" fn(f64) -> f64 as usize as u64,
+        ),
+        (
+            c"yuz_rt_sinh_f64",
+            yuz_rt_sinh_f64 as extern "C" fn(f64) -> f64 as usize as u64,
+        ),
+        (
+            c"yuz_rt_cosh_f64",
+            yuz_rt_cosh_f64 as extern "C" fn(f64) -> f64 as usize as u64,
+        ),
+        (
+            c"yuz_rt_tanh_f64",
+            yuz_rt_tanh_f64 as extern "C" fn(f64) -> f64 as usize as u64,
+        ),
+        (
+            c"yuz_rt_pow_f64",
+            yuz_rt_pow_f64 as extern "C" fn(f64, f64) -> f64 as usize as u64,
+        ),
+        (
+            c"yuz_rt_atan2_f64",
+            yuz_rt_atan2_f64 as extern "C" fn(f64, f64) -> f64 as usize as u64,
+        ),
+        (
+            c"yuz_rt_fmod_f32",
+            yuz_rt_fmod_f32 as extern "C" fn(f32, f32) -> f32 as usize as u64,
+        ),
+        (
+            c"yuz_rt_fmod_f64",
+            yuz_rt_fmod_f64 as extern "C" fn(f64, f64) -> f64 as usize as u64,
+        ),
+    ];
+    let mut pairs = Vec::with_capacity(entries.len());
+    for (name, address) in entries {
+        let interned = unsafe { (api.mangle_and_intern)(jit, name.as_ptr()) };
+        if interned.is_null() {
+            return Err(error("failed to intern runtime symbol"));
+        }
+        pairs.push(OrcSymbolMapPair {
+            name: interned,
+            symbol: JitEvaluatedSymbol {
+                address,
+                flags: JitSymbolFlags {
+                    generic: EXPORTED_CALLABLE,
+                    target: 0,
+                },
+            },
+        });
+    }
+    // AbsoluteSymbols consumes the interned Name references in each pair; the
+    // Vec itself remains caller-owned and is dropped after the call.
+    let unit = unsafe { (api.absolute_symbols)(pairs.as_ptr(), pairs.len()) };
+    if unit.is_null() {
+        return Err(error(
+            "failed to create absolute runtime symbol materialization unit",
+        ));
+    }
+    let result = unsafe { (api.define)((api.dylib)(jit), unit) };
+    if let Err(diagnostic) = api.check(result) {
+        // Define takes ownership only on success; destroy the unit on failure.
+        unsafe { (api.dispose_materialization_unit)(unit) };
+        return Err(diagnostic);
+    }
+    Ok(())
 }
 struct IrOwner<'a> {
     api: &'a Api,
@@ -185,6 +369,7 @@ impl<'m> Dispatcher<'m> {
             arguments: Vec::new(),
             native_calls: 0,
         };
+        register_runtime_symbols(&dispatcher.api, jit)?;
         {
             let api = &dispatcher.api;
             let mut owner = IrOwner {

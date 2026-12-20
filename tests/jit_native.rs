@@ -24,7 +24,10 @@ fn llvm_runs_native_scalar_kernels_with_vm_semantics() {
     );
     let vm = execute::execute(&m).unwrap();
     let jit = native::execute_report(&m, &Options::default()).unwrap();
-    assert_eq!(jit.native_calls, 1);
+    assert_eq!(
+        jit.native_calls, 2,
+        "float remainder is native now, so VM main dispatches both helpers"
+    );
     assert_eq!(jit.execution, vm);
     let m = module("func main() float32{return float32(uint64(-1));}");
     let vm = execute::execute(&m).unwrap();

@@ -296,7 +296,7 @@ fn checker_rejects_wrong_arity_types_ref_and_type_arguments() {
 }
 
 #[test]
-fn pure_scalar_builtins_are_eligible_while_string_and_transcendental_stay_vm() {
+fn all_scalar_math_helpers_are_eligible_while_string_stays_vm() {
     let module = both(
         r#"
         func oldNative(v float64) float64{return std.math.sqrt(std.math.abs(v));}
@@ -305,8 +305,12 @@ fn pure_scalar_builtins_are_eligible_while_string_and_transcendental_stay_vm() {
         func finiteVm(v float64) bool{return std.math.isFinite(v);}
         func nanVm(v float64) bool{return std.math.isNaN(v);}
         func floorVm(v float64) float64{return std.math.floor(v);}
+        func sinVm(v float64) float64{return std.math.sin(v);}
+        func powVm(a float64,b float64) float64{return std.math.pow(a,b);}
+        func atan2Vm(a float32,b int8) float64{return std.math.atan2(a,b);}
+        func remVm(a float64,b float64) float64{return a%b;}
         func stringVm(s string) string{return std.string.toUpper(s);}
-        func main(){assert_eq(oldNative(-4.0),2.0);assert_eq(floorVm(1.5),1.0);assert_eq(minVm(uint64(2),uint64(3)),uint64(2));assert_eq(maxVm32(float32(1),float32(2)),float32(2));assert(finiteVm(1.0));assert(nanVm(std.math.log(-1)));assert_eq(stringVm("猫ß"),"猫SS");}
+        func main(){assert_eq(oldNative(-4.0),2.0);assert_eq(floorVm(1.5),1.0);assert_eq(minVm(uint64(2),uint64(3)),uint64(2));assert_eq(maxVm32(float32(1),float32(2)),float32(2));assert(finiteVm(1.0));assert(nanVm(std.math.log(-1)));assert_eq(sinVm(0.0),0.0);assert_eq(powVm(2.0,3.0),8.0);assert_eq(atan2Vm(float32(0),int8(0)),0.0);assert_eq(remVm(7.5,3.0),1.5);assert_eq(stringVm("猫ß"),"猫SS");}
     "#,
     );
     let eligible = yuz::jit::emit::eligible_functions(&module).unwrap();
@@ -314,7 +318,7 @@ fn pure_scalar_builtins_are_eligible_while_string_and_transcendental_stay_vm() {
         .iter()
         .map(|id| module.functions[*id as usize].name.as_str())
         .collect();
-    assert_eq!(eligible.len(), 6);
+    assert_eq!(eligible.len(), 10);
     for expected in [
         "oldNative",
         "minVm",
@@ -322,6 +326,10 @@ fn pure_scalar_builtins_are_eligible_while_string_and_transcendental_stay_vm() {
         "finiteVm",
         "nanVm",
         "floorVm",
+        "sinVm",
+        "powVm",
+        "atan2Vm",
+        "remVm",
     ] {
         assert!(
             names.contains(&expected),
@@ -331,7 +339,7 @@ fn pure_scalar_builtins_are_eligible_while_string_and_transcendental_stay_vm() {
     for ineligible in ["stringVm"] {
         assert!(
             !names.contains(&ineligible),
-            "unsupported builtin helper {ineligible} must stay VM-executed"
+            "string helper {ineligible} must stay VM-executed"
         );
     }
     assert_eq!(yuz::jit::emit::emit(&module).unwrap().functions, eligible);

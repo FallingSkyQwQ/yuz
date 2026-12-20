@@ -1,14 +1,17 @@
 //! Verified, bounded LLVM text for scalar bytecode kernels.
 //! Eligible scalar functions may make direct native calls to other eligible
 //! scalar functions in an acyclic call graph. Native scalar builtins are Abs,
-//! Sqrt, Min, Max, IsFinite, IsNaN, Assert, AssertEq and the rounding family
-//! Floor, Ceil, Round and Trunc; none require external libm symbols. Trap
-//! emits terminal status 6 without embedding its message in IR: the caller
-//! reads the diagnostic from the trap instruction at the reported PC, so
-//! direct native calls to trap-containing functions are declined. Print,
-//! Println, heap, managed, unsupported and effectful operations stay
-//! VM-executed. No execution, loader, dispatcher fallback, target selection or
-//! LLVM binding.
+//! Sqrt, Min, Max, IsFinite, IsNaN, Assert, AssertEq, the rounding family
+//! Floor, Ceil, Round and Trunc, and the math builtins Pow, Sin, Cos, Tan,
+//! Asin, Acos, Atan, Atan2, Exp, Log, Log10, Log2, Sinh, Cosh and Tanh.
+//! Transcendental math and float remainder call host runtime wrapper symbols
+//! (`@yuz_rt_*`) registered as absolute symbols in the JITDylib; no direct
+//! dynamic libm lookup occurs. Trap emits terminal status 6 without embedding
+//! its message in IR: the caller reads the diagnostic from the trap
+//! instruction at the reported PC, so direct native calls to trap-containing
+//! functions are declined. Print, Println, heap, managed, unsupported and
+//! effectful operations stay VM-executed. No execution, loader, dispatcher
+//! fallback, target selection or LLVM binding.
 use crate::{
     ast::{BinaryOp, Diagnostic, Span, UnaryOp},
     vm::{ir::*, verify},
@@ -69,19 +72,6 @@ fn scalar_candidate(f: &Function) -> bool {
         && f.params.iter().all(|p| scalar(&p.ty))
         && f.registers.iter().all(scalar)
         && f.code.iter().all(|i| {
-            // Floating remainder may lower to external fmod/fmodf. Until the
-            // loader resolves libm symbols, decline the entire function (even
-            // if the remainder is unreachable) rather than inventing semantics.
-            if let Op::Binary {
-                op: BinaryOp::Rem,
-                left,
-                ..
-            } = i.op
-            {
-                if matches!(f.registers[left as usize], ValueType::Float { .. }) {
-                    return false;
-                }
-            }
             matches!(
                 i.op,
                 Op::Drop { .. }
@@ -107,7 +97,22 @@ fn scalar_candidate(f: &Function) -> bool {
                             | Builtin::Floor
                             | Builtin::Ceil
                             | Builtin::Round
-                            | Builtin::Trunc,
+                            | Builtin::Trunc
+                            | Builtin::Pow
+                            | Builtin::Sin
+                            | Builtin::Cos
+                            | Builtin::Tan
+                            | Builtin::Asin
+                            | Builtin::Acos
+                            | Builtin::Atan
+                            | Builtin::Atan2
+                            | Builtin::Exp
+                            | Builtin::Log
+                            | Builtin::Log10
+                            | Builtin::Log2
+                            | Builtin::Sinh
+                            | Builtin::Cosh
+                            | Builtin::Tanh,
                         ..
                     }
             )
@@ -132,9 +137,12 @@ fn ty(ty: &ValueType) -> String {
 /// non-scalar/unsupported targets and direct/indirect recursion decline the
 /// whole calling chain, keeping VM call-depth/stack safety intact. Supported
 /// native scalar builtins are Abs, Sqrt, Min, Max, IsFinite, IsNaN, Assert,
-/// AssertEq, Floor, Ceil, Round and Trunc; other builtins (including
-/// Print/Println, transcendental and string operations) stay VM-executed.
-/// Trap instructions are emitted as terminal status 6. A function that
+/// AssertEq, Floor, Ceil, Round, Trunc, Pow, Sin, Cos, Tan, Asin, Acos, Atan,
+/// Atan2, Exp, Log, Log10, Log2, Sinh, Cosh and Tanh; other builtins
+/// (Print/Println and string operations) stay VM-executed. Float remainder and
+/// transcendental math call host runtime wrappers registered as absolute
+/// symbols in the JITDylib. Trap instructions are emitted as terminal status 6.
+/// A function that
 /// directly calls a trap-containing function is declined so the dispatcher can
 /// map status 6 back to the trap instruction's own PC and message; that also
 /// declines every transitive caller of a trap-containing function. A
@@ -581,6 +589,59 @@ impl Kernel<'_> {
                         let value = self.cast(pc, &source, &ValueType::float(), &value)?;
                         self.rounding(*builtin, &value)?
                     }
+                    Builtin::Pow | Builtin::Atan2 => {
+                        let a = self.load(args[0])?;
+                        let a_source = self.f.registers[args[0] as usize].clone();
+                        let a = self.cast(pc, &a_source, &ValueType::float(), &a)?;
+                        let b = self.load(args[1])?;
+                        let b_source = self.f.registers[args[1] as usize].clone();
+                        let b = self.cast(pc, &b_source, &ValueType::float(), &b)?;
+                        let symbol = if *builtin == Builtin::Pow {
+                            "yuz_rt_pow_f64"
+                        } else {
+                            "yuz_rt_atan2_f64"
+                        };
+                        self.intrinsics
+                            .insert(format!("declare double @{symbol}(double, double)"));
+                        self.value(format_args!(
+                            "call double @{symbol}(double {a}, double {b})"
+                        ))?
+                    }
+                    Builtin::Sin
+                    | Builtin::Cos
+                    | Builtin::Tan
+                    | Builtin::Asin
+                    | Builtin::Acos
+                    | Builtin::Atan
+                    | Builtin::Exp
+                    | Builtin::Log
+                    | Builtin::Log10
+                    | Builtin::Log2
+                    | Builtin::Sinh
+                    | Builtin::Cosh
+                    | Builtin::Tanh => {
+                        let value = self.load(args[0])?;
+                        let value = self.cast(pc, &source, &ValueType::float(), &value)?;
+                        let symbol = match builtin {
+                            Builtin::Sin => "yuz_rt_sin_f64",
+                            Builtin::Cos => "yuz_rt_cos_f64",
+                            Builtin::Tan => "yuz_rt_tan_f64",
+                            Builtin::Asin => "yuz_rt_asin_f64",
+                            Builtin::Acos => "yuz_rt_acos_f64",
+                            Builtin::Atan => "yuz_rt_atan_f64",
+                            Builtin::Exp => "yuz_rt_exp_f64",
+                            Builtin::Log => "yuz_rt_log_f64",
+                            Builtin::Log10 => "yuz_rt_log10_f64",
+                            Builtin::Log2 => "yuz_rt_log2_f64",
+                            Builtin::Sinh => "yuz_rt_sinh_f64",
+                            Builtin::Cosh => "yuz_rt_cosh_f64",
+                            Builtin::Tanh => "yuz_rt_tanh_f64",
+                            _ => unreachable!(),
+                        };
+                        self.intrinsics
+                            .insert(format!("declare double @{symbol}(double)"));
+                        self.value(format_args!("call double @{symbol}(double {value})"))?
+                    }
                     Builtin::IsNaN => match &source {
                         ValueType::Int { .. } => "0".into(),
                         ValueType::Float { .. } => {
@@ -940,9 +1001,17 @@ impl Kernel<'_> {
             self.status(pc, 2)?;
             self.text.line(format_args!("math{pc}:"))?;
             if float {
-                // Float Rem stays ineligible until libm symbols are registered.
-                debug_assert_eq!(op, B::Div);
-                return self.value(format_args!("fdiv {t} {a}, {b}"));
+                if op == B::Div {
+                    return self.value(format_args!("fdiv {t} {a}, {b}"));
+                }
+                let symbol = match source {
+                    ValueType::Float { bits: 32 } => "yuz_rt_fmod_f32",
+                    ValueType::Float { bits: 64 } => "yuz_rt_fmod_f64",
+                    _ => unreachable!(),
+                };
+                self.intrinsics
+                    .insert(format!("declare {t} @{symbol}({t}, {t})"));
+                return self.value(format_args!("call {t} @{symbol}({t} {a}, {t} {b})"));
             }
             let b = if let ValueType::Int { bits, signed: true } = source {
                 let min = 1u64 << (*bits - 1);

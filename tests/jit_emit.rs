@@ -585,16 +585,36 @@ fn eligibility_never_emits_heap_calls_or_effects_and_limits_text_after_verifying
     let mut m = module(functions);
     let emission = emitter::emit(&m).unwrap();
     // Functions 1 and 6 only call the eligible scalar unit function; function 4
-    // is a scalar assert, while the heap/print/array/float-rem functions all
-    // stay VM-side.
-    assert_eq!(emission.functions, vec![0, 1, 4, 6]);
-    assert_eq!(emission.ir.matches("define i32").count(), 4);
+    // is a scalar assert, and the float remainder functions now lower through
+    // host runtime wrappers, while the heap/print/array functions stay VM-side.
+    assert_eq!(emission.functions, vec![0, 1, 4, 6, 7, 8, 9, 10]);
+    assert_eq!(emission.ir.matches("define i32").count(), 8);
     assert!(!emission.ir.contains("heap") && !emission.ir.contains("untrusted"));
     assert_eq!(emission.ir.matches("call i32 @yuz_kernel_0(").count(), 2);
     assert!(
-        !emission.ir.contains("frem ") && !emission.ir.contains("fmod"),
-        "float remainder functions must be left for dispatcher VM fallback"
+        !emission.ir.contains("frem "),
+        "float remainder must call host runtime wrappers instead of LLVM frem"
     );
+    assert_eq!(
+        emission
+            .ir
+            .matches("call float @yuz_rt_fmod_f32(float ")
+            .count(),
+        2
+    );
+    assert_eq!(
+        emission
+            .ir
+            .matches("call double @yuz_rt_fmod_f64(double ")
+            .count(),
+        2
+    );
+    for declaration in [
+        "declare float @yuz_rt_fmod_f32(float, float)",
+        "declare double @yuz_rt_fmod_f64(double, double)",
+    ] {
+        assert_eq!(emission.ir.matches(declaration).count(), 1, "{declaration}");
+    }
     m.functions[2].code[0].op = Op::Drop { src: u32::MAX };
     let diagnostic = emitter::emit(&m).unwrap_err();
     assert!(
@@ -1524,7 +1544,7 @@ fn is_finite_and_is_nan_native_builtins_emit_constant_integer_and_pure_float_ir(
 }
 
 #[test]
-fn min_max_finite_and_floor_are_native_eligible_while_string_and_transcendental_stay_vm() {
+fn min_max_finite_and_math_builtins_are_native_eligible_while_string_stays_vm() {
     let i64ty = int(64, true);
     let u32ty = int(32, false);
     let i8ty = int(8, true);
@@ -1628,14 +1648,281 @@ fn min_max_finite_and_floor_are_native_eligible_while_string_and_transcendental_
     ));
     let m = module(functions);
     let ids = emitter::eligible_functions(&m).unwrap();
-    assert_eq!(ids, vec![0, 1, 2, 3, 4, 5]);
+    assert_eq!(ids, vec![0, 1, 2, 3, 4, 5, 6, 7]);
     let emission = emitter::emit(&m).unwrap();
     assert_eq!(emission.functions, ids);
-    assert_eq!(emission.ir.matches("define i32 @yuz_kernel_").count(), 6);
-    for id in 6..9 {
+    assert_eq!(emission.ir.matches("define i32 @yuz_kernel_").count(), 8);
+    assert!(
+        emission
+            .ir
+            .contains("declare double @yuz_rt_sin_f64(double)")
+    );
+    assert!(
+        emission
+            .ir
+            .contains("declare double @yuz_rt_pow_f64(double, double)")
+    );
+    assert!(kernel(&emission.ir, 6).contains("call double @yuz_rt_sin_f64(double "));
+    assert!(kernel(&emission.ir, 7).contains("call double @yuz_rt_pow_f64(double "));
+    for id in 8..9 {
         assert!(
             !emission.ir.contains(&format!("@yuz_kernel_{id}(")),
             "unsupported builtin function {id} must stay VM-executed"
+        );
+    }
+}
+
+#[test]
+fn transcendental_math_and_float_remainder_emit_host_wrapper_calls_and_stay_eligible() {
+    let f32ty = ValueType::Float { bits: 32 };
+    let f64ty = ValueType::float();
+    let mut functions = vec![unit_function()];
+    let unary = [
+        (Builtin::Sin, "yuz_rt_sin_f64"),
+        (Builtin::Cos, "yuz_rt_cos_f64"),
+        (Builtin::Tan, "yuz_rt_tan_f64"),
+        (Builtin::Asin, "yuz_rt_asin_f64"),
+        (Builtin::Acos, "yuz_rt_acos_f64"),
+        (Builtin::Atan, "yuz_rt_atan_f64"),
+        (Builtin::Exp, "yuz_rt_exp_f64"),
+        (Builtin::Log, "yuz_rt_log_f64"),
+        (Builtin::Log10, "yuz_rt_log10_f64"),
+        (Builtin::Log2, "yuz_rt_log2_f64"),
+        (Builtin::Sinh, "yuz_rt_sinh_f64"),
+        (Builtin::Cosh, "yuz_rt_cosh_f64"),
+        (Builtin::Tanh, "yuz_rt_tanh_f64"),
+    ];
+    let binary = [
+        (Builtin::Pow, "yuz_rt_pow_f64"),
+        (Builtin::Atan2, "yuz_rt_atan2_f64"),
+    ];
+    let unary_start = functions.len() as u32;
+    for (builtin, _) in unary {
+        functions.push(function(
+            vec![f64ty.clone()],
+            vec![f64ty.clone(), f64ty.clone()],
+            f64ty.clone(),
+            vec![
+                Op::Builtin {
+                    dst: 1,
+                    builtin,
+                    args: vec![0],
+                },
+                Op::Return { src: 1 },
+            ],
+        ));
+    }
+    let binary_start = functions.len() as u32;
+    for (builtin, _) in binary {
+        functions.push(function(
+            vec![f64ty.clone(), f64ty.clone()],
+            vec![f64ty.clone(), f64ty.clone(), f64ty.clone()],
+            f64ty.clone(),
+            vec![
+                Op::Builtin {
+                    dst: 2,
+                    builtin,
+                    args: vec![0, 1],
+                },
+                Op::Return { src: 2 },
+            ],
+        ));
+    }
+    let mixed_start = functions.len() as u32;
+    functions.push(function(
+        vec![int(8, true)],
+        vec![int(8, true), f64ty.clone()],
+        f64ty.clone(),
+        vec![
+            Op::Builtin {
+                dst: 1,
+                builtin: Builtin::Sin,
+                args: vec![0],
+            },
+            Op::Return { src: 1 },
+        ],
+    ));
+    functions.push(function(
+        vec![f32ty.clone()],
+        vec![f32ty.clone(), f64ty.clone()],
+        f64ty.clone(),
+        vec![
+            Op::Builtin {
+                dst: 1,
+                builtin: Builtin::Cos,
+                args: vec![0],
+            },
+            Op::Return { src: 1 },
+        ],
+    ));
+    functions.push(function(
+        vec![int(16, false), f32ty.clone()],
+        vec![int(16, false), f32ty.clone(), f64ty.clone()],
+        f64ty.clone(),
+        vec![
+            Op::Builtin {
+                dst: 2,
+                builtin: Builtin::Pow,
+                args: vec![0, 1],
+            },
+            Op::Return { src: 2 },
+        ],
+    ));
+    functions.push(function(
+        vec![int(64, true), int(8, false)],
+        vec![int(64, true), int(8, false), f64ty.clone()],
+        f64ty.clone(),
+        vec![
+            Op::Builtin {
+                dst: 2,
+                builtin: Builtin::Atan2,
+                args: vec![0, 1],
+            },
+            Op::Return { src: 2 },
+        ],
+    ));
+    let rem_start = functions.len() as u32;
+    for ty in [f32ty, f64ty] {
+        functions.push(function(
+            vec![ty.clone(), ty.clone()],
+            vec![ty.clone(), ty.clone(), ty.clone()],
+            ty,
+            vec![
+                Op::Binary {
+                    dst: 2,
+                    op: B::Rem,
+                    left: 0,
+                    right: 1,
+                },
+                Op::Return { src: 2 },
+            ],
+        ));
+    }
+    functions.push(function(
+        vec![ValueType::String],
+        vec![ValueType::String, ValueType::String],
+        ValueType::String,
+        vec![
+            Op::Builtin {
+                dst: 1,
+                builtin: Builtin::ToUpper,
+                args: vec![0],
+            },
+            Op::Return { src: 1 },
+        ],
+    ));
+    functions.push(function(
+        vec![],
+        vec![ValueType::Unit],
+        ValueType::Unit,
+        vec![
+            Op::Constant {
+                dst: 0,
+                value: Constant::Unit,
+            },
+            Op::Builtin {
+                dst: 0,
+                builtin: Builtin::Println,
+                args: vec![0],
+            },
+            Op::Return { src: 0 },
+        ],
+    ));
+    let m = module(functions);
+    let emission = emitter::emit(&m).unwrap();
+    let expected: Vec<FunctionId> = (0..22u32).collect();
+    assert_eq!(emitter::eligible_functions(&m).unwrap(), expected);
+    assert_eq!(emission.functions, expected);
+    assert_eq!(emission.ir.matches("define i32 @yuz_kernel_").count(), 22);
+    assert_eq!(emission.ir.matches("declare ").count(), 17);
+    for (_, symbol) in unary {
+        let declaration = format!("declare double @{symbol}(double)");
+        assert_eq!(
+            emission.ir.matches(&declaration).count(),
+            1,
+            "missing or duplicate {declaration}"
+        );
+    }
+    for (_, symbol) in binary {
+        let declaration = format!("declare double @{symbol}(double, double)");
+        assert_eq!(
+            emission.ir.matches(&declaration).count(),
+            1,
+            "missing or duplicate {declaration}"
+        );
+    }
+    for declaration in [
+        "declare float @yuz_rt_fmod_f32(float, float)",
+        "declare double @yuz_rt_fmod_f64(double, double)",
+    ] {
+        assert_eq!(
+            emission.ir.matches(declaration).count(),
+            1,
+            "missing or duplicate {declaration}"
+        );
+    }
+    for (offset, (_, symbol)) in unary.iter().enumerate() {
+        let body = kernel(&emission.ir, unary_start as usize + offset);
+        assert!(
+            body.contains(&format!("call double @{symbol}(double ")),
+            "unary builtin must call {symbol}"
+        );
+    }
+    for (offset, (_, symbol)) in binary.iter().enumerate() {
+        let body = kernel(&emission.ir, binary_start as usize + offset);
+        assert!(
+            body.contains(&format!("call double @{symbol}(double ")),
+            "binary builtin must call {symbol}"
+        );
+    }
+    let mixed = kernel(&emission.ir, mixed_start as usize);
+    assert!(mixed.contains("sitofp i8 ") && mixed.contains(" to double"));
+    assert!(mixed.contains("call double @yuz_rt_sin_f64(double "));
+    let mixed32 = kernel(&emission.ir, mixed_start as usize + 1);
+    assert!(mixed32.contains("fpext float ") && mixed32.contains(" to double"));
+    assert!(mixed32.contains("call double @yuz_rt_cos_f64(double "));
+    let mixed_pow = kernel(&emission.ir, mixed_start as usize + 2);
+    assert!(mixed_pow.contains("uitofp i16 ") && mixed_pow.contains("fpext float "));
+    assert!(mixed_pow.contains("call double @yuz_rt_pow_f64(double "));
+    let mixed_atan2 = kernel(&emission.ir, mixed_start as usize + 3);
+    assert!(mixed_atan2.contains("sitofp i64 ") && mixed_atan2.contains("uitofp i8 "));
+    assert!(mixed_atan2.contains("call double @yuz_rt_atan2_f64(double "));
+
+    let rem32 = kernel(&emission.ir, rem_start as usize);
+    assert!(rem32.contains("fcmp oeq float "));
+    assert!(rem32.contains(", 0.000000e+00"));
+    assert!(rem32.contains("error0:\n  store i64 0, ptr %out, align 8\n  ret i32 2"));
+    assert!(
+        rem32.contains("call float @yuz_rt_fmod_f32(float "),
+        "f32 remainder must call the f32 wrapper"
+    );
+    assert!(
+        rem32.find("math0:").unwrap() < rem32.find("call float @yuz_rt_fmod_f32").unwrap(),
+        "remainder call follows the zero-divisor branch"
+    );
+    assert!(
+        !rem32.contains("double") && !rem32.contains("fpext") && !rem32.contains("frem "),
+        "f32 remainder must not promote to f64 or use LLVM frem"
+    );
+    let rem64 = kernel(&emission.ir, rem_start as usize + 1);
+    assert!(rem64.contains("fcmp oeq double "));
+    assert!(rem64.contains(", 0.000000e+00"));
+    assert!(rem64.contains("error0:\n  store i64 0, ptr %out, align 8\n  ret i32 2"));
+    assert!(
+        rem64.contains("call double @yuz_rt_fmod_f64(double "),
+        "f64 remainder must call the f64 wrapper"
+    );
+    assert!(rem64.find("math0:").unwrap() < rem64.find("call double @yuz_rt_fmod_f64").unwrap());
+    for forbidden in ["frem ", " fast ", "libm", "fmod("] {
+        assert!(
+            !emission.ir.contains(forbidden),
+            "unexpected {forbidden} in math/remainder IR"
+        );
+    }
+    for id in [22, 23] {
+        assert!(
+            !emission.ir.contains(&format!("@yuz_kernel_{id}(")),
+            "string/print function {id} must stay VM-executed"
         );
     }
 }
