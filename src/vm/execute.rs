@@ -797,6 +797,15 @@ fn coerce_interface_value(
             }
             budget.copy(value, span)
         }
+        (ValueType::Struct { .. }, ValueType::Error) => {
+            if matches!(value, Value::Place(_) | Value::Null) {
+                return Err(error("Error coercion requires a concrete value", span));
+            }
+            if value_concrete_type(value) != Some(source) {
+                return Err(error("Error coercion source layout mismatch", span));
+            }
+            budget.copy(value, span)
+        }
         _ => Err(error("invalid interface coercion", span)),
     }
 }
@@ -1606,12 +1615,15 @@ enum Control {
 enum FrameReturn {
     Entry,
     Register(Register),
+    ErrorMessage { dst: Register, span: Span },
+    UncaughtError { span: Span },
     HostCallback,
 }
 enum UnwindOutcome {
     Continue,
     Finished(Execution),
     HostCallback(Value),
+    UncaughtCustom(Value, Span),
 }
 fn reserve_control(
     frame: &mut Frame,
@@ -1729,6 +1741,22 @@ fn unwind(
                     caller.set(dst, value, function.span)?;
                     return Ok(UnwindOutcome::Continue);
                 }
+                FrameReturn::ErrorMessage { dst, span } => {
+                    let Value::String(message) = value else {
+                        return Err(Diagnostic::new("Error.message() must return string", span));
+                    };
+                    let Some(caller) = frames.last_mut() else {
+                        return Err(error("callee has no caller activation", function.span));
+                    };
+                    caller.set(dst, Value::String(message), span)?;
+                    return Ok(UnwindOutcome::Continue);
+                }
+                FrameReturn::UncaughtError { span } => {
+                    let Value::String(message) = value else {
+                        return Err(Diagnostic::new("Error.message() must return string", span));
+                    };
+                    return Err(Diagnostic::new(format!("uncaught Error: {message}"), span));
+                }
                 FrameReturn::HostCallback => {
                     return Ok(UnwindOutcome::HostCallback(value));
                 }
@@ -1744,10 +1772,16 @@ fn unwind(
                 }
             },
             Pending::Throw(value, span) if frames.is_empty() => {
-                let Value::Error(message) = value else {
-                    return Err(error("invalid thrown value", span));
-                };
-                return Err(Diagnostic::new(format!("uncaught Error: {message}"), span));
+                if let Value::Error(message) = &value {
+                    return Err(Diagnostic::new(format!("uncaught Error: {message}"), span));
+                }
+                if matches!(&value, Value::Struct(_)) {
+                    if let Some(message) = struct_error_message(&value) {
+                        return Err(Diagnostic::new(format!("uncaught Error: {message}"), span));
+                    }
+                    return Ok(UnwindOutcome::UncaughtCustom(value, span));
+                }
+                return Err(error("invalid thrown value", span));
             }
             Pending::Diagnostic(d) if frames.is_empty() => return Err(d),
             signal @ (Pending::Throw(..) | Pending::Diagnostic(_)) => *pending = Some(signal),
@@ -1894,6 +1928,118 @@ impl Frame {
         *slot = Some(value);
         Ok(())
     }
+}
+fn struct_error_message(value: &Value) -> Option<Rc<HeapString>> {
+    let Value::Struct(structure) = value else {
+        return None;
+    };
+    let ValueType::Struct { name, fields, .. } = &structure.layout.ty else {
+        return None;
+    };
+    if name != "Error" {
+        return None;
+    }
+    let index = fields.iter().position(|field| field.name == "message")?;
+    let data = structure.storage.try_borrow().ok()?;
+    match data.get(index) {
+        Some(Value::String(message)) => Some(Rc::clone(message)),
+        _ => None,
+    }
+}
+fn update_error_message(
+    old: &Value,
+    message: &Rc<HeapString>,
+    span: Span,
+) -> Result<Value, Diagnostic> {
+    match old {
+        Value::Error(_) => Ok(Value::Error(Rc::clone(message))),
+        Value::Struct(structure) => {
+            let ValueType::Struct { fields, .. } = &structure.layout.ty else {
+                return Err(error("message update requires an Error struct", span));
+            };
+            let index = fields
+                .iter()
+                .position(|field| field.name == "message")
+                .ok_or_else(|| error("unknown field `message`", span))?;
+            if fields[index].ty != ValueType::String {
+                return Err(error("field `message` requires string", span));
+            }
+            let mut data = structure
+                .storage
+                .try_borrow_mut()
+                .map_err(|_| error("struct backing is borrowed", span))?;
+            let slot = data
+                .get_mut(index)
+                .ok_or_else(|| error("struct field index out of bounds", span))?;
+            *slot = Value::String(Rc::clone(message));
+            Ok(old.clone())
+        }
+        _ => Err(error("message update requires Error", span)),
+    }
+}
+#[allow(clippy::too_many_arguments)]
+fn enter_error_message_frame(
+    module: &Module,
+    frames: &mut Vec<Frame>,
+    frame_pool: &mut Vec<Vec<Option<Value>>>,
+    budget: &mut Budget,
+    options: &Options,
+    live_slots: &mut usize,
+    value: &Value,
+    return_target: FrameReturn,
+    span: Span,
+) -> Result<FunctionId, Diagnostic> {
+    let Value::Struct(structure) = value else {
+        return Err(error("custom Error message requires a struct value", span));
+    };
+    let id = super::verify::error_message_function(module, &structure.layout.ty)
+        .ok_or_else(|| error("Error implementation has no message() method", span))?;
+    let callee = &module.functions[id as usize];
+    if callee.params.len() != 1 || callee.return_type != ValueType::String {
+        return Err(error("Error.message() ABI mismatch", span));
+    }
+    let next_slots = live_slots
+        .checked_add(callee.registers.len())
+        .ok_or_else(|| error("live register count overflow", span))?;
+    check_limit(
+        frames
+            .len()
+            .checked_add(1)
+            .ok_or_else(|| error("call depth overflow", span))?,
+        options.call_depth_limit,
+        "call depth",
+        span,
+    )?;
+    check_limit(
+        next_slots,
+        options.limits.live_slots,
+        "live register count",
+        span,
+    )?;
+    let mut registers = frame_pool.pop().unwrap_or_default();
+    registers.clear();
+    if registers.capacity() < callee.registers.len() {
+        registers
+            .try_reserve_exact(callee.registers.len())
+            .map_err(|_| error("register allocation failed", span))?;
+    }
+    let receiver = budget.copy(value, span)?;
+    registers.push(Some(Value::Place(PlaceValue::root(receiver))));
+    registers.resize_with(callee.registers.len(), || None);
+    let next = Frame {
+        function: id as usize,
+        pc: 0,
+        registers,
+        return_target,
+        controls: Vec::new(),
+        host_operation: None,
+    };
+    frames
+        .try_reserve(1)
+        .map_err(|_| error("call frame allocation failed", span))?;
+    frames.push(next);
+    *live_slots = next_slots;
+    Ok(id)
 }
 struct Output<'a> {
     text: &'a mut String,
@@ -2322,6 +2468,7 @@ fn contains_aggregate(ty: &ValueType) -> bool {
     match ty {
         ValueType::Struct { .. }
         | ValueType::Enum { .. }
+        | ValueType::Error
         | ValueType::Interface { .. }
         | ValueType::Weak { .. }
         | ValueType::Function(_)
@@ -2378,6 +2525,7 @@ fn execute_inner(
                             | Op::Panic { .. }
                             | Op::ErrorNew { .. }
                             | Op::ErrorMessage { .. }
+                            | Op::ErrorMessageUpdate { .. }
                             | Op::Throw { .. }
                             | Op::ReadText { .. }
                             | Op::HostCall { .. }
@@ -2473,6 +2621,26 @@ fn execute_inner(
                         Some(value),
                     ) {
                         pending = Some(Pending::Diagnostic(diagnostic));
+                    }
+                }
+                UnwindOutcome::UncaughtCustom(value, failure_span) => {
+                    match enter_error_message_frame(
+                        module,
+                        &mut frames,
+                        &mut frame_pool,
+                        &mut budget,
+                        options,
+                        &mut live_slots,
+                        &value,
+                        FrameReturn::UncaughtError { span: failure_span },
+                        failure_span,
+                    ) {
+                        Ok(entered) => {
+                            if let Some(native) = dispatcher.as_deref_mut() {
+                                native.on_vm_entry(module, entered);
+                            }
+                        }
+                        Err(diagnostic) => return Err(diagnostic),
                     }
                 }
             }
@@ -2887,10 +3055,41 @@ fn execute_inner(
                     frame.set(*dst, Value::Error(Rc::clone(message)), span)?;
                 }
                 Op::ErrorMessage { dst, src } => {
-                    let Value::Error(message) = frame.get(*src, span)? else {
+                    let value = frame.get(*src, span)?.clone();
+                    if let Value::Error(message) = &value {
+                        let message = Rc::clone(message);
+                        frame.set(*dst, Value::String(message), span)?;
+                    } else if let Value::Struct(_) = &value {
+                        if let Some(message) = struct_error_message(&value) {
+                            frame.set(*dst, Value::String(message), span)?;
+                        } else {
+                            let entered = enter_error_message_frame(
+                                module,
+                                &mut frames,
+                                &mut frame_pool,
+                                &mut budget,
+                                options,
+                                &mut live_slots,
+                                &value,
+                                FrameReturn::ErrorMessage { dst: *dst, span },
+                                span,
+                            )?;
+                            if let Some(native) = dispatcher.as_deref_mut() {
+                                native.on_vm_entry(module, entered);
+                            }
+                        }
+                    } else {
                         return Err(error("message requires Error", span));
+                    }
+                }
+                Op::ErrorMessageUpdate { dst, old, message } => {
+                    let old_value = frame.get(*old, span)?.clone();
+                    let Value::String(message) = frame.get(*message, span)? else {
+                        return Err(error("Error.message update requires string", span));
                     };
-                    frame.set(*dst, Value::String(Rc::clone(message)), span)?;
+                    let message = Rc::clone(message);
+                    let value = update_error_message(&old_value, &message, span)?;
+                    frame.set(*dst, value, span)?;
                 }
                 Op::Throw { src } => {
                     pending = Some(Pending::Throw(frame.get(*src, span)?.clone(), span));

@@ -27,6 +27,68 @@ fn closure_captures(f: &Function) -> Option<u32> {
         _ => None,
     }
 }
+fn standard_error_struct(ty: &ValueType) -> bool {
+    matches!(
+        ty,
+        ValueType::Struct { name, fields, .. }
+            if name == "Error"
+                && fields
+                    .iter()
+                    .any(|field| field.name == "message" && field.ty == ValueType::String)
+    )
+}
+/// Locate the checked-style `message() string` implementation for a concrete
+/// custom Error struct already present in this verified module.
+pub(crate) fn error_message_function(module: &Module, ty: &ValueType) -> Option<FunctionId> {
+    let ValueType::Struct { name, .. } = ty else {
+        return None;
+    };
+    let prefix = format!("{name}::message");
+    module
+        .functions
+        .iter()
+        .enumerate()
+        .find_map(|(index, function)| {
+            if !is_method(function)
+                || closure_captures(function).is_some()
+                || is_fallible(function)
+                || function.params.len() != 1
+                || function.return_type != ValueType::String
+            {
+                return None;
+            }
+            let matches_name = function.name == prefix
+                || function
+                    .name
+                    .strip_prefix(&prefix)
+                    .is_some_and(|rest| rest.starts_with('$'));
+            if !matches_name {
+                return None;
+            }
+            match &function.params[0].ty {
+                ValueType::Place(inner) if inner.as_ref() == ty => Some(index as FunctionId),
+                _ => None,
+            }
+        })
+}
+fn has_error_contract(module: &Module, ty: &ValueType) -> bool {
+    match ty {
+        ValueType::Error => true,
+        ValueType::Struct { .. } => {
+            standard_error_struct(ty) || error_message_function(module, ty).is_some()
+        }
+        _ => false,
+    }
+}
+fn error_target_contract(module: &Module, source: &ValueType, target: &ValueType) -> bool {
+    match (source, target) {
+        (ValueType::Nullable(source), ValueType::Nullable(target)) => {
+            error_target_contract(module, source, target)
+        }
+        (ValueType::Struct { .. }, ValueType::Error) => has_error_contract(module, source),
+        _ => true,
+    }
+}
 fn parameter_type(param: &CallableParameter) -> ValueType {
     if param.mutable {
         ValueType::Place(Box::new(param.ty.clone()))
@@ -631,15 +693,20 @@ fn validate_instruction(module: &Module, f: &Function, i: &Instruction) -> Resul
                 "callable coercion signature mismatch",
             )
         }
-        Op::CoerceInterface { dst, src } => require(
-            super::ir::interface_coercible(ty(*src)?, ty(*dst)?),
-            "interface coercion type mismatch",
-        ),
+        Op::CoerceInterface { dst, src } => {
+            let (source, target) = (ty(*src)?, ty(*dst)?);
+            require(
+                super::ir::interface_coercible(source, target)
+                    && error_target_contract(module, source, target),
+                "interface coercion type mismatch",
+            )
+        }
         Op::CoerceInterfaceCollection { dst, src } => {
             let valid = match (ty(*src)?, ty(*dst)?) {
                 (T::List { element: source }, T::List { element: target })
                 | (T::Slice { element: source }, T::Slice { element: target }) => {
                     super::ir::interface_coercible(source, target)
+                        && error_target_contract(module, source, target)
                 }
                 (
                     T::Array {
@@ -650,7 +717,11 @@ fn validate_instruction(module: &Module, f: &Function, i: &Instruction) -> Resul
                         element: target,
                         len: target_len,
                     },
-                ) => source_len == target_len && super::ir::interface_coercible(source, target),
+                ) => {
+                    source_len == target_len
+                        && super::ir::interface_coercible(source, target)
+                        && error_target_contract(module, source, target)
+                }
                 _ => false,
             };
             require(valid, "interface collection coercion type mismatch")
@@ -852,10 +923,24 @@ fn validate_instruction(module: &Module, f: &Function, i: &Instruction) -> Resul
             same(ty(*dst)?, &T::Error)
         }
         Op::ErrorMessage { dst, src } => {
-            same(ty(*src)?, &T::Error)?;
+            require(
+                has_error_contract(module, ty(*src)?),
+                "message source must be an Error or custom Error struct",
+            )?;
             same(ty(*dst)?, &T::String)
         }
-        Op::Throw { src } => same(ty(*src)?, &T::Error),
+        Op::ErrorMessageUpdate { dst, old, message } => {
+            same(ty(*message)?, &T::String)?;
+            require(
+                has_error_contract(module, ty(*old)?),
+                "message update source must be an Error or custom Error struct",
+            )?;
+            same(ty(*dst)?, &T::Error)
+        }
+        Op::Throw { src } => require(
+            has_error_contract(module, ty(*src)?),
+            "throw requires an Error or custom Error struct",
+        ),
         Op::ReadText { dst, key, .. } => {
             same(ty(*key)?, &T::String)?;
             same(ty(*dst)?, &T::String)
@@ -874,7 +959,10 @@ fn validate_instruction(module: &Module, f: &Function, i: &Instruction) -> Resul
         } => {
             target(*end)?;
             target(*catch)?;
-            same(ty(*error)?, &T::Error)
+            require(
+                has_error_contract(module, ty(*error)?),
+                "catch binding must be an Error or custom Error struct",
+            )
         }
         Op::Defer { end, captures } => {
             target(*end)?;
@@ -989,13 +1077,17 @@ fn validate_instruction(module: &Module, f: &Function, i: &Instruction) -> Resul
         }
         Op::Cast { dst, src } => {
             let (d, s) = (ty(*dst)?, ty(*src)?);
+            let collection_interface = |source: &ValueType, target: &ValueType| {
+                super::ir::interface_coercible(source, target)
+                    && error_target_contract(module, source, target)
+            };
             require(
                 d == s
                     || (d.is_numeric() && s.is_numeric())
                     || matches!((s, d), (T::Char, T::Int { .. }) | (T::Int { .. }, T::Char))
                     || matches!((s, d),
                 (T::Array { element: a, .. } | T::List { element: a }, T::Slice { element: b })
-                    if a == b || super::ir::interface_coercible(a, b)),
+                    if a == b || collection_interface(a, b)),
                 "unsupported cast/type mismatch",
             )
         }
@@ -1202,7 +1294,11 @@ fn validate_instruction(module: &Module, f: &Function, i: &Instruction) -> Resul
         }
         Op::Clone { dst, src } => {
             require(
-                ty(*src)?.element().is_some() || matches!(ty(*src)?, T::Interface { .. }),
+                ty(*src)?.element().is_some()
+                    || matches!(
+                        ty(*src)?,
+                        T::Interface { .. } | T::Error | T::Struct { .. } | T::Enum { .. }
+                    ),
                 "clone requires a collection or interface",
             )?;
             same(ty(*dst)?, ty(*src)?)
@@ -1373,6 +1469,7 @@ pub(crate) fn destination(op: &Op) -> Option<Register> {
     match op {
         Op::ErrorNew { dst, .. }
         | Op::ErrorMessage { dst, .. }
+        | Op::ErrorMessageUpdate { dst, .. }
         | Op::ReadText { dst, .. }
         | Op::HostCall { dst, .. }
         | Op::MakeFunction { dst, .. }
@@ -1427,6 +1524,10 @@ pub(crate) fn destination(op: &Op) -> Option<Register> {
 }
 pub(crate) fn reads(op: &Op, mut visit: impl FnMut(Register)) {
     match op {
+        Op::ErrorMessageUpdate { old, message, .. } => {
+            visit(*old);
+            visit(*message);
+        }
         Op::ErrorNew { message: src, .. }
         | Op::ErrorMessage { src, .. }
         | Op::EnumTag { src, .. }

@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 pub type Register = u32;
 pub type FunctionId = u32;
-pub const FORMAT_VERSION: u32 = 10;
+pub const FORMAT_VERSION: u32 = 11;
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct CallableParameter {
     pub ty: ValueType,
@@ -46,6 +46,7 @@ pub(crate) fn interface_coercible(source: &ValueType, target: &ValueType) -> boo
             interface_coercible(source, target)
         }
         (ValueType::Struct { .. } | ValueType::Enum { .. }, ValueType::Interface { .. }) => true,
+        (ValueType::Struct { .. }, ValueType::Error) => true,
         _ => false,
     }
 }
@@ -343,6 +344,13 @@ pub enum Op {
     ErrorMessage {
         dst: Register,
         src: Register,
+    },
+    /// Build a new Error preserving a custom Error struct's fields when it
+    /// exposes a `message` field, or replacing the message of standard Error.
+    ErrorMessageUpdate {
+        dst: Register,
+        old: Register,
+        message: Register,
     },
     Throw {
         src: Register,

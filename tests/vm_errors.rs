@@ -65,13 +65,13 @@ fn checker_effect_and_builtin_argument_rules_remain_strict() {
     }
 }
 #[test]
-fn custom_error_layout_stays_unsupported_while_closures_use_vm() {
+fn custom_error_layouts_and_closures_use_vm() {
     let source = "struct Failure impl Error {reason string;func message() string{return this.reason;}}func main() throws{throw Failure{reason:\"custom\"};}";
     let p = yuz::compile(source).unwrap();
-    assert!(matches!(
-        lower::lower(&p, "main"),
-        Err(LowerError::Unsupported(_))
-    ));
+    let module = lower::lower(&p, "main").unwrap();
+    verify::verify(&module).unwrap();
+    let err = execute::execute(&module).unwrap_err();
+    assert_eq!(err.message, "uncaught Error: custom");
     let p = yuz::compile("func main(){const f=func(){return 1;};f();}").unwrap();
     let module = lower::lower(&p, "main").unwrap();
     verify::verify(&module).unwrap();
@@ -423,12 +423,13 @@ fn caught_exception_edges_release_caller_temporaries_before_next_iteration() {
 }
 
 #[test]
-fn interface_error_message_property_uses_the_message_contract_in_reference() {
+fn interface_error_message_property_uses_vm_custom_error_contract() {
     let source = "struct Failure impl Error{reason string;func message() string{return this.reason;}}func read(error Error) string{return error.message;}func main(){const failure=Failure{reason:\"custom\"};assert_eq(read(failure),\"custom\");try{throw failure;}catch error{assert_eq(error.message,error.message());}const error Error?=failure;assert_eq(error?.message??\"missing\",\"custom\");}";
     let p = yuz::compile(source).unwrap();
-    yuz::runtime::execute(&p).unwrap();
-    assert!(matches!(
-        lower::lower(&p, "main"),
-        Err(LowerError::Unsupported(_))
-    ));
+    let reference = yuz::runtime::execute(&p).unwrap();
+    let module = lower::lower(&p, "main").unwrap();
+    verify::verify(&module).unwrap();
+    let actual = execute::execute(&module).unwrap();
+    assert_eq!(actual.stdout, reference.stdout);
+    assert_eq!(actual.value.to_string(), reference.value.to_string());
 }

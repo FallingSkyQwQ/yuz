@@ -887,6 +887,33 @@ impl<'a> Context<'a> {
             function,
         })
     }
+    fn ensure_error_coercion(
+        &mut self,
+        source: &ValueType,
+        target: &ValueType,
+        span: Span,
+    ) -> Result<()> {
+        match (source, target) {
+            (ValueType::Nullable(source), ValueType::Nullable(target)) => {
+                self.ensure_error_coercion(source, target, span)
+            }
+            (ValueType::Struct { .. }, ValueType::Error) => {
+                self.ensure_error_message(source, span)?;
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+    fn ensure_error_message(&mut self, concrete: &ValueType, span: Span) -> Result<ir::FunctionId> {
+        if !matches!(concrete, ValueType::Struct { .. }) {
+            return Err(LowerError::invalid(
+                "custom Error requires a concrete struct layout",
+                span,
+            ));
+        }
+        let candidate = self.instantiate_concrete_method(concrete, "message", &[], span)?;
+        Ok(candidate.function)
+    }
     fn infer_type_pattern_ctx(
         &self,
         pattern: &Type,
@@ -2299,6 +2326,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         }
         let source_ty = self.ty(src).clone();
         if ir::interface_coercible(&source_ty, expected) {
+            self.cx.ensure_error_coercion(&source_ty, expected, span)?;
             self.cx.record_interface_coercion(&source_ty, expected);
             let dst = self.alloc(expected.clone(), span)?;
             self.emit(Op::CoerceInterface { dst, src }, span);
@@ -2308,6 +2336,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             (&source_ty, expected)
             && ir::interface_coercible(a, b)
         {
+            self.cx.ensure_error_coercion(a, b, span)?;
             self.cx.record_interface_coercion(a, b);
             let dst = self.alloc(expected.clone(), span)?;
             self.emit(Op::CoerceInterfaceCollection { dst, src }, span);
@@ -2326,6 +2355,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             && an == bn
             && ir::interface_coercible(a, b)
         {
+            self.cx.ensure_error_coercion(a, b, span)?;
             self.cx.record_interface_coercion(a, b);
             let dst = self.alloc(expected.clone(), span)?;
             self.emit(Op::CoerceInterfaceCollection { dst, src }, span);
@@ -2335,6 +2365,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             (&source_ty, expected)
             && ir::interface_coercible(a, b)
         {
+            self.cx.ensure_error_coercion(a, b, span)?;
             self.cx.record_interface_coercion(a, b);
             let dst = self.alloc(expected.clone(), span)?;
             self.emit(Op::CoerceInterfaceCollection { dst, src }, span);
@@ -2353,6 +2384,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             && (a == b || ir::interface_coercible(a, b))
         {
             if a != b {
+                self.cx.ensure_error_coercion(a, b, span)?;
                 self.cx.record_interface_coercion(a, b);
             }
             let dst = self.alloc(expected.clone(), span)?;
@@ -2368,12 +2400,6 @@ impl<'a, 'b> Builder<'a, 'b> {
         {
             return Err(LowerError::unsupported(
                 "nullable collection-to-View conversion needs a lifted storage projection",
-                span,
-            ));
-        }
-        if matches!(self.ty(src), ValueType::Struct { .. }) && *expected == ValueType::Error {
-            return Err(LowerError::unsupported(
-                "custom Error dispatch requires the managed Error ABI",
                 span,
             ));
         }
@@ -3735,17 +3761,25 @@ impl<'a, 'b> Builder<'a, 'b> {
             }
             ExprKind::Cast { expr, ty } => {
                 let ty = self.cx.value_type(ty, span)?;
-                let interface_target = matches!(ty.payload(), ValueType::Interface { .. });
+                let interface_target =
+                    matches!(ty.payload(), ValueType::Interface { .. } | ValueType::Error);
                 let collection_interface = matches!(
                     &ty,
                     ValueType::List { element }
                         | ValueType::Array { element, .. }
                         | ValueType::Slice { element }
-                        if matches!(element.payload(), ValueType::Interface { .. })
+                        if matches!(
+                            element.payload(),
+                            ValueType::Interface { .. } | ValueType::Error
+                        )
                 );
                 if matches!(
                     ty,
-                    ValueType::Array { .. } | ValueType::Function(_) | ValueType::Slice { .. }
+                    ValueType::Array { .. }
+                        | ValueType::Function(_)
+                        | ValueType::Slice { .. }
+                        | ValueType::Struct { .. }
+                        | ValueType::Enum { .. }
                 ) || interface_target
                     || collection_interface
                 {
@@ -3936,13 +3970,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             ExprKind::SafeField { base, name } if name == "message" => {
                 let src = self.expr(base, None)?;
                 let dst = self.alloc(ValueType::Nullable(Box::new(ValueType::String)), span)?;
-                if let ValueType::Nullable(inner) = self.ty(src) {
-                    if **inner != ValueType::Error {
-                        return Err(LowerError::unsupported(
-                            "custom safe field requires reference layout",
-                            span,
-                        ));
-                    }
+                if let ValueType::Nullable(inner) = self.ty(src).clone() {
                     let null = self.alloc(ValueType::Bool, span)?;
                     self.emit(Op::IsNull { dst: null, src }, span);
                     let branch = self.branch(null, span);
@@ -3956,7 +3984,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                     );
                     let skip = self.jump(span);
                     let no = self.pc();
-                    let payload = self.alloc(ValueType::Error, span)?;
+                    let payload = self.alloc(*inner, span)?;
                     self.emit(Op::Unwrap { dst: payload, src }, span);
                     let message = self.alloc(ValueType::String, span)?;
                     self.emit(
@@ -5047,9 +5075,23 @@ impl<'a, 'b> Builder<'a, 'b> {
                     ));
                 }
                 let hint = self.operand_hint(&args[0].value);
-                if matches!(hint.as_ref(), Some(ValueType::Interface { .. })) {
+                if matches!(
+                    hint.as_ref(),
+                    Some(
+                        ValueType::Interface { .. }
+                            | ValueType::Error
+                            | ValueType::Struct { .. }
+                            | ValueType::Enum { .. }
+                    )
+                ) {
                     let src = self.expr(&args[0].value, hint.as_ref())?;
-                    if !matches!(self.ty(src), ValueType::Interface { .. }) {
+                    if !matches!(
+                        self.ty(src),
+                        ValueType::Interface { .. }
+                            | ValueType::Error
+                            | ValueType::Struct { .. }
+                            | ValueType::Enum { .. }
+                    ) {
                         return Err(LowerError::unsupported(
                             "clone builtin requires an interface value in bytecode",
                             span,
@@ -5800,7 +5842,20 @@ impl<'a, 'b> Builder<'a, 'b> {
                 return self.switch(s.id, value, arms, active, span);
             }
             StmtKind::Throw(value) => {
-                let src = self.expr(value, Some(&ValueType::Error))?;
+                let src = self.expr(value, None)?;
+                let ty = self.ty(src).clone();
+                match &ty {
+                    ValueType::Error => {}
+                    ValueType::Struct { .. } => {
+                        self.cx.ensure_error_message(&ty, value.span)?;
+                    }
+                    _ => {
+                        return Err(LowerError::invalid(
+                            format!("throw requires an Error value, found {ty:?}"),
+                            value.span,
+                        ));
+                    }
+                }
                 self.emit(Op::Throw { src }, value.span);
                 return Ok(false);
             }
@@ -6332,24 +6387,21 @@ impl<'a, 'b> Builder<'a, 'b> {
                 self.emit(Op::StorePlace { place, src }, span);
             }
             ExprKind::Field { base, name } if name == "message" => {
-                // Error is a value layout. Projected writes replace its message
-                // in the original place, never mutate another value-copy.
+                // Error is a value layout. Projected writes update its message
+                // in the original place, never mutating another value-copy.
                 let (old, place) = match &base.kind {
                     ExprKind::Path(path) if path.len() == 1 => {
                         let local = self
                             .lookup_expr(base)?
                             .ok_or_else(|| LowerError::invalid("unknown Error place", span))?;
-                        if self.local_storage_type(&local).payload() != &ValueType::Error {
-                            return Err(LowerError::unsupported("custom Error field layout", span));
-                        }
                         let old = self.expr(base, Some(&ValueType::Error))?;
                         (old, (Some(local), None, None))
                     }
                     ExprKind::Index { base, index } => {
                         let base = self.receiver(base)?;
                         if self.ty(base).element() != Some(&ValueType::Error) {
-                            return Err(LowerError::unsupported(
-                                "custom Error element layout",
+                            return Err(LowerError::invalid(
+                                "Error message element must have Error type",
                                 span,
                             ));
                         }
@@ -6369,7 +6421,10 @@ impl<'a, 'b> Builder<'a, 'b> {
                         let parent = self.receiver(parent)?;
                         let (field, ty) = self.struct_field(base, parent)?;
                         if ty != ValueType::Error {
-                            return Err(LowerError::unsupported("custom Error field layout", span));
+                            return Err(LowerError::invalid(
+                                "Error message field must have Error type",
+                                span,
+                            ));
                         }
                         let old = self.alloc(ValueType::Error, span)?;
                         self.emit(
@@ -6383,8 +6438,8 @@ impl<'a, 'b> Builder<'a, 'b> {
                         (old, (None, None, Some((parent, field))))
                     }
                     _ => {
-                        return Err(LowerError::unsupported(
-                            "custom Error projection layout",
+                        return Err(LowerError::invalid(
+                            "Error message assignment requires addressable Error storage",
                             span,
                         ));
                     }
@@ -6404,7 +6459,14 @@ impl<'a, 'b> Builder<'a, 'b> {
                     self.expr(value, Some(&ValueType::String))?
                 };
                 let new = self.alloc(ValueType::Error, span)?;
-                self.emit(Op::ErrorNew { dst: new, message }, span);
+                self.emit(
+                    Op::ErrorMessageUpdate {
+                        dst: new,
+                        old,
+                        message,
+                    },
+                    span,
+                );
                 if let Some(local) = place.0 {
                     let storage = self.local_storage_type(&local).clone();
                     let src = self.coerce(new, Some(&storage), span)?;
