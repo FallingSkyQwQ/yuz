@@ -9,7 +9,7 @@ use yuz::{
     vm::{
         self,
         execute::{self, MemoryStats, NativeDispatcher, Options, Value},
-        ir::{FORMAT_VERSION, FunctionId, Module},
+        ir::{FORMAT_VERSION, FunctionId, Module, Op},
     },
 };
 
@@ -849,6 +849,78 @@ fn malformed_interface_bytecode_and_shape_checks() {
 }
 
 #[test]
+fn zero_implementor_interface_call_and_bind_lower_and_verify() {
+    let call_source = "interface Missing{func value() int;}func main(){var x Missing?=null;if x!=null{std.io.println(x.value());}std.io.println(7);}";
+    let (checked, module) = compiled(call_source);
+    let mut calls = 0;
+    for function in &module.functions {
+        for instruction in &function.code {
+            if let Op::InterfaceCall { candidates, .. } = &instruction.op {
+                calls += 1;
+                assert!(candidates.is_empty());
+            }
+        }
+    }
+    assert!(calls > 0, "expected an interface call instruction");
+    let actual = execute::execute(&module).unwrap();
+    let reference = yuz::runtime::execute(checked.program()).unwrap();
+    assert_eq!(actual.stdout, "7\n");
+    assert_eq!(actual.stdout, reference.stdout);
+    assert_eq!(actual.value.to_string(), reference.value.to_string());
+
+    let bind_source = "interface Missing{func value() int;}func main(){var x Missing?=null;if x!=null{const f=x.value;std.io.println(f());}std.io.println(7);}";
+    let (checked, module) = compiled(bind_source);
+    let mut binds = 0;
+    for function in &module.functions {
+        for instruction in &function.code {
+            if let Op::BindInterfaceMethod { candidates, .. } = &instruction.op {
+                binds += 1;
+                assert!(candidates.is_empty());
+            }
+        }
+    }
+    assert!(binds > 0, "expected a bound interface method instruction");
+    let actual = execute::execute(&module).unwrap();
+    let reference = yuz::runtime::execute(checked.program()).unwrap();
+    assert_eq!(actual.stdout, "7\n");
+    assert_eq!(actual.stdout, reference.stdout);
+    assert_eq!(actual.value.to_string(), reference.value.to_string());
+}
+
+#[test]
+fn empty_interface_candidates_fail_cleanly_at_runtime() {
+    let call_source = "interface I{func value() int;}struct S impl I{func value() int{return 7;}}func main(){const s I=S{};std.io.println(s.value());}";
+    let (_, module) = compiled(call_source);
+    assert_eq!(execute::execute(&module).unwrap().stdout, "7\n");
+    let bind_source = "interface I{func value() int;}struct S impl I{func value() int{return 7;}}func main(){const s I=S{};const f=s.value;std.io.println(f());}";
+    for source in [call_source, bind_source] {
+        let (_, mut module) = compiled(source);
+        let mut cleared = 0;
+        for function in &mut module.functions {
+            for instruction in &mut function.code {
+                match &mut instruction.op {
+                    Op::InterfaceCall { candidates, .. }
+                    | Op::BindInterfaceMethod { candidates, .. } => {
+                        candidates.clear();
+                        cleared += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(cleared > 0, "expected interface dispatch in {source}");
+        vm::verify::verify(&module).unwrap();
+        let error = execute::execute(&module).unwrap_err();
+        assert!(
+            error
+                .message
+                .contains("interface dispatch has no matching concrete implementation"),
+            "{source}: {error}"
+        );
+    }
+}
+
+#[test]
 fn interface_native_dispatcher_excluded() {
     struct Witness(Vec<String>);
     impl NativeDispatcher for Witness {
@@ -905,6 +977,15 @@ fn interface_native_dispatcher_excluded() {
     assert_eq!(actual.value.as_int(), Some(3));
     assert_eq!(actual.stdout, "2\n");
     assert!(witness.0.is_empty(), "{:?}", witness.0);
+
+    let (_, zero) = compiled(
+        "interface Missing{func value() int;}func helper(){var x Missing?=null;if x!=null{std.io.println(x.value());}}func main(){helper();std.io.println(7);}",
+    );
+    let mut zero_witness = Witness(vec![]);
+    let actual =
+        execute::execute_with_native(&zero, &Options::default(), &mut zero_witness).unwrap();
+    assert_eq!(actual.stdout, "7\n");
+    assert!(zero_witness.0.is_empty(), "{:?}", zero_witness.0);
 }
 
 #[test]

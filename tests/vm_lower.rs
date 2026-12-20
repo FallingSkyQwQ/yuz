@@ -16,15 +16,14 @@ fn typed_numeric_loops_calls_and_casts() {
     );
 }
 #[test]
-fn unsupported_is_distinct_from_invalid() {
+fn zero_implementor_interface_lowers_and_invalid_is_distinct() {
     let p = yuz::compile(
         "interface Missing{func value() int;}func main(){var x Missing?=null;if x!=null{std.io.println(x.value());}std.io.println(7);}",
     )
     .unwrap();
-    assert!(matches!(
-        lower::lower(&p, "main"),
-        Err(LowerError::Unsupported(_))
-    ));
+    let m = lower::lower(&p, "main").unwrap();
+    verify::verify(&m).unwrap();
+    assert_eq!(execute::execute(&m).unwrap().stdout, "7\n");
     let p = yuz::parser::parse("func main(){missing();}").unwrap();
     assert!(matches!(
         lower::lower(&p, "main"),

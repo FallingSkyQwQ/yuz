@@ -1380,10 +1380,7 @@ impl<'a> Context<'a> {
             } => {
                 let concretes = self.concrete_types_for_interface(interface_ty, fixup.span)?;
                 if concretes.is_empty() {
-                    return Err(LowerError::unsupported(
-                        format!("interface method `{method_name}` has no bytecode implementors"),
-                        fixup.span,
-                    ));
+                    return Ok(Vec::new());
                 }
                 let mut candidates = Vec::with_capacity(concretes.len());
                 for concrete in concretes {
@@ -1415,10 +1412,7 @@ impl<'a> Context<'a> {
                     }
                 };
                 if concretes.is_empty() {
-                    return Err(LowerError::unsupported(
-                        format!("interface method `{method_name}` has no bytecode implementors"),
-                        fixup.span,
-                    ));
+                    return Ok(Vec::new());
                 }
                 let mut candidates = Vec::with_capacity(concretes.len());
                 for concrete in concretes {

@@ -1216,10 +1216,6 @@ fn validate_instruction(module: &Module, f: &Function, i: &Instruction) -> Resul
             };
             same(ty(*dispatch)?, inner.as_ref())?;
             ty(*dst)?;
-            require(
-                !candidates.is_empty(),
-                "interface call requires at least one implementation",
-            )?;
             let mut seen = std::collections::BTreeSet::new();
             for candidate in candidates {
                 require(
@@ -1290,10 +1286,6 @@ fn validate_instruction(module: &Module, f: &Function, i: &Instruction) -> Resul
             require(
                 receiver_is_interface || receiver_is_struct,
                 "bound interface method receiver type mismatch",
-            )?;
-            require(
-                !candidates.is_empty(),
-                "bound interface method requires at least one implementation",
             )?;
             if receiver_is_struct {
                 require(
