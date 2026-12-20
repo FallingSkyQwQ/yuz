@@ -275,7 +275,7 @@ fn checking_a_throwing_closure_body_does_not_execute_its_error_effect() {
     assert!(matches!(&m.expressions[&args[0].value.id].ty,Type::Function(f) if f.throws));
 }
 #[test]
-fn task_capture_metadata_is_not_task_runtime_acceptance() {
+fn task_capture_metadata_drives_verified_vm_lowering() {
     let checked = yuz::compile_checked(
         "func main(){const value=7;parallel{const task=spawn{return value;};}}",
     )
@@ -291,8 +291,11 @@ fn task_capture_metadata_is_not_task_runtime_acceptance() {
             mode: CaptureMode::Copy
         }]
     );
-    assert!(matches!(
-        vm::lower::lower_checked(&checked, "main"),
-        Err(vm::ir::LowerError::Unsupported(_))
-    ));
+    let module = vm::lower::lower_checked(&checked, "main").unwrap();
+    vm::verify::verify(&module).unwrap();
+    assert!(module.functions.iter().any(|f| {
+        f.code
+            .iter()
+            .any(|i| matches!(i.op, vm::ir::Op::TaskSpawn { .. }))
+    }));
 }

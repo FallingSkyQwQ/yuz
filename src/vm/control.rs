@@ -66,6 +66,20 @@ pub(crate) fn analyze(module: &Module, f: &Function) -> Result<Flow, Diagnostic>
             Op::Throws if pc != 0 => {
                 return Err(err(f, pc, "Throws must be the first instruction"));
             }
+            Op::TaskOwnerEnter { end } => {
+                if *end as usize <= pc || !matches!(f.code[*end as usize].op, Op::TaskOwnerExit) {
+                    return Err(err(f, pc, "task owner end must name its TaskOwnerExit"));
+                }
+                stack.push(pc);
+            }
+            Op::TaskGroupEnter { end } => {
+                if *end as usize <= pc
+                    || !matches!(f.code[*end as usize].op, Op::TaskGroupExit { .. })
+                {
+                    return Err(err(f, pc, "task group end must name its TaskGroupExit"));
+                }
+                stack.push(pc);
+            }
             Op::ScopeEnter { end, owned } => {
                 if *end as usize <= pc || !matches!(f.code[*end as usize].op, Op::ScopeExit) {
                     return Err(err(f, pc, "scope end must name its ScopeExit"));
@@ -87,10 +101,13 @@ pub(crate) fn analyze(module: &Module, f: &Function) -> Result<Flow, Diagnostic>
                 stack.push(pc);
             }
             Op::Defer { end, captures } => {
-                if !stack
-                    .last()
-                    .is_some_and(|&p| matches!(f.code[p].op, Op::ScopeEnter { .. }))
-                {
+                let lexical = stack.iter().rev().find(|&&p| {
+                    !matches!(
+                        f.code[p].op,
+                        Op::TaskOwnerEnter { .. } | Op::TaskGroupEnter { .. }
+                    )
+                });
+                if !lexical.is_some_and(|&p| matches!(f.code[p].op, Op::ScopeEnter { .. })) {
                     return Err(err(f, pc, "defer requires a lexical scope"));
                 }
                 if *end as usize <= pc || !matches!(f.code[*end as usize].op, Op::CleanupEnd) {
@@ -110,12 +127,18 @@ pub(crate) fn analyze(module: &Module, f: &Function) -> Result<Flow, Diagnostic>
                 }
                 stack.push(pc);
             }
-            Op::ScopeExit | Op::HandlerExit | Op::CleanupEnd => {
+            Op::ScopeExit
+            | Op::TaskOwnerExit
+            | Op::TaskGroupExit { .. }
+            | Op::HandlerExit
+            | Op::CleanupEnd => {
                 let Some(start) = stack.pop() else {
                     return Err(err(f, pc, "unpaired control end"));
                 };
                 let end = match (&f.code[start].op, &i.op) {
                     (Op::ScopeEnter { end, .. }, Op::ScopeExit)
+                    | (Op::TaskOwnerEnter { end }, Op::TaskOwnerExit)
+                    | (Op::TaskGroupEnter { end }, Op::TaskGroupExit { .. })
                     | (Op::HandlerEnter { end, .. }, Op::HandlerExit)
                     | (Op::Defer { end, .. }, Op::CleanupEnd) => *end as usize,
                     _ => return Err(err(f, pc, "wrong control end instruction")),
@@ -265,10 +288,19 @@ pub(crate) fn analyze(module: &Module, f: &Function) -> Result<Flow, Diagnostic>
                 add(*if_true as usize, None, ctx)?;
                 add(*if_false as usize, None, ctx)?;
             }
-            Op::ScopeEnter { .. } | Op::HandlerEnter { .. } => {
+            Op::ScopeEnter { .. }
+            | Op::HandlerEnter { .. }
+            | Op::TaskOwnerEnter { .. }
+            | Op::TaskGroupEnter { .. } => {
                 let mut next = ctx.clone();
                 next.push(pc);
                 add(pc + 1, None, &next)?;
+            }
+            Op::TaskOwnerExit | Op::TaskGroupExit { .. } => {
+                if ctx.is_empty() {
+                    return Err(err(f, pc, "task control end outside a region"));
+                }
+                add(pc + 1, None, &ctx[..ctx.len() - 1])?
             }
             Op::Defer { end, .. } => {
                 add(*end as usize + 1, None, ctx)?;
@@ -343,6 +375,11 @@ pub(crate) fn analyze(module: &Module, f: &Function) -> Result<Flow, Diagnostic>
                     f.registers.get(*callee as usize),
                     Some(ValueType::Function(signature)) if signature.throws
                 ),
+                Op::TaskWait { task, .. } => matches!(
+                    f.registers.get(*task as usize),
+                    Some(ValueType::Task { throws: true, .. })
+                ),
+                Op::TaskGroupExit { fallible } => *fallible,
                 _ => false,
             };
         if throws && handler.is_none() && !fallible {

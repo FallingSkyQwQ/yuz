@@ -47,8 +47,50 @@ pub enum Value {
     FunctionInstance(Rc<NamedFunctionValue>),
     Closure(Rc<ClosureValue>),
     Weak(WeakValue),
+    Task(TaskValue),
     #[doc(hidden)]
     Namespace(String),
+}
+/// Owner/group-bound task handle. Execution is eager in this first runtime
+/// increment: each task runs to completion at `spawn` and stores its result or
+/// business Error here. The state is still a shared cell so a later scheduler
+/// can replace eager settlement with polling/waiting without changing handles.
+#[derive(Clone)]
+pub struct TaskValue(Rc<RefCell<TaskState>>);
+struct TaskState {
+    outcome: Option<Result<Value, (Value, Span)>>,
+    observed: bool,
+    expired: bool,
+    result_type: Option<Type>,
+}
+#[derive(Default)]
+struct RefTaskGroup {
+    tasks: Vec<Rc<RefCell<TaskState>>>,
+    finalized: bool,
+}
+fn finalize_ref_group(
+    group: &Rc<RefCell<RefTaskGroup>>,
+    cancel: bool,
+) -> Option<(Value, Span)> {
+    let tasks = {
+        let mut group = group.borrow_mut();
+        if group.finalized {
+            return None;
+        }
+        group.finalized = true;
+        std::mem::take(&mut group.tasks)
+    };
+    let mut failure = None;
+    for task in tasks {
+        let mut state = task.borrow_mut();
+        if !cancel && failure.is_none() && !state.observed && !state.expired {
+            if let Some(Err((value, span))) = &state.outcome {
+                failure = Some((value.clone(), *span));
+            }
+        }
+        state.expired = true;
+    }
+    failure
 }
 /// Shared vector header; slices hold the backing, not this header. Growth
 /// replaces backing for every Vec alias, while existing slices keep the old one.
@@ -272,6 +314,7 @@ impl Value {
             Self::Range { .. } => "range",
             Self::Function(_) | Self::FunctionInstance(_) | Self::Closure(_) => "function",
             Self::Weak(_) => "Weak",
+            Self::Task(_) => "Task",
             Self::Namespace(_) => "namespace",
         }
     }
@@ -325,6 +368,7 @@ impl Clone for Value {
             Self::FunctionInstance(v) => Self::FunctionInstance(v.clone()),
             Self::Closure(v) => Self::Closure(v.clone()),
             Self::Weak(v) => Self::Weak(v.clone()),
+            Self::Task(v) => Self::Task(v.clone()),
             Self::Namespace(v) => Self::Namespace(v.clone()),
         }
     }
@@ -449,6 +493,7 @@ fn format_inner(
         Value::FunctionInstance(value) => write!(f, "<fn {}>", value.name),
         Value::Closure(_) => f.write_str("<closure>"),
         Value::Weak(_) => f.write_str("<weak>"),
+        Value::Task(_) => f.write_str("<task>"),
         Value::Namespace(n) => write!(f, "<namespace {n}>"),
     };
     if let Some(key) = identity {
@@ -625,6 +670,7 @@ fn equal_inner(a: &Value, b: &Value, depth: usize, seen: &mut EqualitySeen) -> b
         }
         (Value::Closure(a), Value::Closure(b)) => Rc::ptr_eq(a, b),
         (Value::Weak(a), Value::Weak(b)) => a == b,
+        (Value::Task(a), Value::Task(b)) => Rc::ptr_eq(&a.0, &b.0),
         _ => false,
     }
 }
@@ -1052,6 +1098,7 @@ struct Runtime<'a> {
     output: crate::output::OutputState,
     steps: u64,
     frames: Vec<Frame>,
+    task_groups: Vec<Rc<RefCell<RefTaskGroup>>>,
     expression_depth: usize,
     block_depth: usize,
     type_depth: std::cell::Cell<usize>,
@@ -1082,6 +1129,7 @@ impl<'a> Runtime<'a> {
             output: crate::output::OutputState::new(),
             steps: 0,
             frames: vec![],
+            task_groups: vec![],
             expression_depth: 0,
             block_depth: 0,
             type_depth: std::cell::Cell::new(0),
@@ -1567,6 +1615,13 @@ impl<'a> Runtime<'a> {
                     .unwrap_or(Type::Infer),
             )),
             Value::Weak(weak) => Type::Named("Weak".into(), vec![weak.target_type().clone()]),
+            Value::Task(task) => {
+                let state = task.0.borrow();
+                Type::Named(
+                    "Task".into(),
+                    vec![state.result_type.clone().unwrap_or(Type::Infer)],
+                )
+            }
             Value::Function(name) => {
                 if let Some(function) = self.functions.get(name) {
                     let unknown = function
@@ -2538,10 +2593,48 @@ impl<'a> Runtime<'a> {
                     environment: self.capture_environment(env, &names, e.span)?,
                 })))
             }
-            Spawn(_) => Err(self.error(
-                "spawn not implemented: reference interpreter has no concurrent task runtime",
-                e.span,
-            )),
+            Spawn(body) => {
+                let names = closure_free_variables(&[], body);
+                let environment = self.capture_environment(env, &names, e.span)?;
+                let group = self
+                    .task_groups
+                    .last()
+                    .cloned()
+                    .ok_or_else(|| self.error("spawn requires an active task owner", e.span))?;
+                let state = Rc::new(RefCell::new(TaskState {
+                    outcome: None,
+                    observed: false,
+                    expired: false,
+                    result_type: None,
+                }));
+                group.borrow_mut().tasks.push(Rc::clone(&state));
+                let closure = Value::Closure(Rc::new(ClosureValue {
+                    params: std::vec::Vec::new(),
+                    return_type: Type::Infer,
+                    throws: false,
+                    types: self.current_types(),
+                    body: Rc::from(body.as_slice()),
+                    environment,
+                }));
+                // Deterministic eager schedule: the body runs to completion now
+                // and its business Error/result is stored in the Task handle.
+                match self.call_value(closure, std::vec::Vec::new(), e.span) {
+                    Ok(result) => {
+                        let result_type = self.value_type(&result);
+                        {
+                            let mut state = state.borrow_mut();
+                            state.result_type = Some(result_type);
+                            state.outcome = Some(Ok(result));
+                        }
+                        Ok(Value::Task(TaskValue(state)))
+                    }
+                    Err(Signal::Throw(value, span)) => {
+                        state.borrow_mut().outcome = Some(Err((value, span)));
+                        Ok(Value::Task(TaskValue(state)))
+                    }
+                    Err(signal) => Err(signal),
+                }
+            }
         }
     }
     fn range_bound(
@@ -2973,6 +3066,17 @@ impl<'a> Runtime<'a> {
                 let args = self.call_arguments(&value, args, env, &params, span)?;
                 return self.call_value_typed(value, args, type_args, span);
             }
+            if let Value::Task(task) = &receiver
+                && name == "wait"
+            {
+                if !type_args.is_empty() {
+                    return Err(self.error("wait does not accept generic arguments", span));
+                }
+                let args = self.arguments(args, env)?;
+                self.arity(&args, 0, span)?;
+                self.no_mut(&args, span)?;
+                return self.wait_task(task.clone(), span);
+            }
             let method_key = format!("{}::{name}", receiver.type_name());
             if let Some(f) = self.functions.get(&method_key).cloned() {
                 let Some(first) = f.params.first() else {
@@ -3010,6 +3114,21 @@ impl<'a> Runtime<'a> {
         let params = self.callable_params(&value, span, type_args);
         let args = self.call_arguments(&value, args, env, &params, span)?;
         self.call_value_typed(value, args, type_args, span)
+    }
+    fn wait_task(&mut self, task: TaskValue, span: Span) -> Eval<Value> {
+        let mut state = task.0.borrow_mut();
+        if state.expired {
+            return Err(self.error("task handle has expired", span));
+        }
+        let outcome = state.outcome.clone();
+        match outcome {
+            Some(Ok(value)) => Ok(value),
+            Some(Err((value, error_span))) => {
+                state.observed = true;
+                Err(Signal::Throw(value, error_span))
+            }
+            None => Err(self.error("task wait on incomplete task", span)),
+        }
     }
     fn call_value(&mut self, value: Value, args: Vec<CallArg>, span: Span) -> Eval<Value> {
         self.call_value_typed(value, args, &[], span)
@@ -3291,7 +3410,10 @@ impl<'a> Runtime<'a> {
                 self.bind(&env, &p.name, value, true, Some(ty), p.span)?;
             }
         }
-        match self.block(f.body, &env) {
+        let owner = Rc::new(RefCell::new(RefTaskGroup::default()));
+        self.task_groups.push(Rc::clone(&owner));
+        let result = self.block_group(f.body, &env, Some(owner));
+        match result {
             Err(Signal::Return(v)) => self.coerce(v, f.return_type, f.span),
             Ok(()) if matches!(f.return_type, Type::Unit | Type::Infer) => Ok(Value::Unit),
             Ok(()) => Err(self.error(
@@ -3327,6 +3449,14 @@ impl<'a> Runtime<'a> {
         }
     }
     fn block(&mut self, body: &[Stmt], parent: &Rc<Environment>) -> Eval<()> {
+        self.block_group(body, parent, None)
+    }
+    fn block_group(
+        &mut self,
+        body: &[Stmt],
+        parent: &Rc<Environment>,
+        group: Option<Rc<RefCell<RefTaskGroup>>>,
+    ) -> Eval<()> {
         if self.block_depth >= 24 || self.nesting_units() >= 48 {
             return Err(self.error(
                 "block nesting limit exceeded",
@@ -3334,11 +3464,16 @@ impl<'a> Runtime<'a> {
             ));
         }
         self.block_depth += 1;
-        let result = self.block_inner(body, parent);
+        let result = self.block_inner(body, parent, group);
         self.block_depth -= 1;
         result
     }
-    fn block_inner(&mut self, body: &[Stmt], parent: &Rc<Environment>) -> Eval<()> {
+    fn block_inner(
+        &mut self,
+        body: &[Stmt],
+        parent: &Rc<Environment>,
+        group: Option<Rc<RefCell<RefTaskGroup>>>,
+    ) -> Eval<()> {
         let env = Environment::new(Some(parent.clone()));
         let mut defers = Vec::new();
         let mut result = Ok(());
@@ -3358,6 +3493,22 @@ impl<'a> Runtime<'a> {
             } else if let Err(signal) = self.statement(s, &env) {
                 result = Err(signal);
                 break;
+            }
+        }
+        // Task groups finish before the owning block's deferred cleanup runs.
+        if let Some(group) = group {
+            if let Some(position) = self
+                .task_groups
+                .iter()
+                .rposition(|active| Rc::ptr_eq(active, &group))
+            {
+                self.task_groups.remove(position);
+            }
+            let cancel = matches!(&result, Err(Signal::Throw(..) | Signal::Error(_)));
+            if let Some((value, span)) = finalize_ref_group(&group, cancel)
+                && !cancel
+            {
+                result = Err(Signal::Throw(value, span));
             }
         }
         for (body, span, captured) in defers.into_iter().rev() {
@@ -3412,7 +3563,11 @@ impl<'a> Runtime<'a> {
                 Ok(())
             },
             Break=>Err(Signal::Break(s.span)),Continue=>Err(Signal::Continue(s.span)),Block(body)=>self.block(body,env),
-            Scope(_)=>Err(self.error("scope not implemented: reference interpreter has no structured concurrency runtime",s.span)),
+            Scope(body) => {
+                let group = Rc::new(RefCell::new(RefTaskGroup::default()));
+                self.task_groups.push(Rc::clone(&group));
+                self.block_group(body, env, Some(group))
+            },
             Defer(_)=>Err(self.error("defer must occur in a lexical block",s.span)),
             Match {value,arms}=>{let value=self.eval(value,env)?;for arm in arms {let mut bindings=BTreeMap::new();if self.match_pattern(&arm.pattern,&value,&mut bindings,arm.span,0)? {let local=Environment::new(Some(env.clone()));for (n,v) in bindings {self.bind(&local,&n,v,false,None,arm.span)?}return self.block(&arm.body,&local)}}Err(self.error("non-exhaustive match: no arm matched",s.span))},
         }
@@ -4061,6 +4216,15 @@ impl<'a> Runtime<'a> {
                     }
                     let target_type = Self::refine_weak_type(weak.target_type(), &args[0]);
                     Ok(Value::Weak(weak.with_target_type(target_type)))
+                }
+                "Task" | "__taskThrows" => {
+                    if args.len() != 1 {
+                        return Err(self.error("Task requires exactly one type argument", span));
+                    }
+                    if !matches!(&value, Value::Task(_)) {
+                        return Err(self.error("expected Task handle", span));
+                    }
+                    Ok(value)
                 }
                 "Error" | "std::Error" => {
                     if matches!(&value, Value::Struct { name, fields } if (name == "Error" && matches!(fields.get("message"), Some(Value::String(_)))) || self.error_types.contains(name))

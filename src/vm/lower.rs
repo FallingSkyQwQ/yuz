@@ -641,6 +641,24 @@ impl<'a> Context<'a> {
                     type_argument,
                 )?),
             },
+            Type::Named(n, args) if n == "Task" || n == "__taskThrows" => {
+                if args.len() != 1 {
+                    return Err(LowerError::invalid(
+                        "Task requires exactly one type argument",
+                        span,
+                    ));
+                }
+                ValueType::Task {
+                    result: Box::new(self.convert_type(
+                        &args[0],
+                        span,
+                        depth + 1,
+                        true,
+                        type_argument,
+                    )?),
+                    throws: n == "__taskThrows",
+                }
+            }
             Type::Named(n, args) if n == "Weak" => {
                 if args.len() != 1 {
                     return Err(LowerError::invalid(
@@ -1616,6 +1634,10 @@ fn source_type(ty: &ValueType) -> Type {
         ValueType::Array { element, len } => Type::Array(Box::new(source_type(element)), *len),
         ValueType::Slice { element } => Type::Slice(Box::new(source_type(element))),
         ValueType::Weak { target } => Type::Named("Weak".into(), vec![source_type(target)]),
+        ValueType::Task { result, throws } => Type::Named(
+            if *throws { "__taskThrows" } else { "Task" }.into(),
+            vec![source_type(result)],
+        ),
         ValueType::Function(function) => Type::Function(ast::FunctionType {
             params: function
                 .params
@@ -1698,6 +1720,11 @@ fn infer_instance(
         {
             infer_instance(&args[0], target, names, bindings, span)?
         }
+        (Type::Named(name, args), ValueType::Task { result, .. })
+            if matches!(name.as_str(), "Task" | "__taskThrows") && args.len() == 1 =>
+        {
+            infer_instance(&args[0], result, names, bindings, span)?
+        }
         (Type::Array(t, n), ValueType::Array { element, len }) if n == len => {
             infer_instance(t, element, names, bindings, span)?
         }
@@ -1762,6 +1789,18 @@ fn value_type(ty: &Type, span: Span) -> Result<ValueType> {
         Type::Named(n, args) if n == "List" && args.len() == 1 => ValueType::List {
             element: Box::new(value_type(&args[0], span)?),
         },
+        Type::Named(n, args) if n == "Task" || n == "__taskThrows" => {
+            if args.len() != 1 {
+                return Err(LowerError::invalid(
+                    "Task requires exactly one type argument",
+                    span,
+                ));
+            }
+            ValueType::Task {
+                result: Box::new(value_type(&args[0], span)?),
+                throws: n == "__taskThrows",
+            }
+        }
         Type::Named(n, args) if n == "Weak" => {
             if args.len() != 1 {
                 return Err(LowerError::invalid(
@@ -1877,6 +1916,8 @@ struct Builder<'a, 'b> {
     entry_wraps: Vec<(Register, Register, Span)>,
     place_bindings: BTreeSet<BindingId>,
     place_names: BTreeSet<String>,
+    /// Whether each open `parallel` group may contain a fallible task.
+    task_groups: Vec<bool>,
 }
 fn ast_root_name(e: &Expr) -> Option<&str> {
     match &e.kind {
@@ -2290,6 +2331,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             entry_wraps: Vec::new(),
             place_bindings,
             place_names,
+            task_groups: Vec::new(),
         };
         // Ordinary value parameters that are addressed get a fresh root cell at
         // entry; the parameter slot itself keeps its original by-value ABI.
@@ -2337,6 +2379,57 @@ impl<'a, 'b> Builder<'a, 'b> {
         }
         for (dst, src, span) in std::mem::take(&mut self.entry_wraps) {
             self.emit(Op::PlaceNew { dst, src }, span);
+        }
+        let task_work = has_task_work(&f.body);
+        if task_work {
+            self.push_scope(
+                Scope::default(),
+                f.body.first().map(|s| s.span).unwrap_or(f.span),
+            );
+            let owner_entry = self.emit(Op::TaskOwnerEnter { end: 0 }, f.span);
+            let mut falls = true;
+            for stmt in &f.body {
+                let next = self.stmt(stmt, falls)?;
+                falls &= next;
+            }
+            let owner_end = self.emit(Op::TaskOwnerExit, f.span) as u32;
+            self.code[owner_entry].op = Op::TaskOwnerEnter { end: owner_end };
+            if falls {
+                self.release_scopes(self.scopes.len() - 1, None, f.span);
+            }
+            self.pop_scope(f.span);
+            if self.ret == ValueType::Unit {
+                let src = self.constant(ValueType::Unit, Constant::Unit, f.span)?;
+                self.release_scopes(0, Some(src), f.span);
+                self.emit(Op::Return { src }, f.span);
+            } else if falls {
+                return Err(LowerError::invalid(
+                    format!(
+                        "nonunit function `{}` may fall through without return",
+                        f.name
+                    ),
+                    f.span,
+                ));
+            } else {
+                let target = self.pc();
+                self.emit(Op::Jump { target }, f.span);
+            }
+            return Ok(ir::Function {
+                name: f.name.clone(),
+                params: self.registers[..self.fixed_params]
+                    .iter()
+                    .cloned()
+                    .map(|ty| {
+                        let mutable = matches!(ty, ValueType::Place(_));
+                        ir::Parameter { ty, mutable }
+                    })
+                    .collect(),
+                return_type: self.ret,
+                registers: self.registers,
+                code: self.code,
+                span: f.span,
+                preserve: self.preserve.into_iter().collect(),
+            });
         }
         let falls = self.block(&f.body, true)?;
         if self.ret == ValueType::Unit {
@@ -3484,17 +3577,15 @@ impl<'a, 'b> Builder<'a, 'b> {
             .get(&e.id)
             .cloned()
             .ok_or_else(|| LowerError::invalid("closure has no checked metadata", e.span))?;
-        if closure.task_body {
-            return Err(LowerError::unsupported(
-                "task body closures require task runtime support",
-                e.span,
-            ));
-        }
-        let ExprKind::Closure { params, body, .. } = &e.kind else {
-            return Err(LowerError::invalid(
-                "closure metadata on a non-closure expression",
-                e.span,
-            ));
+        let (params, body, spawn) = match &e.kind {
+            ExprKind::Closure { params, body, .. } => (params.clone(), body.clone(), false),
+            ExprKind::Spawn(body) => (Vec::new(), body.clone(), true),
+            _ => {
+                return Err(LowerError::invalid(
+                    "closure metadata on a non-closure expression",
+                    e.span,
+                ));
+            }
         };
         let mut capture_registers = Vec::new();
         let mut capture_kinds = Vec::new();
@@ -3599,13 +3690,37 @@ impl<'a, 'b> Builder<'a, 'b> {
         }
         let function = self.cx.closure_instance(
             e.id,
-            params.clone(),
-            body.clone(),
+            params,
+            body,
             e.span,
             &callable,
             closure.params.clone(),
             capture_infos,
         )?;
+        if spawn {
+            if callable.throws
+                && let Some(group) = self.task_groups.last_mut()
+            {
+                *group = true;
+            }
+            let dst = self.alloc(
+                ValueType::Task {
+                    result: Box::new(callable.return_type.as_ref().clone()),
+                    throws: callable.throws,
+                },
+                e.span,
+            )?;
+            self.emit(
+                Op::TaskSpawn {
+                    dst,
+                    function,
+                    captures: capture_registers,
+                    kinds: capture_kinds,
+                },
+                e.span,
+            );
+            return Ok(dst);
+        }
         let dst = self.alloc(ValueType::Function(callable), e.span)?;
         self.emit(
             Op::MakeClosure {
@@ -4299,6 +4414,28 @@ impl<'a, 'b> Builder<'a, 'b> {
                 };
                 self.closure_value(e, callable)?
             }
+            ExprKind::Spawn(_) => {
+                let checked =
+                    self.cx.semantics.expressions.get(&e.id).ok_or_else(|| {
+                        LowerError::unsupported("spawn has no checked type", span)
+                    })?;
+                let specialized = super::specialize::ty(&checked.ty, &self.cx.active_bindings);
+                let ValueType::Task { result, throws } = self.cx.value_type(&specialized, span)?
+                else {
+                    return Err(LowerError::invalid(
+                        "spawn has a non-task checked type",
+                        span,
+                    ));
+                };
+                self.closure_value(
+                    e,
+                    ir::CallableType {
+                        params: Vec::new(),
+                        return_type: result,
+                        throws,
+                    },
+                )?
+            }
             ExprKind::Try(inner) => self.expr(inner, expected)?,
             ExprKind::Field { base, name } if name == "message" => {
                 let src = self.expr(base, Some(&ValueType::Error))?;
@@ -4308,7 +4445,6 @@ impl<'a, 'b> Builder<'a, 'b> {
             }
             ExprKind::Array(_)
             | ExprKind::Struct { .. }
-            | ExprKind::Spawn(_)
             | ExprKind::SafeField { .. }
             | ExprKind::Field { .. }
             | ExprKind::Range { .. } => {
@@ -5683,6 +5819,18 @@ impl<'a, 'b> Builder<'a, 'b> {
                 );
                 return Ok(dst);
             }
+            if name == "wait" {
+                if !type_args.is_empty() || !args.is_empty() {
+                    return Err(LowerError::invalid("wait takes no arguments", span));
+                }
+                let task = self.receiver(base)?;
+                let ValueType::Task { result, .. } = self.ty(task).clone() else {
+                    return Err(LowerError::invalid("wait requires Task", span));
+                };
+                let dst = self.alloc(*result, span)?;
+                self.emit(Op::TaskWait { dst, task }, span);
+                return Ok(dst);
+            }
         }
         Err(LowerError::unsupported(
             "method/indirect calls are not supported by bytecode",
@@ -6217,11 +6365,26 @@ impl<'a, 'b> Builder<'a, 'b> {
                     captures: captures.into_iter().collect(),
                 };
             }
-            StmtKind::Scope(_) => {
-                return Err(LowerError::unsupported(
-                    "structured concurrency requires the reference engine",
-                    span,
-                ));
+            StmtKind::Scope(body) => {
+                // Lexical body scope surrounds the task-group control so the
+                // group is finalized before this body's deferred cleanup on
+                // every exit path (normal, return, break/continue, failure).
+                self.push_scope(Scope::default(), span);
+                let entry = self.emit(Op::TaskGroupEnter { end: 0 }, span);
+                self.task_groups.push(false);
+                let mut falls = true;
+                for stmt in body {
+                    let next = self.stmt(stmt, active && falls)?;
+                    falls &= next;
+                }
+                let fallible = self.task_groups.pop().unwrap_or(false);
+                let end = self.emit(Op::TaskGroupExit { fallible }, span) as u32;
+                self.code[entry].op = Op::TaskGroupEnter { end };
+                if falls {
+                    self.release_scopes(self.scopes.len() - 1, None, span);
+                }
+                self.pop_scope(span);
+                return Ok(falls);
             }
         }
         Ok(true)
@@ -6999,6 +7162,69 @@ impl<'a, 'b> Builder<'a, 'b> {
     }
 }
 
+fn has_task_expr(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Spawn(_) => true,
+        ExprKind::Closure { .. } => false,
+        ExprKind::Binary { left, right, .. } | ExprKind::Coalesce { left, right } => {
+            has_task_expr(left) || has_task_expr(right)
+        }
+        ExprKind::Call { callee, args, .. } => {
+            has_task_expr(callee) || args.iter().any(|a| has_task_expr(&a.value))
+        }
+        ExprKind::Field { base, .. }
+        | ExprKind::SafeField { base, .. }
+        | ExprKind::Unary { expr: base, .. }
+        | ExprKind::Try(base)
+        | ExprKind::Cast { expr: base, .. } => has_task_expr(base),
+        ExprKind::Index { base, index } => has_task_expr(base) || has_task_expr(index),
+        ExprKind::Range { start, end, .. } => {
+            start.as_deref().is_some_and(has_task_expr) || end.as_deref().is_some_and(has_task_expr)
+        }
+        ExprKind::Array(values) | ExprKind::Vec(values) => values.iter().any(has_task_expr),
+        ExprKind::Struct { fields, .. } => fields.iter().any(|(_, v)| has_task_expr(v)),
+        _ => false,
+    }
+}
+fn has_task_stmt(s: &Stmt) -> bool {
+    match &s.kind {
+        StmtKind::Scope(_) => true,
+        StmtKind::Let { value, .. } | StmtKind::Expr(value) | StmtKind::Throw(value) => {
+            has_task_expr(value)
+        }
+        StmtKind::Assign { target, value, .. } => has_task_expr(target) || has_task_expr(value),
+        StmtKind::Return(value) => value.as_ref().is_some_and(has_task_expr),
+        StmtKind::TryCatch {
+            body, catch_body, ..
+        } => has_task_work(body) || has_task_work(catch_body),
+        StmtKind::If {
+            condition,
+            then_body,
+            else_body,
+        } => has_task_expr(condition) || has_task_work(then_body) || has_task_work(else_body),
+        StmtKind::While { condition, body } => has_task_expr(condition) || has_task_work(body),
+        StmtKind::For { iterable, body, .. } => has_task_expr(iterable) || has_task_work(body),
+        StmtKind::CFor {
+            init,
+            condition,
+            step,
+            body,
+        } => {
+            init.as_deref().is_some_and(has_task_stmt)
+                || condition.as_ref().is_some_and(has_task_expr)
+                || step.as_deref().is_some_and(has_task_stmt)
+                || has_task_work(body)
+        }
+        StmtKind::Loop(body) | StmtKind::Block(body) | StmtKind::Defer(body) => has_task_work(body),
+        StmtKind::Match { value, arms } => {
+            has_task_expr(value) || arms.iter().any(|arm| has_task_work(&arm.body))
+        }
+        StmtKind::Break | StmtKind::Continue => false,
+    }
+}
+fn has_task_work(body: &[Stmt]) -> bool {
+    body.iter().any(has_task_stmt)
+}
 fn control_body(body: &[Stmt]) -> bool {
     body.iter().any(|s| match &s.kind {
         StmtKind::Throw(_) | StmtKind::TryCatch { .. } | StmtKind::Defer(_) => true,
@@ -7007,12 +7233,12 @@ fn control_body(body: &[Stmt]) -> bool {
             else_body,
             ..
         } => control_body(then_body) || control_body(else_body),
+        StmtKind::Scope(_) => true,
         StmtKind::CFor { body, .. }
         | StmtKind::While { body, .. }
         | StmtKind::For { body, .. }
         | StmtKind::Loop(body)
-        | StmtKind::Block(body)
-        | StmtKind::Scope(body) => control_body(body),
+        | StmtKind::Block(body) => control_body(body),
         StmtKind::Match { arms, .. } => arms.iter().any(|a| control_body(&a.body)),
         _ => false,
     })

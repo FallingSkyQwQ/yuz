@@ -244,6 +244,9 @@ fn validate_type_at(
                 }
                 todo.push((target, depth + 1, product, false));
             }
+            ValueType::Task { result, .. } => {
+                todo.push((result, depth + 1, product, false));
+            }
             ValueType::StructRef {
                 name, arguments, ..
             } => {
@@ -780,6 +783,7 @@ pub fn verify(module: &Module) -> Result<(), Diagnostic> {
             | ValueType::List { element: t }
             | ValueType::Slice { element: t }
             | ValueType::Weak { target: t }
+            | ValueType::Task { result: t, .. }
             | ValueType::Place(t) => todo.push(t),
             ValueType::Function(callable) => {
                 for parameter in &callable.params {
@@ -1346,6 +1350,57 @@ fn validate_instruction(module: &Module, f: &Function, i: &Instruction) -> Resul
             }
             Ok(())
         }
+        Op::TaskSpawn {
+            dst,
+            function,
+            captures,
+            kinds,
+        } => {
+            let T::Task { result, throws } = ty(*dst)? else {
+                return Err(err("task spawn destination must be Task", span));
+            };
+            let callee = module
+                .functions
+                .get(*function as usize)
+                .ok_or_else(|| err("task function ID out of bounds", span))?;
+            let marker = closure_captures(callee)
+                .ok_or_else(|| err("task target must start with Closure marker", span))?
+                as usize;
+            require(
+                captures.len() == marker && kinds.len() == marker,
+                "task capture count mismatch",
+            )?;
+            require(
+                callee.params.len() == marker,
+                "task function has explicit parameters",
+            )?;
+            require(
+                is_fallible(callee) == *throws,
+                "task throws effect mismatch",
+            )?;
+            same(&callee.return_type, result.as_ref())?;
+            for (index, (&source, kind)) in captures.iter().zip(kinds).enumerate() {
+                let param = &callee.params[index];
+                let T::Place(inner) = &param.ty else {
+                    return Err(err("task capture parameter must be a place", span));
+                };
+                match *kind {
+                    CaptureKind::Copy => same(ty(source)?, inner.as_ref())?,
+                    CaptureKind::SharedCell | CaptureKind::Borrowed => {
+                        same(ty(source)?, &param.ty)?
+                    }
+                }
+            }
+            Ok(())
+        }
+        Op::TaskWait { dst, task } => {
+            let T::Task { result, .. } = ty(*task)? else {
+                return Err(err("task wait source must be Task", span));
+            };
+            same(ty(*dst)?, result.as_ref())
+        }
+        Op::TaskOwnerEnter { end } | Op::TaskGroupEnter { end } => target(*end),
+        Op::TaskOwnerExit | Op::TaskGroupExit { .. } => Ok(()),
         Op::Throws | Op::ScopeExit | Op::HandlerExit | Op::CleanupEnd => Ok(()),
         Op::Panic { src } => {
             ty(*src)?;
@@ -1897,6 +1952,8 @@ pub(crate) fn destination(op: &Op) -> Option<Register> {
         | Op::MakeFunction { dst, .. }
         | Op::BindMethod { dst, .. }
         | Op::MakeClosure { dst, .. }
+        | Op::TaskSpawn { dst, .. }
+        | Op::TaskWait { dst, .. }
         | Op::CoerceCallable { dst, .. }
         | Op::CoerceInterface { dst, .. }
         | Op::CoerceInterfaceCollection { dst, .. }
@@ -1973,6 +2030,12 @@ pub(crate) fn reads(op: &Op, mut visit: impl FnMut(Register)) {
         | Op::WeakNew { src, .. }
         | Op::WeakGet { src, .. }
         | Op::Snapshot { src, .. } => visit(*src),
+        Op::TaskWait { task, .. } => visit(*task),
+        Op::TaskSpawn { captures, .. } => {
+            for r in captures {
+                visit(*r);
+            }
+        }
         Op::BindMethod { receiver, .. } | Op::BindInterfaceMethod { receiver, .. } => {
             visit(*receiver)
         }

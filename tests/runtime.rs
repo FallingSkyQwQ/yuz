@@ -306,13 +306,13 @@ fn custom_error_implementation_and_explicit_reference_limits() {
         "struct Failure impl Error {func message() string {panic(\"message defect\");return \"\";}}func main() throws {throw Failure{};}",
         "panic: message defect",
     );
-    rejects(
-        "func main(){parallel {const task=spawn {return;};}}",
-        "structured concurrency runtime",
+    assert_eq!(
+        run("func main(){parallel {const task=spawn {return 3;};assert_eq(task.wait(),3);}}").value,
+        Value::Unit
     );
-    rejects(
-        "func main(){const task=spawn {return;};}",
-        "concurrent task runtime",
+    assert_eq!(
+        run("func main(){const task=spawn {return 4;};assert_eq(task.wait(),4);}").value,
+        Value::Unit
     );
     let p = program("func main(){loop {}} ");
     let options = ExecutionOptions {

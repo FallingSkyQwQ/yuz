@@ -235,6 +235,8 @@ pub enum Value {
     Slice(SliceValue),
     /// Non-owning reference to a List header or View backing range.
     Weak(WeakValue),
+    /// Owner/group-bound structured concurrency task handle.
+    Task(TaskValue),
     /// Named function, bound method or closure value.
     Function(Rc<CallableValue>),
     /// Compiler-internal storage location handle, never a language value.
@@ -372,6 +374,44 @@ impl PartialEq for WeakValue {
             _ => false,
         }
     }
+}
+/// Eagerly completed task cell shared by handle copies. `observed` records a
+/// successful `wait()` of the business failure so group/owner exit does not
+/// rethrow it; `expired` rejects handles after their owner/group finishes.
+#[derive(Clone)]
+pub struct TaskValue(Rc<TaskState>);
+struct TaskState {
+    outcome: RefCell<Option<Result<Value, (Value, Span)>>>,
+    observed: Cell<bool>,
+    expired: Cell<bool>,
+    result_type: ValueType,
+    throws: bool,
+}
+struct TaskGroup {
+    tasks: Vec<Rc<TaskState>>,
+    finalized: bool,
+}
+type GroupRef = Rc<RefCell<TaskGroup>>;
+fn finish_task_group(group: &GroupRef, cancel: bool) -> Option<(Value, Span)> {
+    let tasks = {
+        let mut group = group.borrow_mut();
+        if group.finalized {
+            return None;
+        }
+        group.finalized = true;
+        std::mem::take(&mut group.tasks)
+    };
+    let mut failure = None;
+    for task in tasks {
+        let task_state = &*task;
+        if !cancel && failure.is_none() && !task_state.observed.get() && !task_state.expired.get() {
+            if let Some(Err((value, span))) = &*task_state.outcome.borrow() {
+                failure = Some((value.clone(), *span));
+            }
+        }
+        task_state.expired.set(true);
+    }
+    failure
 }
 impl Value {
     pub fn as_int(&self) -> Option<i64> {
@@ -543,6 +583,7 @@ fn values_equal(
                 .all(|(a, b)| values_equal(a, b, depth + 1, seen))
         }
         (Value::Weak(a), Value::Weak(b)) => a == b,
+        (Value::Task(a), Value::Task(b)) => Rc::ptr_eq(&a.0, &b.0),
         (Value::Function(a), Value::Function(b)) => match (&a.kind, &b.kind) {
             (CallableKind::Closure { .. }, CallableKind::Closure { .. }) => Rc::ptr_eq(a, b),
             (
@@ -642,6 +683,7 @@ fn format_value_inner(
         }
         Value::Place(_) => f.write_str("<place>"),
         Value::Weak(_) => f.write_str("<weak>"),
+        Value::Task(_) => f.write_str("<task>"),
         Value::Function(value) => match &value.kind {
             CallableKind::Closure { .. } => f.write_str("<closure>"),
             CallableKind::Named { name, .. } => write!(f, "<fn {name}>"),
@@ -1732,16 +1774,19 @@ enum Pending {
 }
 enum Control {
     Scope { start: usize, defers: Vec<usize> },
+    TaskOwner { group: GroupRef },
+    TaskGroup { group: GroupRef },
     Handler { start: usize },
     Cleanup { saved: Pending },
 }
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum FrameReturn {
     Entry,
     Register(Register),
     ErrorMessage { dst: Register, span: Span },
     UncaughtError { span: Span },
     HostCallback,
+    Task { task: Rc<TaskState> },
 }
 enum UnwindOutcome {
     Continue,
@@ -1826,6 +1871,20 @@ fn unwind(
                         }
                     }
                 }
+                Control::TaskOwner { group } | Control::TaskGroup { group } => {
+                    frame
+                        .task_groups
+                        .retain(|active| !Rc::ptr_eq(active, &group));
+                    let cancel = matches!(
+                        pending,
+                        Some(Pending::Throw(..)) | Some(Pending::Diagnostic(_))
+                    );
+                    if let Some((value, span)) = finish_task_group(&group, cancel)
+                        && !cancel
+                    {
+                        *pending = Some(Pending::Throw(value, span));
+                    }
+                }
                 Control::Handler { start } => {
                     if matches!(pending, Some(Pending::Throw(..))) {
                         let Some(Pending::Throw(value, _)) = pending.take() else {
@@ -1845,7 +1904,7 @@ fn unwind(
             }
             continue;
         }
-        let return_target = frame.return_target;
+        let return_target = frame.return_target.clone();
         *live_slots -= frame.registers.len();
         let popped = frames.pop().expect("activation was just borrowed");
         // Recycle only the cleared slot buffer; dropping its values happens at
@@ -1856,7 +1915,28 @@ fn unwind(
         if frame_pool.len() < FRAME_POOL_LIMIT && registers.capacity() <= FRAME_POOL_MAX_REGISTERS {
             frame_pool.push(registers);
         }
-        match pending.take().unwrap() {
+        let mut finished = Some(pending.take().unwrap());
+        if let FrameReturn::Task { task } = &return_target {
+            match finished.as_ref() {
+                Some(Pending::Return(_)) => {
+                    let Some(Pending::Return(value)) = finished.take() else {
+                        unreachable!("task return checked above")
+                    };
+                    *task.outcome.borrow_mut() = Some(Ok(value));
+                }
+                Some(Pending::Throw(..)) => {
+                    let Some(Pending::Throw(value, span)) = finished.take() else {
+                        unreachable!("task throw checked above")
+                    };
+                    *task.outcome.borrow_mut() = Some(Err((value, span)));
+                }
+                _ => {}
+            }
+        }
+        let Some(finished) = finished else {
+            return Ok(UnwindOutcome::Continue);
+        };
+        match finished {
             Pending::Return(value) => match return_target {
                 FrameReturn::Register(dst) => {
                     let Some(caller) = frames.last_mut() else {
@@ -1893,6 +1973,9 @@ fn unwind(
                         value,
                         steps,
                     }));
+                }
+                FrameReturn::Task { .. } => {
+                    return Err(error("task frame return was not captured", function.span));
                 }
             },
             Pending::Throw(value, span) if frames.is_empty() => {
@@ -2009,6 +2092,7 @@ struct Frame {
     registers: Vec<Option<Value>>,
     return_target: FrameReturn,
     controls: Vec<Control>,
+    task_groups: Vec<GroupRef>,
     host_operation: Option<collection::HostOperation>,
 }
 impl Frame {
@@ -2033,6 +2117,7 @@ impl Frame {
             registers,
             return_target,
             controls: Vec::new(),
+            task_groups: Vec::new(),
             host_operation: None,
         })
     }
@@ -2155,6 +2240,7 @@ fn enter_error_message_frame(
         registers,
         return_target,
         controls: Vec::new(),
+        task_groups: Vec::new(),
         host_operation: None,
     };
     frames
@@ -2318,6 +2404,7 @@ fn enter_callable_frame(
         registers,
         return_target: FrameReturn::Register(dst),
         controls: Vec::new(),
+        task_groups: Vec::new(),
         host_operation: None,
     };
     frames
@@ -2439,6 +2526,7 @@ fn enter_callback_frame(
         registers,
         return_target: FrameReturn::HostCallback,
         controls: Vec::new(),
+        task_groups: Vec::new(),
         host_operation: None,
     };
     frames
@@ -2596,6 +2684,7 @@ fn contains_aggregate(ty: &ValueType) -> bool {
         | ValueType::Error
         | ValueType::Interface { .. }
         | ValueType::Weak { .. }
+        | ValueType::Task { .. }
         | ValueType::Function(_)
         | ValueType::Place(_) => true,
         ValueType::Nullable(t)
@@ -2656,6 +2745,8 @@ fn execute_inner(
                             | Op::HostCall { .. }
                             | Op::ScopeEnter { .. }
                             | Op::ScopeExit
+                            | Op::TaskGroupEnter { .. }
+                            | Op::TaskGroupExit { .. }
                             | Op::HandlerEnter { .. }
                             | Op::HandlerExit
                             | Op::Defer { .. }
@@ -2672,6 +2763,8 @@ fn execute_inner(
                             | Op::MakeFunction { .. }
                             | Op::BindMethod { .. }
                             | Op::MakeClosure { .. }
+                            | Op::TaskSpawn { .. }
+                            | Op::TaskWait { .. }
                             | Op::CoerceCallable { .. }
                             | Op::CoerceInterface { .. }
                             | Op::CoerceInterfaceCollection { .. }
@@ -3080,6 +3173,122 @@ fn execute_inner(
                     });
                     frame.set(*dst, Value::Function(callable), span)?;
                 }
+                Op::TaskSpawn {
+                    dst,
+                    function: id,
+                    captures,
+                    kinds,
+                } => {
+                    let ValueType::Task { result, throws } =
+                        function.registers[*dst as usize].clone()
+                    else {
+                        return Err(error("task destination is not Task", span));
+                    };
+                    let target = module
+                        .functions
+                        .get(*id as usize)
+                        .ok_or_else(|| error("task function ID out of bounds", span))?;
+                    if target.params.len() != captures.len() {
+                        return Err(error("task capture count mismatch", span));
+                    }
+                    if kinds
+                        .iter()
+                        .any(|kind| matches!(kind, &CaptureKind::Borrowed))
+                    {
+                        return Err(error(
+                            "tasks capturing ref parameter views are not implemented (views must not escape)",
+                            span,
+                        ));
+                    }
+                    let mut capture_values = Vec::new();
+                    capture_values
+                        .try_reserve_exact(captures.len())
+                        .map_err(|_| error("task capture allocation failed", span))?;
+                    for (source, kind) in captures.iter().zip(kinds) {
+                        let value = match *kind {
+                            CaptureKind::Copy => {
+                                let copied = budget.copy(frame.get(*source, span)?, span)?;
+                                Value::Place(PlaceValue::root(copied))
+                            }
+                            CaptureKind::SharedCell => match frame.get(*source, span)? {
+                                Value::Place(place) => Value::Place(place.clone()),
+                                _ => {
+                                    return Err(error(
+                                        "shared task capture requires a location",
+                                        span,
+                                    ));
+                                }
+                            },
+                            CaptureKind::Borrowed => unreachable!("rejected above"),
+                        };
+                        capture_values.push(value);
+                    }
+                    let task = Rc::new(TaskState {
+                        outcome: RefCell::new(None),
+                        observed: Cell::new(false),
+                        expired: Cell::new(false),
+                        result_type: *result,
+                        throws,
+                    });
+                    let group = frame.task_groups.last().cloned().ok_or_else(|| {
+                        error("task spawn requires an active owner or group", span)
+                    })?;
+                    {
+                        let mut active = group.borrow_mut();
+                        active
+                            .tasks
+                            .try_reserve(1)
+                            .map_err(|_| error("task group allocation failed", span))?;
+                        active.tasks.push(Rc::clone(&task));
+                    }
+                    frame.set(*dst, Value::Task(TaskValue(Rc::clone(&task))), span)?;
+                    let next_slots = live_slots
+                        .checked_add(target.registers.len())
+                        .ok_or_else(|| error("live register count overflow", span))?;
+                    check_limit(
+                        frames
+                            .len()
+                            .checked_add(1)
+                            .ok_or_else(|| error("call depth overflow", span))?,
+                        options.call_depth_limit,
+                        "call depth",
+                        span,
+                    )?;
+                    check_limit(
+                        next_slots,
+                        options.limits.live_slots,
+                        "live register count",
+                        span,
+                    )?;
+                    let mut registers = frame_pool.pop().unwrap_or_default();
+                    registers.clear();
+                    if registers.capacity() < target.registers.len() {
+                        registers
+                            .try_reserve_exact(target.registers.len())
+                            .map_err(|_| error("register allocation failed", span))?;
+                    }
+                    registers.extend(capture_values.into_iter().map(Some));
+                    registers.resize_with(target.registers.len(), || None);
+                    let next = Frame {
+                        function: *id as usize,
+                        pc: 0,
+                        registers,
+                        return_target: FrameReturn::Task {
+                            task: Rc::clone(&task),
+                        },
+                        controls: Vec::new(),
+                        task_groups: Vec::new(),
+                        host_operation: None,
+                    };
+                    frames
+                        .try_reserve(1)
+                        .map_err(|_| error("call frame allocation failed", span))?;
+                    frames.push(next);
+                    live_slots = next_slots;
+                    if let Some(native) = dispatcher.as_deref_mut() {
+                        native.on_vm_entry(module, *id);
+                    }
+                }
                 Op::CoerceCallable { dst, src } => {
                     let ValueType::Function(signature) = function.registers[*dst as usize].clone()
                     else {
@@ -3219,6 +3428,27 @@ fn execute_inner(
                 }
                 Op::Throw { src } => {
                     pending = Some(Pending::Throw(frame.get(*src, span)?.clone(), span));
+                }
+                Op::TaskWait { dst, task } => {
+                    let value = frame.get(*task, span)?.clone();
+                    let Value::Task(TaskValue(state)) = value else {
+                        return Err(error("wait requires Task", span));
+                    };
+                    if state.expired.get() {
+                        return Err(error("task handle has expired", span));
+                    }
+                    let outcome = state.outcome.borrow().clone();
+                    match outcome {
+                        Some(Ok(value)) => {
+                            let value = budget.copy(&value, span)?;
+                            frame.set(*dst, value, span)?;
+                        }
+                        Some(Err((value, error_span))) => {
+                            state.observed.set(true);
+                            pending = Some(Pending::Throw(value, error_span));
+                        }
+                        None => return Err(error("task wait on incomplete task", span)),
+                    }
                 }
                 Op::ReadText { dst, key, resource } => {
                     let Value::String(key) = frame.get(*key, span)? else {
@@ -3388,6 +3618,37 @@ fn execute_inner(
                         defers: Vec::new(),
                     });
                     control_units += 1;
+                }
+                Op::TaskOwnerEnter { .. } | Op::TaskGroupEnter { .. } => {
+                    reserve_control(frame, control_units, options.limits.control_records, span)?;
+                    let group = Rc::new(RefCell::new(TaskGroup {
+                        tasks: Vec::new(),
+                        finalized: false,
+                    }));
+                    frame.task_groups.push(Rc::clone(&group));
+                    frame
+                        .controls
+                        .push(if matches!(instruction.op, Op::TaskOwnerEnter { .. }) {
+                            Control::TaskOwner { group }
+                        } else {
+                            Control::TaskGroup { group }
+                        });
+                    control_units += 1;
+                }
+                Op::TaskOwnerExit | Op::TaskGroupExit { .. } => {
+                    let group = match frame.controls.pop() {
+                        Some(Control::TaskOwner { group }) | Some(Control::TaskGroup { group }) => {
+                            group
+                        }
+                        _ => return Err(error("task exit without matching control", span)),
+                    };
+                    control_units -= 1;
+                    frame
+                        .task_groups
+                        .retain(|active| !Rc::ptr_eq(active, &group));
+                    if let Some((value, error_span)) = finish_task_group(&group, false) {
+                        pending = Some(Pending::Throw(value, error_span));
+                    }
                 }
                 Op::ScopeExit => {
                     pending = Some(Pending::Jump {
@@ -3752,6 +4013,7 @@ fn execute_inner(
                         registers,
                         return_target: FrameReturn::Register(*dst),
                         controls: Vec::new(),
+                        task_groups: Vec::new(),
                         host_operation: None,
                     };
                     frames
@@ -3841,6 +4103,7 @@ fn execute_inner(
                         registers,
                         return_target: FrameReturn::Register(*dst),
                         controls: Vec::new(),
+                        task_groups: Vec::new(),
                         host_operation: None,
                     };
                     frames
@@ -4199,6 +4462,9 @@ fn value_matches_type_at(module: &Module, value: &Value, ty: &ValueType, depth: 
                 || super::ir::callable_compatible(&value.signature, callable)
         }
         (Value::Weak(weak), ValueType::Weak { target }) => target.as_ref() == weak.target_type(),
+        (Value::Task(task), ValueType::Task { result, throws }) => {
+            task.0.throws == *throws && &task.0.result_type == result.as_ref()
+        }
         (Value::Enum(value), ty) if ty.is_enum() => {
             if &value.layout.ty != ty {
                 return false;

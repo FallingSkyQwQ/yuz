@@ -173,6 +173,10 @@ fn optimize_function(
             instruction.op,
             Op::ScopeEnter { .. }
                 | Op::ScopeExit
+                | Op::TaskOwnerEnter { .. }
+                | Op::TaskOwnerExit
+                | Op::TaskGroupEnter { .. }
+                | Op::TaskGroupExit { .. }
                 | Op::HandlerEnter { .. }
                 | Op::HandlerExit
                 | Op::Defer { .. }
@@ -260,6 +264,9 @@ fn optimize_function(
         match &mut instruction.op {
             Op::Jump { target } | Op::Transfer { target } => *target = targets[*target as usize],
             Op::ScopeEnter { end, .. } | Op::Defer { end, .. } => *end = targets[*end as usize],
+            Op::TaskOwnerEnter { end } | Op::TaskGroupEnter { end } => {
+                *end = targets[*end as usize];
+            }
             Op::HandlerEnter { end, target, .. } => {
                 *end = targets[*end as usize];
                 *target = targets[*target as usize];

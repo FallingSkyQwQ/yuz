@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 pub type Register = u32;
 pub type FunctionId = u32;
-pub const FORMAT_VERSION: u32 = 12;
+pub const FORMAT_VERSION: u32 = 13;
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct CallableParameter {
     pub ty: ValueType,
@@ -126,6 +126,12 @@ pub enum ValueType {
     Weak {
         target: Box<ValueType>,
     },
+    /// Structured concurrency task handle. `throws` corresponds to the
+    /// internal `__taskThrows` source type; handles are owner/group bound.
+    Task {
+        result: Box<ValueType>,
+        throws: bool,
+    },
     /// Named function, bound method or anonymous closure value.
     Function(CallableType),
     /// Top-level storage location handle. Only valid for parameters and registers.
@@ -170,6 +176,7 @@ impl ValueType {
                     | Self::Array { .. }
                     | Self::Slice { .. }
                     | Self::Weak { .. }
+                    | Self::Task { .. }
                     | Self::Function(_)
                     | Self::Struct { .. }
                     | Self::StructRef { .. }
@@ -268,6 +275,20 @@ pub enum Op {
         function: FunctionId,
         captures: Vec<Register>,
         kinds: Vec<CaptureKind>,
+    },
+    /// Eagerly create and run a structured task bound to the current owner or
+    /// group. The child uses the closure capture ABI and stores its business
+    /// result or Error in a Task handle; diagnostics still abort execution.
+    TaskSpawn {
+        dst: Register,
+        function: FunctionId,
+        captures: Vec<Register>,
+        kinds: Vec<CaptureKind>,
+    },
+    /// Observe/wait on a Task handle; may rethrow its stored business Error.
+    TaskWait {
+        dst: Register,
+        task: Register,
     },
     /// Adopt a declared callable signature while preserving value identity.
     CoerceCallable {
@@ -429,6 +450,18 @@ pub enum Op {
         dst: Register,
         base: Register,
         callback: Register,
+    },
+    /// Paired lexical regions for task owner/group lifecycle. Groups finish
+    /// before deferred cleanup and propagate the first unobserved failure.
+    TaskOwnerEnter {
+        end: u32,
+    },
+    TaskOwnerExit,
+    TaskGroupEnter {
+        end: u32,
+    },
+    TaskGroupExit {
+        fallible: bool,
     },
     /// Paired lexical region; owners are released only after its defers.
     ScopeEnter {
