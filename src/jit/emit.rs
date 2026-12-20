@@ -1,20 +1,29 @@
-//! Verified, bounded LLVM text for scalar bytecode kernels.
-//! Eligible scalar functions may make direct native calls to other eligible
-//! scalar functions in an acyclic call graph. Native scalar builtins are Abs,
-//! Sqrt, Min, Max, IsFinite, IsNaN, Assert, AssertEq, the rounding family
-//! Floor, Ceil, Round and Trunc, and the math builtins Pow, Sin, Cos, Tan,
-//! Asin, Acos, Atan, Atan2, Exp, Log, Log10, Log2, Sinh, Cosh and Tanh.
-//! Transcendental math and float remainder call host runtime wrapper symbols
-//! (`@yuz_rt_*`) registered as absolute symbols in the JITDylib; no direct
-//! dynamic libm lookup occurs. Trap emits terminal status 6 without embedding
-//! its message in IR: the caller reads the diagnostic from the trap
-//! instruction at the reported PC, so direct native calls to trap-containing
-//! functions are declined. Print, Println, heap, managed, unsupported and
+//! Verified, bounded LLVM text for scalar and immutable String bytecode
+//! kernels. Eligible scalar/string functions may make direct native calls to
+//! other eligible scalar/string functions in an acyclic call graph. Native
+//! scalar builtins are Abs, Sqrt, Min, Max, IsFinite, IsNaN, Assert,
+//! AssertEq, the rounding family Floor, Ceil, Round and Trunc, and the math
+//! builtins Pow, Sin, Cos, Tan, Asin, Acos, Atan, Atan2, Exp, Log, Log10,
+//! Log2, Sinh, Cosh and Tanh. Native immutable-String support covers String
+//! parameters/returns/registers, String constants, `len` (Unicode scalar
+//! count), String concatenation and ordering/equality, `assert_eq`, and the
+//! string builtins Contains, StartsWith, EndsWith, IndexOf, LastIndexOf,
+//! Trim, TrimStart, TrimEnd, ToLower, ToUpper and Replace. Each String
+//! register owns one strong `Rc<HeapString>` reference: entries retain
+//! borrowed argument handles, register writes release the previous pointer,
+//! returns move ownership into `%out`, and every return/error exit releases
+//! still-owned registers. Transcendental math, float remainder and String
+//! helpers call host runtime wrapper symbols (`@yuz_rt_*`) registered as
+//! absolute symbols in the JITDylib; no direct dynamic libm lookup occurs.
+//! Trap emits terminal status 6 without embedding its message in IR: the call
+//! reads the diagnostic from the trap instruction at the reported PC, so
+//! direct native calls to trap-containing functions are declined. Print,
+//! Println, List/View/Array/Slice/Index/Get/Clone and other managed or
 //! effectful operations stay VM-executed. No execution, loader, dispatcher
 //! fallback, target selection or LLVM binding. OSR emission adds one
-//! `@yuz_osr_{id}_{target}` entry symbol per static backward branch target of an
-//! explicitly selected function, using the same scalar kernel ABI with every
-//! register slot decoded from `%args`.
+//! `@yuz_osr_{id}_{target}` entry symbol per static backward branch target of
+//! an explicitly selected function, using the same kernel ABI with every
+//! register slot decoded from `%args` and String slots retained on entry.
 use crate::{
     ast::{BinaryOp, Diagnostic, Span, UnaryOp},
     vm::{ir::*, verify},
@@ -72,10 +81,13 @@ fn scalar(ty: &ValueType) -> bool {
             | ValueType::Float { bits: 32 | 64 }
     )
 }
-fn scalar_candidate(f: &Function) -> bool {
-    scalar(&f.return_type)
-        && f.params.iter().all(|p| scalar(&p.ty))
-        && f.registers.iter().all(scalar)
+fn native_type(ty: &ValueType) -> bool {
+    scalar(ty) || matches!(ty, ValueType::String)
+}
+fn native_candidate(f: &Function) -> bool {
+    native_type(&f.return_type)
+        && f.params.iter().all(|p| native_type(&p.ty))
+        && f.registers.iter().all(native_type)
         && f.code.iter().all(|i| {
             matches!(
                 i.op,
@@ -89,6 +101,7 @@ fn scalar_candidate(f: &Function) -> bool {
                     | Op::Branch { .. }
                     | Op::Call { .. }
                     | Op::Return { .. }
+                    | Op::Len { .. }
                     | Op::Trap { .. }
                     | Op::Builtin {
                         builtin: Builtin::Abs
@@ -117,7 +130,18 @@ fn scalar_candidate(f: &Function) -> bool {
                             | Builtin::Log2
                             | Builtin::Sinh
                             | Builtin::Cosh
-                            | Builtin::Tanh,
+                            | Builtin::Tanh
+                            | Builtin::Contains
+                            | Builtin::StartsWith
+                            | Builtin::EndsWith
+                            | Builtin::IndexOf
+                            | Builtin::LastIndexOf
+                            | Builtin::Trim
+                            | Builtin::TrimStart
+                            | Builtin::TrimEnd
+                            | Builtin::ToLower
+                            | Builtin::ToUpper
+                            | Builtin::Replace,
                         ..
                     }
             )
@@ -131,22 +155,30 @@ fn ty(ty: &ValueType) -> String {
         ValueType::Int { bits, .. } => format!("i{bits}"),
         ValueType::Float { bits: 32 } => "float".into(),
         ValueType::Float { bits: 64 } => "double".into(),
-        _ => unreachable!("only verified scalar functions are emitted"),
+        ValueType::String => "ptr".into(),
+        _ => unreachable!("only verified scalar/string functions are emitted"),
     }
 }
 
 /// Verify every function before eligibility selection. Skipped functions have
 /// no kernel symbol: the parent's dispatcher may decline them with None.
-/// A scalar function is eligible only when every transitive direct call target
-/// is also an eligible scalar function and the call graph is acyclic. Calls to
-/// non-scalar/unsupported targets and direct/indirect recursion decline the
-/// whole calling chain, keeping VM call-depth/stack safety intact. Supported
-/// native scalar builtins are Abs, Sqrt, Min, Max, IsFinite, IsNaN, Assert,
-/// AssertEq, Floor, Ceil, Round, Trunc, Pow, Sin, Cos, Tan, Asin, Acos, Atan,
-/// Atan2, Exp, Log, Log10, Log2, Sinh, Cosh and Tanh; other builtins
-/// (Print/Println and string operations) stay VM-executed. Float remainder and
-/// transcendental math call host runtime wrappers registered as absolute
-/// symbols in the JITDylib. Trap instructions are emitted as terminal status 6.
+/// A scalar or immutable-String function is eligible only when every
+/// transitive direct call target is also an eligible scalar/String function
+/// and the call graph is acyclic. Calls to other types/unsupported targets and
+/// direct/indirect recursion decline the whole calling chain, keeping VM
+/// call-depth/stack safety intact. Supported native scalar builtins are Abs,
+/// Sqrt, Min, Max, IsFinite, IsNaN, Assert, AssertEq, Floor, Ceil, Round,
+/// Trunc, Pow, Sin, Cos, Tan, Asin, Acos, Atan, Atan2, Exp, Log, Log10, Log2,
+/// Sinh, Cosh and Tanh. Native String support covers String constants, `len`
+/// on String (Unicode scalar count), String `+` concatenation and content
+/// equality/ordering, string `assert_eq`, and the string builtins Contains,
+/// StartsWith, EndsWith, IndexOf, LastIndexOf, Trim, TrimStart, TrimEnd,
+/// ToLower, ToUpper and Replace, backed by immutable `Rc<HeapString>`
+/// ownership helpers. Print/Println, List/View/Array/Slice/Index/Get/Clone,
+/// Split/Chars/Join and other managed or effectful operations stay
+/// VM-executed. Float remainder, transcendental math and String helpers call
+/// host runtime wrappers registered as absolute symbols in the JITDylib. Trap
+/// instructions are emitted as terminal status 6.
 /// A function that
 /// directly calls a trap-containing function is declined so the dispatcher can
 /// map status 6 back to the trap instruction's own PC and message; that also
@@ -154,17 +186,19 @@ fn ty(ty: &ValueType) -> String {
 /// trap-containing function that calls another trap-containing function is
 /// declined conservatively as well. Trap-containing functions that call no
 /// trap-containing function remain eligible as dispatcher-called targets, and
-/// they may still directly call ordinary eligible scalar helpers.
+/// they may still directly call ordinary eligible helpers.
 /// Kernel ABI: char values use i32 Unicode scalar code points in u64 bit
-/// slots; u64 arguments carry accumulated saturating steps; i32 status is
-/// 0 success, 2 division by zero, 3 invalid Unicode scalar cast, 4 assertion
-/// failed, 5 assert_eq failed or 6 terminal trap diagnostic whose message is
-/// read from the trap instruction at the reported PC. On error out contains
-/// the failing PC.
+/// slots; String handles are borrowed `Rc<HeapString>` pointer bits in u64
+/// slots and `%out` (entry retains, return transfers ownership); u64 arguments
+/// carry accumulated saturating steps; i32 status is 0 success, 2 division by
+/// zero, 3 invalid Unicode scalar cast, 4 assertion failed, 5 assert_eq failed
+/// or 6 terminal trap diagnostic whose message is read from the trap
+/// instruction at the reported PC. On error out contains the failing PC and
+/// all still-owned String registers have been released.
 pub fn eligible_functions(module: &Module) -> Result<Vec<FunctionId>, Diagnostic> {
     verify::verify(module)?;
     let count = module.functions.len();
-    let base: Vec<bool> = module.functions.iter().map(scalar_candidate).collect();
+    let base: Vec<bool> = module.functions.iter().map(native_candidate).collect();
     let trap: Vec<bool> = module
         .functions
         .iter()
@@ -258,8 +292,8 @@ pub fn emit_functions(module: &Module, selected: &[FunctionId]) -> Result<Emissi
     let (functions, _) = select_functions(module, selected)?;
     render(module, functions, &BTreeSet::new())
 }
-/// Emit one selected eligible scalar function plus its transitive eligible
-/// scalar callees, adding `@yuz_osr_{id}_{target}` entries for every static
+/// Emit one selected eligible scalar/String function plus its transitive
+/// eligible callees, adding `@yuz_osr_{id}_{target}` entries for every static
 /// backward branch target of the selected function itself.
 pub fn emit_function_with_osr(
     module: &Module,
@@ -334,6 +368,8 @@ fn render(
         span: Span::default(),
     };
     let mut intrinsics = BTreeSet::new();
+    let mut globals = Vec::new();
+    let mut next_string = 0u64;
     let mut osr = Vec::new();
     for &id in &functions {
         let f = &module.functions[id as usize];
@@ -342,6 +378,8 @@ fn render(
             f,
             text: &mut text,
             intrinsics: &mut intrinsics,
+            globals: &mut globals,
+            next_string: &mut next_string,
             next_value: 0,
         }
         .emit(id)?;
@@ -352,12 +390,17 @@ fn render(
                     f,
                     text: &mut text,
                     intrinsics: &mut intrinsics,
+                    globals: &mut globals,
+                    next_string: &mut next_string,
                     next_value: 0,
                 }
                 .emit_osr(id, target)?;
                 osr.push((id, target));
             }
         }
+    }
+    for global in globals {
+        text.line(format_args!("{global}"))?;
     }
     for declaration in intrinsics {
         text.line(format_args!("{declaration}"))?;
@@ -372,9 +415,13 @@ fn render(
 struct Kernel<'a> {
     // Each kernel maps char registers to i32 code points and exposes the u64
     // slot ABI documented on eligible_functions, including terminal statuses.
+    // String registers hold owned Rc<HeapString> pointers; prologue/assign/
+    // return/error paths maintain one strong reference per live register.
     f: &'a Function,
     text: &'a mut Text,
     intrinsics: &'a mut BTreeSet<String>,
+    globals: &'a mut Vec<String>,
+    next_string: &'a mut u64,
     next_value: u64,
 }
 impl Kernel<'_> {
@@ -384,14 +431,91 @@ impl Kernel<'_> {
         self.text.line(format_args!("  {name} = {operation}"))?;
         Ok(name)
     }
+    fn declare(&mut self, declaration: &str) {
+        self.intrinsics.insert(declaration.to_string());
+    }
     fn load(&mut self, r: Register) -> Result<String, Diagnostic> {
         let t = ty(&self.f.registers[r as usize]);
         self.value(format_args!("load {t}, ptr %r{r}"))
     }
-    fn store(&mut self, r: Register, value: &str) -> Result<(), Diagnostic> {
+    fn raw_store(&mut self, r: Register, value: &str) -> Result<(), Diagnostic> {
         let t = ty(&self.f.registers[r as usize]);
         self.text
             .line(format_args!("  store {t} {value}, ptr %r{r}"))
+    }
+    fn call_release(&mut self, ptr: &str) -> Result<(), Diagnostic> {
+        self.declare("declare void @yuz_rt_string_release(ptr)");
+        self.text.line(format_args!(
+            "  call void @yuz_rt_string_release(ptr {ptr})"
+        ))?;
+        Ok(())
+    }
+    fn retain(&mut self, ptr: &str) -> Result<String, Diagnostic> {
+        self.declare("declare ptr @yuz_rt_string_retain(ptr)");
+        self.value(format_args!("call ptr @yuz_rt_string_retain(ptr {ptr})"))
+    }
+    fn release_all_strings(&mut self, except: Option<Register>) -> Result<(), Diagnostic> {
+        for (r, register) in self.f.registers.iter().enumerate() {
+            if *register == ValueType::String && Some(r as Register) != except {
+                let ptr = self.value(format_args!("load ptr, ptr %r{r}"))?;
+                self.call_release(&ptr)?;
+            }
+        }
+        Ok(())
+    }
+    fn release_register(&mut self, r: Register) -> Result<(), Diagnostic> {
+        let ptr = self.value(format_args!("load ptr, ptr %r{r}"))?;
+        self.call_release(&ptr)
+    }
+    fn assign(&mut self, r: Register, value: &str) -> Result<(), Diagnostic> {
+        if self.f.registers[r as usize] == ValueType::String {
+            self.release_register(r)?;
+        }
+        self.raw_store(r, value)
+    }
+    fn string_global(&mut self, value: &str) -> String {
+        let index = *self.next_string;
+        *self.next_string += 1;
+        let name = format!("yuz_string_{index}");
+        let bytes = value.as_bytes();
+        let (array_len, escaped) = if bytes.is_empty() {
+            (1usize, "\\00".to_string())
+        } else {
+            let mut escaped = String::with_capacity(bytes.len() * 2);
+            for &byte in bytes {
+                match byte {
+                    0x20..=0x7e if byte != b'"' && byte != b'\\' => escaped.push(byte as char),
+                    _ => {
+                        escaped.push('\\');
+                        escaped.push_str(&format!("{byte:02x}"));
+                    }
+                }
+            }
+            (bytes.len(), escaped)
+        };
+        self.globals.push(format!(
+            "@{name} = private unnamed_addr constant [{array_len} x i8] c\"{escaped}\", align 1"
+        ));
+        name
+    }
+    fn string_bool_call(&mut self, symbol: &str, a: &str, b: &str) -> Result<String, Diagnostic> {
+        self.declare(&format!("declare i32 @{symbol}(ptr, ptr)"));
+        let result = self.value(format_args!("call i32 @{symbol}(ptr {a}, ptr {b})"))?;
+        self.value(format_args!("icmp ne i32 {result}, 0"))
+    }
+    fn string_i64_call(&mut self, symbol: &str, a: &str, b: &str) -> Result<String, Diagnostic> {
+        self.declare(&format!("declare i64 @{symbol}(ptr, ptr)"));
+        self.value(format_args!("call i64 @{symbol}(ptr {a}, ptr {b})"))
+    }
+    fn string_owned_call(&mut self, symbol: &str, args: &[&str]) -> Result<String, Diagnostic> {
+        let parameters = vec!["ptr"; args.len()].join(", ");
+        self.declare(&format!("declare ptr @{symbol}({parameters})"));
+        let arguments = args
+            .iter()
+            .map(|arg| format!("ptr {arg}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.value(format_args!("call ptr @{symbol}({arguments})"))
     }
     fn emit(&mut self, id: FunctionId) -> Result<(), Diagnostic> {
         self.define(id, None)
@@ -412,6 +536,13 @@ impl Kernel<'_> {
         for (r, register) in self.f.registers.iter().enumerate() {
             self.text
                 .line(format_args!("  %r{r} = alloca {}", ty(register)))?;
+            if *register == ValueType::String {
+                // Every String register starts as an owned null handle so any
+                // path that assigns, releases or releases-all never reads an
+                // uninitialized alloca.
+                self.text
+                    .line(format_args!("  store ptr null, ptr %r{r}"))?;
+            }
         }
         // Per-callsite argument/result scratch lives in the entry prologue so
         // direct calls inside loops reuse fixed stack slots instead of growing it.
@@ -429,22 +560,37 @@ impl Kernel<'_> {
             for (r, register) in self.f.registers.iter().enumerate() {
                 let pointer = self.value(format_args!("getelementptr i64, ptr %args, i64 {r}"))?;
                 let raw = self.value(format_args!("load i64, ptr {pointer}, align 8"))?;
-                let value = self.decode(register, &raw)?;
-                self.store(r as Register, &value)?;
+                if *register == ValueType::String {
+                    let borrowed = self.value(format_args!("inttoptr i64 {raw} to ptr"))?;
+                    let owned = self.retain(&borrowed)?;
+                    self.raw_store(r as Register, &owned)?;
+                } else {
+                    let value = self.decode(register, &raw)?;
+                    self.raw_store(r as Register, &value)?;
+                }
             }
             self.text.line(format_args!("  br label %bb{target}"))?;
         } else {
             for (r, parameter) in self.f.params.iter().enumerate() {
                 let r = r as Register;
-                let value = if parameter.ty == ValueType::Unit {
-                    "0".into()
-                } else {
+                if parameter.ty == ValueType::String {
                     let pointer =
                         self.value(format_args!("getelementptr i64, ptr %args, i64 {r}"))?;
                     let raw = self.value(format_args!("load i64, ptr {pointer}, align 8"))?;
-                    self.decode(&parameter.ty, &raw)?
-                };
-                self.store(r, &value)?;
+                    let borrowed = self.value(format_args!("inttoptr i64 {raw} to ptr"))?;
+                    let owned = self.retain(&borrowed)?;
+                    self.raw_store(r, &owned)?;
+                } else {
+                    let value = if parameter.ty == ValueType::Unit {
+                        "0".into()
+                    } else {
+                        let pointer =
+                            self.value(format_args!("getelementptr i64, ptr %args, i64 {r}"))?;
+                        let raw = self.value(format_args!("load i64, ptr {pointer}, align 8"))?;
+                        self.decode(&parameter.ty, &raw)?
+                    };
+                    self.raw_store(r, &value)?;
+                }
             }
             self.text.line(format_args!("  br label %bb0"))?;
         }
@@ -471,6 +617,9 @@ impl Kernel<'_> {
         self.text.line(format_args!(""))
     }
     fn status(&mut self, pc: usize, status: u8) -> Result<(), Diagnostic> {
+        // Error exits are terminal: every still-owned String register is
+        // released before reporting the failing PC.
+        self.release_all_strings(None)?;
         self.text
             .line(format_args!("  store i64 {pc}, ptr %out, align 8"))?;
         self.text.line(format_args!("  ret i32 {status}"))
@@ -486,12 +635,19 @@ impl Kernel<'_> {
     fn instruction(&mut self, pc: usize, op: &Op) -> Result<(), Diagnostic> {
         match op {
             Op::Drop { src } => {
-                let zero = if matches!(self.f.registers[*src as usize], ValueType::Float { .. }) {
-                    "0.000000e+00"
+                if self.f.registers[*src as usize] == ValueType::String {
+                    let ptr = self.load(*src)?;
+                    self.call_release(&ptr)?;
+                    self.raw_store(*src, "null")?;
                 } else {
-                    "0"
-                };
-                self.store(*src, zero)?;
+                    let zero = if matches!(self.f.registers[*src as usize], ValueType::Float { .. })
+                    {
+                        "0.000000e+00"
+                    } else {
+                        "0"
+                    };
+                    self.raw_store(*src, zero)?;
+                }
             }
             Op::Constant { dst, value } => {
                 let value = match (value, &self.f.registers[*dst as usize]) {
@@ -512,13 +668,26 @@ impl Kernel<'_> {
                     (Constant::Float(v), ValueType::Float { bits: 64 }) => {
                         self.value(format_args!("bitcast i64 {} to double", v.to_bits()))?
                     }
-                    _ => unreachable!("verified scalar constant"),
+                    (Constant::String(v), ValueType::String) => {
+                        let global = self.string_global(v);
+                        self.declare("declare ptr @yuz_rt_string_new(ptr, i64)");
+                        self.value(format_args!(
+                            "call ptr @yuz_rt_string_new(ptr @{global}, i64 {})",
+                            v.len()
+                        ))?
+                    }
+                    _ => unreachable!("verified scalar/string constant"),
                 };
-                self.store(*dst, &value)?;
+                self.assign(*dst, &value)?;
             }
             Op::Copy { dst, src } => {
                 let value = self.load(*src)?;
-                self.store(*dst, &value)?;
+                let value = if self.f.registers[*src as usize] == ValueType::String {
+                    self.retain(&value)?
+                } else {
+                    value
+                };
+                self.assign(*dst, &value)?;
             }
             Op::Unary { dst, op, src } => {
                 let value = self.load(*src)?;
@@ -531,7 +700,7 @@ impl Kernel<'_> {
                     (UnaryOp::Neg, _) => self.value(format_args!("sub {t} 0, {value}"))?,
                     (UnaryOp::Not, _) => self.value(format_args!("xor {t} {value}, -1"))?,
                 };
-                self.store(*dst, &value)?;
+                self.assign(*dst, &value)?;
             }
             Op::Binary {
                 dst,
@@ -543,14 +712,23 @@ impl Kernel<'_> {
                 let b = self.load(*right)?;
                 let source = self.f.registers[*left as usize].clone();
                 let value = self.binary(pc, *op, &source, &a, &b)?;
-                self.store(*dst, &value)?;
+                self.assign(*dst, &value)?;
             }
             Op::Cast { dst, src } => {
                 let value = self.load(*src)?;
                 let source = self.f.registers[*src as usize].clone();
                 let target = self.f.registers[*dst as usize].clone();
                 let value = self.cast(pc, &source, &target, &value)?;
-                self.store(*dst, &value)?;
+                self.assign(*dst, &value)?;
+            }
+            Op::Len { dst, base } => {
+                debug_assert_eq!(self.f.registers[*base as usize], ValueType::String);
+                let base_ptr = self.load(*base)?;
+                self.declare("declare i64 @yuz_rt_string_char_len(ptr)");
+                let len = self.value(format_args!(
+                    "call i64 @yuz_rt_string_char_len(ptr {base_ptr})"
+                ))?;
+                self.assign(*dst, &len)?;
             }
             Op::Jump { target } => return self.text.line(format_args!("  br label %bb{target}")),
             Op::Branch {
@@ -586,6 +764,9 @@ impl Kernel<'_> {
                     "  br i1 {failed}, label %call_failed{pc}, label %call_ok{pc}"
                 ))?;
                 self.text.line(format_args!("call_failed{pc}:"))?;
+                // The callee released its own registers before returning a
+                // nonzero status; release all still-owned caller registers too.
+                self.release_all_strings(None)?;
                 // Propagate any callee terminal status unchanged; the caller's
                 // call PC determines the diagnostic span at this boundary.
                 self.text
@@ -595,7 +776,7 @@ impl Kernel<'_> {
                 let raw = self.value(format_args!("load i64, ptr %call_out_{pc}, align 8"))?;
                 let target = self.f.registers[*dst as usize].clone();
                 let value = self.decode(&target, &raw)?;
-                self.store(*dst, &value)?;
+                self.assign(*dst, &value)?;
             }
             Op::Return { src } => {
                 let value = self.load(*src)?;
@@ -603,6 +784,15 @@ impl Kernel<'_> {
                 let raw = self.encode(&source, &value)?;
                 self.text
                     .line(format_args!("  store i64 {raw}, ptr %out, align 8"))?;
+                let moved = if matches!(source, ValueType::String) {
+                    // Move ownership out: clear the source slot without
+                    // releasing it, then release every other String register.
+                    self.raw_store(*src, "null")?;
+                    Some(*src)
+                } else {
+                    None
+                };
+                self.release_all_strings(moved)?;
                 return self.text.line(format_args!("  ret i32 0"));
             }
             Op::Trap { .. } => return self.status(pc, 6),
@@ -616,7 +806,7 @@ impl Kernel<'_> {
                     self.text.line(format_args!("assert_failed{pc}:"))?;
                     self.status(pc, 4)?;
                     self.text.line(format_args!("assert_ok{pc}:"))?;
-                    self.store(*dst, "0")?;
+                    self.assign(*dst, "0")?;
                     return self.fallthrough(pc);
                 }
                 if *builtin == Builtin::AssertEq {
@@ -635,7 +825,8 @@ impl Kernel<'_> {
                             let t = ty(&source);
                             self.value(format_args!("fcmp oeq {t} {a}, {b}"))?
                         }
-                        _ => unreachable!("verified scalar assert_eq operands"),
+                        ValueType::String => self.string_bool_call("yuz_rt_string_eq", &a, &b)?,
+                        _ => unreachable!("verified scalar/string assert_eq operands"),
                     };
                     self.text.line(format_args!(
                         "  br i1 {equal}, label %assert_eq_ok{pc}, label %assert_eq_failed{pc}"
@@ -643,11 +834,57 @@ impl Kernel<'_> {
                     self.text.line(format_args!("assert_eq_failed{pc}:"))?;
                     self.status(pc, 5)?;
                     self.text.line(format_args!("assert_eq_ok{pc}:"))?;
-                    self.store(*dst, "0")?;
+                    self.assign(*dst, "0")?;
                     return self.fallthrough(pc);
                 }
                 let source = self.f.registers[args[0] as usize].clone();
                 let value = match builtin {
+                    Builtin::Contains | Builtin::StartsWith | Builtin::EndsWith => {
+                        let a = self.load(args[0])?;
+                        let b = self.load(args[1])?;
+                        let symbol = match builtin {
+                            Builtin::Contains => "yuz_rt_string_contains",
+                            Builtin::StartsWith => "yuz_rt_string_starts_with",
+                            Builtin::EndsWith => "yuz_rt_string_ends_with",
+                            _ => unreachable!(),
+                        };
+                        self.string_bool_call(symbol, &a, &b)?
+                    }
+                    Builtin::IndexOf | Builtin::LastIndexOf => {
+                        let a = self.load(args[0])?;
+                        let b = self.load(args[1])?;
+                        let symbol = if *builtin == Builtin::IndexOf {
+                            "yuz_rt_string_index_of"
+                        } else {
+                            "yuz_rt_string_last_index_of"
+                        };
+                        self.string_i64_call(symbol, &a, &b)?
+                    }
+                    Builtin::Trim
+                    | Builtin::TrimStart
+                    | Builtin::TrimEnd
+                    | Builtin::ToLower
+                    | Builtin::ToUpper => {
+                        let a = self.load(args[0])?;
+                        let symbol = match builtin {
+                            Builtin::Trim => "yuz_rt_string_trim",
+                            Builtin::TrimStart => "yuz_rt_string_trim_start",
+                            Builtin::TrimEnd => "yuz_rt_string_trim_end",
+                            Builtin::ToLower => "yuz_rt_string_to_lower",
+                            Builtin::ToUpper => "yuz_rt_string_to_upper",
+                            _ => unreachable!(),
+                        };
+                        self.string_owned_call(symbol, &[a.as_str()])?
+                    }
+                    Builtin::Replace => {
+                        let a = self.load(args[0])?;
+                        let from = self.load(args[1])?;
+                        let to = self.load(args[2])?;
+                        self.string_owned_call(
+                            "yuz_rt_string_replace",
+                            &[a.as_str(), from.as_str(), to.as_str()],
+                        )?
+                    }
                     Builtin::Abs => {
                         let value = self.load(args[0])?;
                         self.abs(&source, &value)?
@@ -740,9 +977,9 @@ impl Kernel<'_> {
                     },
                     _ => unreachable!("unsupported builtins are ineligible"),
                 };
-                self.store(*dst, &value)?;
+                self.assign(*dst, &value)?;
             }
-            _ => unreachable!("only eligible scalar instructions are emitted"),
+            _ => unreachable!("only eligible scalar/string instructions are emitted"),
         }
         self.fallthrough(pc)
     }
@@ -760,6 +997,7 @@ impl Kernel<'_> {
             ValueType::Float { bits: 64 } => {
                 self.value(format_args!("bitcast double {value} to i64"))
             }
+            ValueType::String => self.value(format_args!("ptrtoint ptr {value} to i64")),
             _ => unreachable!(),
         }
     }
@@ -777,7 +1015,8 @@ impl Kernel<'_> {
             ValueType::Float { bits: 64 } => {
                 self.value(format_args!("bitcast i64 {raw} to double"))
             }
-            _ => unreachable!("only verified scalar result types are decoded"),
+            ValueType::String => self.value(format_args!("inttoptr i64 {raw} to ptr")),
+            _ => unreachable!("only verified scalar/string result types are decoded"),
         }
     }
     fn cast(
@@ -788,6 +1027,11 @@ impl Kernel<'_> {
         value: &str,
     ) -> Result<String, Diagnostic> {
         if source == target {
+            if matches!(source, ValueType::String) {
+                // Same-type String casts copy the handle like Op::Copy:
+                // retain produces the destination's own reference.
+                return self.retain(value);
+            }
             return Ok(value.into());
         }
         let (s, t) = (ty(source), ty(target));
@@ -1007,6 +1251,38 @@ impl Kernel<'_> {
         b: &str,
     ) -> Result<String, Diagnostic> {
         use BinaryOp as B;
+        if matches!(source, ValueType::String) {
+            return match op {
+                B::Add => {
+                    self.declare("declare ptr @yuz_rt_string_concat(ptr, ptr)");
+                    self.value(format_args!(
+                        "call ptr @yuz_rt_string_concat(ptr {a}, ptr {b})"
+                    ))
+                }
+                B::Eq | B::Ne => {
+                    self.declare("declare i32 @yuz_rt_string_eq(ptr, ptr)");
+                    let result =
+                        self.value(format_args!("call i32 @yuz_rt_string_eq(ptr {a}, ptr {b})"))?;
+                    let predicate = if op == B::Eq { "ne" } else { "eq" };
+                    self.value(format_args!("icmp {predicate} i32 {result}, 0"))
+                }
+                B::Lt | B::Le | B::Gt | B::Ge => {
+                    self.declare("declare i32 @yuz_rt_string_cmp(ptr, ptr)");
+                    let result = self.value(format_args!(
+                        "call i32 @yuz_rt_string_cmp(ptr {a}, ptr {b})"
+                    ))?;
+                    let predicate = match op {
+                        B::Lt => "slt",
+                        B::Le => "sle",
+                        B::Gt => "sgt",
+                        B::Ge => "sge",
+                        _ => unreachable!(),
+                    };
+                    self.value(format_args!("icmp {predicate} i32 {result}, 0"))
+                }
+                _ => unreachable!("verified string binary op"),
+            };
+        }
         let t = ty(source);
         let float = matches!(source, ValueType::Float { .. });
         let signed = matches!(source, ValueType::Int { signed: true, .. });

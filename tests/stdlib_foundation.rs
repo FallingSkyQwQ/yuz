@@ -318,7 +318,10 @@ fn all_scalar_math_helpers_are_eligible_while_string_stays_vm() {
         .iter()
         .map(|id| module.functions[*id as usize].name.as_str())
         .collect();
-    assert_eq!(eligible.len(), 10);
+    // Immutable String helpers and string assert_eq are native eligible now, so
+    // stringVm and main (whose only calls/builtins are native eligible) join
+    // the scalar math helpers in the eligible chain.
+    assert_eq!(eligible.len(), 12);
     for expected in [
         "oldNative",
         "minVm",
@@ -330,16 +333,12 @@ fn all_scalar_math_helpers_are_eligible_while_string_stays_vm() {
         "powVm",
         "atan2Vm",
         "remVm",
+        "stringVm",
+        "main",
     ] {
         assert!(
             names.contains(&expected),
-            "scalar math helper {expected} should be native eligible"
-        );
-    }
-    for ineligible in ["stringVm"] {
-        assert!(
-            !names.contains(&ineligible),
-            "string helper {ineligible} must stay VM-executed"
+            "helper {expected} should be native eligible"
         );
     }
     assert_eq!(yuz::jit::emit::emit(&module).unwrap().functions, eligible);

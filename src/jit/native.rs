@@ -1,16 +1,18 @@
 use super::emit;
 use crate::ast::{Diagnostic, Span};
 use crate::vm::{
-    execute::{self, Execution, NativeDispatcher, Options, Value},
+    execute::{self, Execution, HeapString, NativeDispatcher, Options, Value},
     ir::{Function, FunctionId, Module, Op, ValueType},
 };
 use libloading::Library;
 use std::{
+    cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
     ffi::{CStr, CString, c_char, c_int, c_uint, c_void},
     marker::PhantomData,
     path::{Path, PathBuf},
     ptr,
+    rc::Rc,
     sync::mpsc,
     thread::{self, JoinHandle},
 };
@@ -36,9 +38,14 @@ fn shared_api(path: &Path) -> Result<std::sync::Arc<Api>, Diagnostic> {
     Ok(api)
 }
 static TARGET_INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
-// Host runtime wrappers for floating-point math and remainder. The JIT
-// registers these as absolute symbols (@yuz_rt_*) in the main JITDylib so
-// emitted kernels never need dynamic libm symbol lookup.
+// Host runtime wrappers for floating-point math, remainder and immutable
+// native String ownership/operations. The JIT registers these as absolute
+// symbols (@yuz_rt_*) in the main JITDylib so emitted kernels never need
+// dynamic libm symbol lookup. String handles are raw `Rc<HeapString>`
+// pointers: retain/release adjust one strong count and are null-safe, while
+// allocating helpers return a new owned pointer. Native string allocation
+// uses Rust's allocator policy and is not charged to the VM's heap/string
+// budget in this increment.
 extern "C" fn yuz_rt_sin_f64(x: f64) -> f64 {
     x.sin()
 }
@@ -89,6 +96,141 @@ extern "C" fn yuz_rt_fmod_f32(a: f32, b: f32) -> f32 {
 }
 extern "C" fn yuz_rt_fmod_f64(a: f64, b: f64) -> f64 {
     a % b
+}
+unsafe fn string_ref<'a>(ptr: *const c_void) -> &'a str {
+    if ptr.is_null() {
+        ""
+    } else {
+        unsafe { &*(ptr as *const HeapString) }
+    }
+}
+fn owned_string(data: String) -> *mut c_void {
+    Rc::into_raw(Rc::new(HeapString::new(data))) as *mut c_void
+}
+fn char_offset(source: &str, offset: usize) -> i64 {
+    source[..offset].chars().count() as i64
+}
+extern "C" fn yuz_rt_string_retain(ptr: *const c_void) -> *const c_void {
+    if !ptr.is_null() {
+        unsafe { Rc::increment_strong_count(ptr as *const HeapString) };
+    }
+    ptr
+}
+extern "C" fn yuz_rt_string_release(ptr: *const c_void) {
+    if !ptr.is_null() {
+        unsafe { drop(Rc::from_raw(ptr as *const HeapString)) };
+    }
+}
+extern "C" fn yuz_rt_string_new(bytes: *const u8, len: u64) -> *mut c_void {
+    let Ok(len) = usize::try_from(len) else {
+        return owned_string(String::new());
+    };
+    let data = if len == 0 || bytes.is_null() {
+        String::new()
+    } else {
+        let slice = unsafe { std::slice::from_raw_parts(bytes, len) };
+        String::from_utf8_lossy(slice).into_owned()
+    };
+    owned_string(data)
+}
+extern "C" fn yuz_rt_string_eq(a: *const c_void, b: *const c_void) -> c_int {
+    if unsafe { string_ref(a) == string_ref(b) } {
+        1
+    } else {
+        0
+    }
+}
+extern "C" fn yuz_rt_string_cmp(a: *const c_void, b: *const c_void) -> c_int {
+    match unsafe { string_ref(a).cmp(string_ref(b)) } {
+        Ordering::Less => -1,
+        Ordering::Equal => 0,
+        Ordering::Greater => 1,
+    }
+}
+extern "C" fn yuz_rt_string_concat(a: *const c_void, b: *const c_void) -> *mut c_void {
+    let (a, b) = unsafe { (string_ref(a), string_ref(b)) };
+    let mut out = String::with_capacity(a.len().saturating_add(b.len()));
+    out.push_str(a);
+    out.push_str(b);
+    owned_string(out)
+}
+extern "C" fn yuz_rt_string_char_len(ptr: *const c_void) -> i64 {
+    i64::try_from(unsafe { string_ref(ptr) }.chars().count()).unwrap_or(i64::MAX)
+}
+extern "C" fn yuz_rt_string_contains(a: *const c_void, b: *const c_void) -> c_int {
+    if unsafe { string_ref(a) }.contains(unsafe { string_ref(b) }) {
+        1
+    } else {
+        0
+    }
+}
+extern "C" fn yuz_rt_string_starts_with(a: *const c_void, b: *const c_void) -> c_int {
+    if unsafe { string_ref(a) }.starts_with(unsafe { string_ref(b) }) {
+        1
+    } else {
+        0
+    }
+}
+extern "C" fn yuz_rt_string_ends_with(a: *const c_void, b: *const c_void) -> c_int {
+    if unsafe { string_ref(a) }.ends_with(unsafe { string_ref(b) }) {
+        1
+    } else {
+        0
+    }
+}
+extern "C" fn yuz_rt_string_index_of(source: *const c_void, needle: *const c_void) -> i64 {
+    let (source, needle) = unsafe { (string_ref(source), string_ref(needle)) };
+    if needle.is_empty() {
+        0
+    } else {
+        match source.find(needle) {
+            Some(offset) => char_offset(source, offset),
+            None => -1,
+        }
+    }
+}
+extern "C" fn yuz_rt_string_last_index_of(source: *const c_void, needle: *const c_void) -> i64 {
+    let (source, needle) = unsafe { (string_ref(source), string_ref(needle)) };
+    if needle.is_empty() {
+        i64::try_from(source.chars().count()).unwrap_or(i64::MAX)
+    } else {
+        match source.rfind(needle) {
+            Some(offset) => char_offset(source, offset),
+            None => -1,
+        }
+    }
+}
+extern "C" fn yuz_rt_string_trim(ptr: *const c_void) -> *mut c_void {
+    owned_string(unsafe { string_ref(ptr) }.trim().to_owned())
+}
+extern "C" fn yuz_rt_string_trim_start(ptr: *const c_void) -> *mut c_void {
+    owned_string(unsafe { string_ref(ptr) }.trim_start().to_owned())
+}
+extern "C" fn yuz_rt_string_trim_end(ptr: *const c_void) -> *mut c_void {
+    owned_string(unsafe { string_ref(ptr) }.trim_end().to_owned())
+}
+extern "C" fn yuz_rt_string_to_lower(ptr: *const c_void) -> *mut c_void {
+    owned_string(unsafe { string_ref(ptr) }.to_lowercase())
+}
+extern "C" fn yuz_rt_string_to_upper(ptr: *const c_void) -> *mut c_void {
+    owned_string(unsafe { string_ref(ptr) }.to_uppercase())
+}
+extern "C" fn yuz_rt_string_replace(
+    source: *const c_void,
+    from: *const c_void,
+    to: *const c_void,
+) -> *mut c_void {
+    let (source, from, to) = unsafe { (string_ref(source), string_ref(from), string_ref(to)) };
+    // Match the VM's split/enumerate flat_map replacement semantics exactly,
+    // including empty patterns and Unicode byte offsets.
+    let mut out = String::new();
+    for (index, part) in source.split(from).enumerate() {
+        if index != 0 {
+            out.push_str(to);
+        }
+        out.push_str(part);
+    }
+    owned_string(out)
 }
 // Status: 0 success, 2 division by zero, 3 invalid Unicode scalar cast,
 // 4 assertion failed, 5 assert_eq failed, 6 terminal trap diagnostic whose
@@ -180,7 +322,7 @@ const _: [(); 24] = [(); std::mem::size_of::<OrcSymbolMapPair>()];
 const _: [(); 16] = [(); std::mem::size_of::<JitEvaluatedSymbol>()];
 fn register_runtime_symbols(api: &Api, jit: Handle) -> Result<(), Diagnostic> {
     const EXPORTED_CALLABLE: u8 = 1 | 4;
-    let entries: [(&CStr, u64); 17] = [
+    let entries: Vec<(&CStr, u64)> = vec![
         (
             c"yuz_rt_sin_f64",
             yuz_rt_sin_f64 as extern "C" fn(f64) -> f64 as usize as u64,
@@ -249,6 +391,88 @@ fn register_runtime_symbols(api: &Api, jit: Handle) -> Result<(), Diagnostic> {
             c"yuz_rt_fmod_f64",
             yuz_rt_fmod_f64 as extern "C" fn(f64, f64) -> f64 as usize as u64,
         ),
+        (
+            c"yuz_rt_string_retain",
+            yuz_rt_string_retain as extern "C" fn(*const c_void) -> *const c_void as usize as u64,
+        ),
+        (
+            c"yuz_rt_string_release",
+            yuz_rt_string_release as extern "C" fn(*const c_void) as usize as u64,
+        ),
+        (
+            c"yuz_rt_string_new",
+            yuz_rt_string_new as extern "C" fn(*const u8, u64) -> *mut c_void as usize as u64,
+        ),
+        (
+            c"yuz_rt_string_eq",
+            yuz_rt_string_eq as extern "C" fn(*const c_void, *const c_void) -> c_int as usize
+                as u64,
+        ),
+        (
+            c"yuz_rt_string_cmp",
+            yuz_rt_string_cmp as extern "C" fn(*const c_void, *const c_void) -> c_int as usize
+                as u64,
+        ),
+        (
+            c"yuz_rt_string_concat",
+            yuz_rt_string_concat as extern "C" fn(*const c_void, *const c_void) -> *mut c_void
+                as usize as u64,
+        ),
+        (
+            c"yuz_rt_string_char_len",
+            yuz_rt_string_char_len as extern "C" fn(*const c_void) -> i64 as usize as u64,
+        ),
+        (
+            c"yuz_rt_string_contains",
+            yuz_rt_string_contains as extern "C" fn(*const c_void, *const c_void) -> c_int as usize
+                as u64,
+        ),
+        (
+            c"yuz_rt_string_starts_with",
+            yuz_rt_string_starts_with as extern "C" fn(*const c_void, *const c_void) -> c_int
+                as usize as u64,
+        ),
+        (
+            c"yuz_rt_string_ends_with",
+            yuz_rt_string_ends_with as extern "C" fn(*const c_void, *const c_void) -> c_int as usize
+                as u64,
+        ),
+        (
+            c"yuz_rt_string_index_of",
+            yuz_rt_string_index_of as extern "C" fn(*const c_void, *const c_void) -> i64 as usize
+                as u64,
+        ),
+        (
+            c"yuz_rt_string_last_index_of",
+            yuz_rt_string_last_index_of as extern "C" fn(*const c_void, *const c_void) -> i64
+                as usize as u64,
+        ),
+        (
+            c"yuz_rt_string_trim",
+            yuz_rt_string_trim as extern "C" fn(*const c_void) -> *mut c_void as usize as u64,
+        ),
+        (
+            c"yuz_rt_string_trim_start",
+            yuz_rt_string_trim_start as extern "C" fn(*const c_void) -> *mut c_void as usize as u64,
+        ),
+        (
+            c"yuz_rt_string_trim_end",
+            yuz_rt_string_trim_end as extern "C" fn(*const c_void) -> *mut c_void as usize as u64,
+        ),
+        (
+            c"yuz_rt_string_to_lower",
+            yuz_rt_string_to_lower as extern "C" fn(*const c_void) -> *mut c_void as usize as u64,
+        ),
+        (
+            c"yuz_rt_string_to_upper",
+            yuz_rt_string_to_upper as extern "C" fn(*const c_void) -> *mut c_void as usize as u64,
+        ),
+        (
+            c"yuz_rt_string_replace",
+            yuz_rt_string_replace
+                as extern "C" fn(*const c_void, *const c_void, *const c_void) -> *mut c_void
+                as usize as u64,
+        ),
     ];
     let mut pairs = Vec::with_capacity(entries.len());
     for (name, address) in entries {
@@ -308,7 +532,7 @@ impl Drop for IrOwner<'_> {
         }
     }
 }
-/// Fully materialized LLVM JIT instance and its resolved scalar kernels.
+/// Fully materialized LLVM JIT instance and its resolved scalar/String kernels.
 /// This has no borrow of the source module, so a background worker can build
 /// one from an owned module clone and transfer it to the main thread.
 struct CompiledJit {
@@ -338,7 +562,7 @@ impl CompiledJit {
             return Err(error("only x64 is supported"));
         }
         if emitted.functions.is_empty() {
-            return Err(error("no eligible scalar functions"));
+            return Err(error("no eligible scalar or string functions"));
         }
         let api = shared_api(path)?;
         {
@@ -533,7 +757,7 @@ impl<'m> Dispatcher<'m> {
         }
         for (value, ty) in registers.iter().zip(&f.registers) {
             if let Some(value) = value
-                && !scalar_value_matches(value, ty)
+                && !value_matches(value, ty)
             {
                 return Err(error("native register type mismatch"));
             }
@@ -551,7 +775,7 @@ impl<'m> Dispatcher<'m> {
         }
         let mut out = 0;
         // Counts actual dispatcher-to-kernel invocations. Direct calls between
-        // eligible scalar kernels stay inside this single native invocation.
+        // eligible kernels stay inside this single native invocation.
         self.native_calls = self.native_calls.saturating_add(1);
         let status = unsafe {
             kernel(
@@ -563,11 +787,12 @@ impl<'m> Dispatcher<'m> {
         Ok(Some(kernel_value(f, status, out)?))
     }
 }
-fn scalar_value_matches(value: &Value, ty: &ValueType) -> bool {
+fn value_matches(value: &Value, ty: &ValueType) -> bool {
     match (value, ty) {
         (Value::Unit, ValueType::Unit)
         | (Value::Bool(_), ValueType::Bool)
         | (Value::Char(_), ValueType::Char)
+        | (Value::String(_), ValueType::String)
         | (Value::Float32(_), ValueType::Float { bits: 32 })
         | (Value::Float64(_), ValueType::Float { bits: 64 }) => true,
         (
@@ -589,7 +814,10 @@ fn encode(value: &Value) -> Result<u64, Diagnostic> {
         Value::Int { value, .. } => *value,
         Value::Float32(v) => u64::from(v.to_bits()),
         Value::Float64(v) => v.to_bits(),
-        _ => return Err(error("native arguments must be scalar")),
+        // Borrowed pointer bits: the callee entry retains its own handle, so
+        // encoding never changes the argument's strong count.
+        Value::String(v) => Rc::as_ptr(v) as usize as u64,
+        _ => return Err(error("native arguments must be scalar or string")),
     })
 }
 fn decode(bits: u64, ty: &ValueType) -> Result<Value, Diagnostic> {
@@ -616,7 +844,15 @@ fn decode(bits: u64, ty: &ValueType) -> Result<Value, Diagnostic> {
         },
         ValueType::Float { bits: 32 } => Value::Float32(f32::from_bits(bits as u32)),
         ValueType::Float { bits: 64 } => Value::Float64(f64::from_bits(bits)),
-        _ => return Err(error("native result must be scalar")),
+        ValueType::String => {
+            if bits == 0 {
+                return Err(error("native string result is null"));
+            }
+            // `%out` transfers exactly one owned strong reference to us.
+            let pointer = bits as usize as *const HeapString;
+            Value::String(unsafe { Rc::from_raw(pointer) })
+        }
+        _ => return Err(error("native result must be scalar or string")),
     })
 }
 impl NativeDispatcher for Dispatcher<'_> {
@@ -641,7 +877,7 @@ impl NativeDispatcher for Dispatcher<'_> {
             return Err(error("native argument count mismatch"));
         }
         for (value, param) in args.iter().zip(&f.params) {
-            if !scalar_value_matches(value, &param.ty) {
+            if !value_matches(value, &param.ty) {
                 return Err(error("native argument type mismatch"));
             }
         }
@@ -657,7 +893,7 @@ impl NativeDispatcher for Dispatcher<'_> {
         }
         let mut out = 0;
         // Counts actual dispatcher-to-kernel invocations. Direct calls between
-        // eligible scalar kernels stay inside this single native invocation.
+        // eligible kernels stay inside this single native invocation.
         self.native_calls = self.native_calls.saturating_add(1);
         let status = unsafe { kernel(self.compiled.arguments.as_ptr(), &mut out, executed_steps) };
         Ok(Some(kernel_value(f, status, out)?))

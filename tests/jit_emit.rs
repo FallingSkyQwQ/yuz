@@ -584,12 +584,18 @@ fn eligibility_never_emits_heap_calls_or_effects_and_limits_text_after_verifying
     }
     let mut m = module(functions);
     let emission = emitter::emit(&m).unwrap();
-    // Functions 1 and 6 only call the eligible scalar unit function; function 4
-    // is a scalar assert, and the float remainder functions now lower through
-    // host runtime wrappers, while the heap/print/array functions stay VM-side.
-    assert_eq!(emission.functions, vec![0, 1, 4, 6, 7, 8, 9, 10]);
-    assert_eq!(emission.ir.matches("define i32").count(), 8);
-    assert!(!emission.ir.contains("heap") && !emission.ir.contains("untrusted"));
+    // String constants now use native immutable-String helpers, while the
+    // print and array functions stay VM-side; functions 1, 2 and 6 call only
+    // eligible helpers, function 4 is a scalar assert, and the float remainder
+    // functions lower through host runtime wrappers.
+    assert_eq!(emission.functions, vec![0, 1, 2, 4, 6, 7, 8, 9, 10]);
+    assert_eq!(emission.ir.matches("define i32").count(), 9);
+    assert!(!emission.ir.contains("untrusted"));
+    assert!(emission.ir.contains("private unnamed_addr constant"));
+    assert!(
+        !emission.ir.contains("@yuz_kernel_3(") && !emission.ir.contains("@yuz_kernel_5("),
+        "print and array functions must stay VM-side"
+    );
     assert_eq!(emission.ir.matches("call i32 @yuz_kernel_0(").count(), 2);
     assert!(
         !emission.ir.contains("frem "),
@@ -1000,7 +1006,24 @@ fn emit_functions_includes_transitive_callees_without_duplicates_or_unselected_k
             Op::Return { src: 0 },
         ],
     );
-    let m = module(vec![leaf, middle, top, unrelated, heap]);
+    let print = function(
+        vec![],
+        vec![ValueType::Unit],
+        ValueType::Unit,
+        vec![
+            Op::Constant {
+                dst: 0,
+                value: Constant::Unit,
+            },
+            Op::Builtin {
+                dst: 0,
+                builtin: Builtin::Println,
+                args: vec![0],
+            },
+            Op::Return { src: 0 },
+        ],
+    );
+    let m = module(vec![leaf, middle, top, unrelated, heap, print]);
     let all = emitter::emit_functions(&m, &[2]).unwrap();
     assert_eq!(all.functions, vec![0, 1, 2]);
     assert_eq!(all.ir.matches("define i32").count(), 3);
@@ -1012,7 +1035,11 @@ fn emit_functions_includes_transitive_callees_without_duplicates_or_unselected_k
             1
         );
     }
-    assert!(!all.ir.contains("@yuz_kernel_3(") && !all.ir.contains("@yuz_kernel_4("));
+    assert!(
+        !all.ir.contains("@yuz_kernel_3(")
+            && !all.ir.contains("@yuz_kernel_4(")
+            && !all.ir.contains("@yuz_kernel_5(")
+    );
     assert!(
         all.ir
             .contains("call i32 @yuz_kernel_1(ptr %call_args_0, ptr %call_out_0, ptr %steps)")
@@ -1029,11 +1056,15 @@ fn emit_functions_includes_transitive_callees_without_duplicates_or_unselected_k
             && !selected_only.ir.contains("@yuz_kernel_1(")
             && !selected_only.ir.contains("@yuz_kernel_2(")
     );
+    let string_selected = emitter::emit_functions(&m, &[4]).unwrap();
+    assert_eq!(string_selected.functions, vec![4]);
+    assert_eq!(string_selected.ir.matches("define i32").count(), 1);
+    assert!(!string_selected.ir.contains("@yuz_kernel_0("));
     let duplicates = emitter::emit_functions(&m, &[1, 0, 1]).unwrap();
     assert_eq!(duplicates.functions, vec![0, 1]);
     assert_eq!(duplicates.ir.matches("define i32").count(), 2);
     assert_eq!(duplicates.ir.matches("call i32 @yuz_kernel_0(").count(), 1);
-    let declined = emitter::emit_functions(&m, &[4]).unwrap();
+    let declined = emitter::emit_functions(&m, &[5]).unwrap();
     assert_eq!(declined.functions, Vec::<FunctionId>::new());
     assert!(declined.ir.is_empty());
     let out_of_bounds = emitter::emit_functions(&m, &[99]).unwrap_err();
@@ -1914,12 +1945,33 @@ fn min_max_finite_and_math_builtins_are_native_eligible_while_string_stays_vm() 
             Op::Return { src: 1 },
         ],
     ));
+    functions.push(function(
+        vec![ValueType::String, ValueType::String],
+        vec![
+            ValueType::String,
+            ValueType::String,
+            ValueType::List {
+                element: Box::new(ValueType::String),
+            },
+        ],
+        ValueType::List {
+            element: Box::new(ValueType::String),
+        },
+        vec![
+            Op::Builtin {
+                dst: 2,
+                builtin: Builtin::Split,
+                args: vec![0, 1],
+            },
+            Op::Return { src: 2 },
+        ],
+    ));
     let m = module(functions);
     let ids = emitter::eligible_functions(&m).unwrap();
-    assert_eq!(ids, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(ids, vec![0, 1, 2, 3, 4, 5, 6, 7, 8]);
     let emission = emitter::emit(&m).unwrap();
     assert_eq!(emission.functions, ids);
-    assert_eq!(emission.ir.matches("define i32 @yuz_kernel_").count(), 8);
+    assert_eq!(emission.ir.matches("define i32 @yuz_kernel_").count(), 9);
     assert!(
         emission
             .ir
@@ -1932,12 +1984,18 @@ fn min_max_finite_and_math_builtins_are_native_eligible_while_string_stays_vm() 
     );
     assert!(kernel(&emission.ir, 6).contains("call double @yuz_rt_sin_f64(double "));
     assert!(kernel(&emission.ir, 7).contains("call double @yuz_rt_pow_f64(double "));
-    for id in 8..9 {
-        assert!(
-            !emission.ir.contains(&format!("@yuz_kernel_{id}(")),
-            "unsupported builtin function {id} must stay VM-executed"
-        );
-    }
+    assert!(kernel(&emission.ir, 8).contains("call ptr @yuz_rt_string_to_upper(ptr "));
+    assert_eq!(
+        emission
+            .ir
+            .matches("declare ptr @yuz_rt_string_to_upper(ptr)")
+            .count(),
+        1
+    );
+    assert!(
+        !emission.ir.contains("@yuz_kernel_9("),
+        "list-producing string builtin function 9 must stay VM-executed"
+    );
 }
 
 #[test]
@@ -2098,11 +2156,14 @@ fn transcendental_math_and_float_remainder_emit_host_wrapper_calls_and_stay_elig
     ));
     let m = module(functions);
     let emission = emitter::emit(&m).unwrap();
-    let expected: Vec<FunctionId> = (0..22u32).collect();
+    let expected: Vec<FunctionId> = (0..23u32).collect();
     assert_eq!(emitter::eligible_functions(&m).unwrap(), expected);
     assert_eq!(emission.functions, expected);
-    assert_eq!(emission.ir.matches("define i32 @yuz_kernel_").count(), 22);
-    assert_eq!(emission.ir.matches("declare ").count(), 17);
+    assert_eq!(emission.ir.matches("define i32 @yuz_kernel_").count(), 23);
+    // 13 unary math wrappers + 2 binary math wrappers + 2 fmod wrappers +
+    // string retain/release/to_upper helpers used by the now-native String
+    // function at id 22.
+    assert_eq!(emission.ir.matches("declare ").count(), 20);
     for (_, symbol) in unary {
         let declaration = format!("declare double @{symbol}(double)");
         assert_eq!(
@@ -2122,6 +2183,9 @@ fn transcendental_math_and_float_remainder_emit_host_wrapper_calls_and_stay_elig
     for declaration in [
         "declare float @yuz_rt_fmod_f32(float, float)",
         "declare double @yuz_rt_fmod_f64(double, double)",
+        "declare ptr @yuz_rt_string_retain(ptr)",
+        "declare void @yuz_rt_string_release(ptr)",
+        "declare ptr @yuz_rt_string_to_upper(ptr)",
     ] {
         assert_eq!(
             emission.ir.matches(declaration).count(),
@@ -2187,12 +2251,14 @@ fn transcendental_math_and_float_remainder_emit_host_wrapper_calls_and_stay_elig
             "unexpected {forbidden} in math/remainder IR"
         );
     }
-    for id in [22, 23] {
-        assert!(
-            !emission.ir.contains(&format!("@yuz_kernel_{id}(")),
-            "string/print function {id} must stay VM-executed"
-        );
-    }
+    let string_body = kernel(&emission.ir, 22);
+    assert!(string_body.contains("call ptr @yuz_rt_string_retain(ptr "));
+    assert!(string_body.contains("call ptr @yuz_rt_string_to_upper(ptr "));
+    assert!(string_body.contains("call void @yuz_rt_string_release(ptr "));
+    assert!(
+        !emission.ir.contains("@yuz_kernel_23("),
+        "print function 23 must stay VM-executed"
+    );
 }
 
 #[test]
@@ -2837,4 +2903,530 @@ fn trap_callers_stay_vm_ineligible_while_trap_targets_may_call_plain_scalars() {
     ] {
         assert!(!emission.ir.contains(message));
     }
+}
+
+#[test]
+fn string_abi_emits_pointer_registers_globals_retain_release_and_helper_calls() {
+    let string = ValueType::String;
+    let identity = function(
+        vec![string.clone()],
+        vec![string.clone()],
+        string.clone(),
+        vec![Op::Return { src: 0 }],
+    );
+    let copy = function(
+        vec![string.clone()],
+        vec![string.clone(), string.clone()],
+        string.clone(),
+        vec![Op::Copy { dst: 1, src: 0 }, Op::Return { src: 1 }],
+    );
+    let literals = function(
+        vec![],
+        vec![string.clone(), string.clone(), string.clone()],
+        string.clone(),
+        vec![
+            Op::Constant {
+                dst: 0,
+                value: Constant::String(String::new()),
+            },
+            Op::Drop { src: 0 },
+            Op::Constant {
+                dst: 1,
+                value: Constant::String("a\"b\\c\n\0猫".into()),
+            },
+            Op::Drop { src: 1 },
+            Op::Constant {
+                dst: 2,
+                value: Constant::String("z".into()),
+            },
+            Op::Return { src: 2 },
+        ],
+    );
+    let div_error = function(
+        vec![string.clone(), int(64, true)],
+        vec![string.clone(), int(64, true), int(64, true), int(64, true)],
+        int(64, true),
+        vec![
+            Op::Constant {
+                dst: 2,
+                value: Constant::Int(0),
+            },
+            Op::Binary {
+                dst: 3,
+                op: B::Div,
+                left: 1,
+                right: 2,
+            },
+            Op::Return { src: 3 },
+        ],
+    );
+    let builtins = function(
+        vec![string.clone(), string.clone(), string.clone()],
+        vec![
+            string.clone(),
+            string.clone(),
+            string.clone(),
+            string.clone(),
+            ValueType::Bool,
+            ValueType::Bool,
+            int(64, true),
+            ValueType::Unit,
+            ValueType::Bool,
+            ValueType::Bool,
+            ValueType::Bool,
+            int(64, true),
+            int(64, true),
+            string.clone(),
+            string.clone(),
+            string.clone(),
+            string.clone(),
+            string.clone(),
+            string.clone(),
+        ],
+        string.clone(),
+        vec![
+            Op::Binary {
+                dst: 3,
+                op: B::Add,
+                left: 0,
+                right: 1,
+            },
+            Op::Binary {
+                dst: 4,
+                op: B::Eq,
+                left: 0,
+                right: 1,
+            },
+            Op::Binary {
+                dst: 5,
+                op: B::Lt,
+                left: 0,
+                right: 1,
+            },
+            Op::Len { dst: 6, base: 0 },
+            Op::Builtin {
+                dst: 7,
+                builtin: Builtin::AssertEq,
+                args: vec![0, 1],
+            },
+            Op::Builtin {
+                dst: 8,
+                builtin: Builtin::Contains,
+                args: vec![0, 1],
+            },
+            Op::Builtin {
+                dst: 9,
+                builtin: Builtin::StartsWith,
+                args: vec![0, 1],
+            },
+            Op::Builtin {
+                dst: 10,
+                builtin: Builtin::EndsWith,
+                args: vec![0, 1],
+            },
+            Op::Builtin {
+                dst: 11,
+                builtin: Builtin::IndexOf,
+                args: vec![0, 1],
+            },
+            Op::Builtin {
+                dst: 12,
+                builtin: Builtin::LastIndexOf,
+                args: vec![0, 1],
+            },
+            Op::Builtin {
+                dst: 13,
+                builtin: Builtin::Trim,
+                args: vec![0],
+            },
+            Op::Builtin {
+                dst: 14,
+                builtin: Builtin::TrimStart,
+                args: vec![0],
+            },
+            Op::Builtin {
+                dst: 15,
+                builtin: Builtin::TrimEnd,
+                args: vec![0],
+            },
+            Op::Builtin {
+                dst: 16,
+                builtin: Builtin::ToLower,
+                args: vec![0],
+            },
+            Op::Builtin {
+                dst: 17,
+                builtin: Builtin::ToUpper,
+                args: vec![0],
+            },
+            Op::Builtin {
+                dst: 18,
+                builtin: Builtin::Replace,
+                args: vec![0, 1, 2],
+            },
+            Op::Return { src: 3 },
+        ],
+    );
+    let caller = function(
+        vec![string.clone()],
+        vec![string.clone(), string.clone()],
+        string.clone(),
+        vec![
+            Op::Call {
+                dst: 1,
+                function: 0,
+                args: vec![0],
+            },
+            Op::Return { src: 1 },
+        ],
+    );
+    let mut m = module(vec![identity, copy, literals, div_error, builtins, caller]);
+    m.entry = 2;
+    assert_eq!(
+        emitter::eligible_functions(&m).unwrap(),
+        vec![0, 1, 2, 3, 4, 5]
+    );
+    let emission = emitter::emit(&m).unwrap();
+    assert_eq!(emission.functions, vec![0, 1, 2, 3, 4, 5]);
+
+    let identity_body = kernel(&emission.ir, 0);
+    assert!(identity_body.contains("%r0 = alloca ptr"));
+    assert!(identity_body.contains("store ptr null, ptr %r0"));
+    assert!(identity_body.contains("call ptr @yuz_rt_string_retain(ptr "));
+    assert!(identity_body.contains("ptrtoint ptr "));
+    assert!(identity_body.contains("store i64 "));
+    assert!(identity_body.contains("ret i32 0"));
+
+    let copy_body = kernel(&emission.ir, 1);
+    assert_eq!(
+        copy_body
+            .matches("call ptr @yuz_rt_string_retain(ptr ")
+            .count(),
+        2,
+        "entry retains the parameter and Copy retains for its destination"
+    );
+    assert!(copy_body.contains("call void @yuz_rt_string_release(ptr "));
+
+    let literal_body = kernel(&emission.ir, 2);
+    assert!(literal_body.contains("call ptr @yuz_rt_string_new(ptr @yuz_string_0, i64 0)"));
+    assert!(literal_body.contains("call ptr @yuz_rt_string_new(ptr @yuz_string_1, i64 10)"));
+    assert!(literal_body.contains("call ptr @yuz_rt_string_new(ptr @yuz_string_2, i64 1)"));
+    assert!(literal_body.contains("call void @yuz_rt_string_release(ptr "));
+    assert!(
+        emission
+            .ir
+            .contains("@yuz_string_0 = private unnamed_addr constant [1 x i8] c\"\\00\", align 1")
+    );
+    assert!(emission.ir.contains(
+        "@yuz_string_1 = private unnamed_addr constant [10 x i8] c\"a\\22b\\5cc\\0a\\00\\e7\\8c\\ab\", align 1"
+    ));
+    assert!(
+        emission.ir.find("@yuz_string_0 =").unwrap() > emission.ir.rfind("}\n").unwrap(),
+        "string globals must be rendered at module scope after kernels"
+    );
+    assert!(
+        emission.ir.find("@yuz_string_0 =").unwrap() < emission.ir.find("declare ").unwrap(),
+        "string globals precede helper declarations"
+    );
+
+    let div_body = kernel(&emission.ir, 3);
+    let error = div_body
+        .split("error1:")
+        .nth(1)
+        .unwrap()
+        .split("math1:")
+        .next()
+        .unwrap();
+    assert!(
+        error.contains("call void @yuz_rt_string_release(ptr "),
+        "division-by-zero failure must release live String registers"
+    );
+    assert!(error.contains("store i64 1, ptr %out, align 8"));
+    assert!(error.contains("ret i32 2"));
+
+    let builtins_body = kernel(&emission.ir, 4);
+    for call in [
+        "call ptr @yuz_rt_string_concat(ptr ",
+        "call i32 @yuz_rt_string_eq(ptr ",
+        "call i32 @yuz_rt_string_cmp(ptr ",
+        "call i64 @yuz_rt_string_char_len(ptr ",
+        "call i32 @yuz_rt_string_contains(ptr ",
+        "call i32 @yuz_rt_string_starts_with(ptr ",
+        "call i32 @yuz_rt_string_ends_with(ptr ",
+        "call i64 @yuz_rt_string_index_of(ptr ",
+        "call i64 @yuz_rt_string_last_index_of(ptr ",
+        "call ptr @yuz_rt_string_trim(ptr ",
+        "call ptr @yuz_rt_string_trim_start(ptr ",
+        "call ptr @yuz_rt_string_trim_end(ptr ",
+        "call ptr @yuz_rt_string_to_lower(ptr ",
+        "call ptr @yuz_rt_string_to_upper(ptr ",
+        "call ptr @yuz_rt_string_replace(ptr ",
+    ] {
+        assert!(builtins_body.contains(call), "missing {call}");
+    }
+    for declaration in [
+        "declare ptr @yuz_rt_string_retain(ptr)",
+        "declare void @yuz_rt_string_release(ptr)",
+        "declare ptr @yuz_rt_string_concat(ptr, ptr)",
+        "declare i32 @yuz_rt_string_eq(ptr, ptr)",
+        "declare i32 @yuz_rt_string_cmp(ptr, ptr)",
+        "declare i64 @yuz_rt_string_char_len(ptr)",
+        "declare i32 @yuz_rt_string_contains(ptr, ptr)",
+        "declare i32 @yuz_rt_string_starts_with(ptr, ptr)",
+        "declare i32 @yuz_rt_string_ends_with(ptr, ptr)",
+        "declare i64 @yuz_rt_string_index_of(ptr, ptr)",
+        "declare i64 @yuz_rt_string_last_index_of(ptr, ptr)",
+        "declare ptr @yuz_rt_string_trim(ptr)",
+        "declare ptr @yuz_rt_string_trim_start(ptr)",
+        "declare ptr @yuz_rt_string_trim_end(ptr)",
+        "declare ptr @yuz_rt_string_to_lower(ptr)",
+        "declare ptr @yuz_rt_string_to_upper(ptr)",
+        "declare ptr @yuz_rt_string_replace(ptr, ptr, ptr)",
+    ] {
+        assert_eq!(emission.ir.matches(declaration).count(), 1, "{declaration}");
+    }
+
+    let caller_body = kernel(&emission.ir, 5);
+    assert!(
+        caller_body
+            .contains("call i32 @yuz_kernel_0(ptr %call_args_0, ptr %call_out_0, ptr %steps)")
+    );
+    assert!(caller_body.contains("ptrtoint ptr "));
+    assert!(caller_body.contains("inttoptr i64 "));
+    let failed = caller_body
+        .split("call_failed0:")
+        .nth(1)
+        .unwrap()
+        .split("call_ok0:")
+        .next()
+        .unwrap();
+    assert!(
+        failed.contains("call void @yuz_rt_string_release(ptr "),
+        "call failure must release caller String registers"
+    );
+    assert!(failed.contains("ret i32 "));
+}
+
+#[test]
+fn osr_string_kernel_retains_register_slots_and_targets_backward_loop() {
+    let string = ValueType::String;
+    let loop_fn = function(
+        vec![],
+        vec![
+            int(64, true),
+            int(64, true),
+            int(64, true),
+            ValueType::Bool,
+            string.clone(),
+            string.clone(),
+        ],
+        string.clone(),
+        vec![
+            Op::Constant {
+                dst: 2,
+                value: Constant::Int(1),
+            },
+            Op::Constant {
+                dst: 1,
+                value: Constant::Int(0),
+            },
+            Op::Constant {
+                dst: 0,
+                value: Constant::Int(3),
+            },
+            Op::Constant {
+                dst: 4,
+                value: Constant::String("x".into()),
+            },
+            Op::Constant {
+                dst: 5,
+                value: Constant::String(String::new()),
+            },
+            Op::Binary {
+                dst: 3,
+                op: B::Lt,
+                left: 1,
+                right: 0,
+            },
+            Op::Branch {
+                condition: 3,
+                if_true: 7,
+                if_false: 10,
+            },
+            Op::Copy { dst: 5, src: 4 },
+            Op::Binary {
+                dst: 1,
+                op: B::Add,
+                left: 1,
+                right: 2,
+            },
+            Op::Jump { target: 5 },
+            Op::Return { src: 5 },
+        ],
+    );
+    let m = module(vec![loop_fn]);
+    let emission = emitter::emit_function_with_osr(&m, 0).unwrap();
+    assert_eq!(emission.functions, vec![0]);
+    assert_eq!(emission.osr, vec![(0, 5)]);
+    assert!(emission.ir.contains(
+        "define i32 @yuz_osr_0_5(ptr noalias readonly %args, ptr noalias %out, ptr noalias %steps) {"
+    ));
+    let osr_body = emission
+        .ir
+        .split("define i32 @yuz_osr_0_5(")
+        .nth(1)
+        .unwrap()
+        .split("}\n")
+        .next()
+        .unwrap();
+    assert!(osr_body.contains("%r4 = alloca ptr"));
+    assert!(osr_body.contains("%r5 = alloca ptr"));
+    assert!(osr_body.contains("store ptr null, ptr %r4"));
+    assert!(osr_body.contains("store ptr null, ptr %r5"));
+    assert_eq!(
+        osr_body
+            .matches("getelementptr i64, ptr %args, i64 ")
+            .count(),
+        6,
+        "every scalar/String register slot is decoded at OSR entry"
+    );
+    let prologue = osr_body.split("  br label %bb5").next().unwrap();
+    assert_eq!(prologue.matches("inttoptr i64 ").count(), 2);
+    assert_eq!(
+        prologue
+            .matches("call ptr @yuz_rt_string_retain(ptr ")
+            .count(),
+        2,
+        "each String OSR slot is retained on entry"
+    );
+    assert!(osr_body.contains("  br label %bb5\n"));
+    let kernel_body = emission
+        .ir
+        .split("define i32 @yuz_kernel_0(")
+        .nth(1)
+        .unwrap()
+        .split("}\n")
+        .next()
+        .unwrap();
+    assert!(kernel_body.contains("call ptr @yuz_rt_string_retain(ptr "));
+    assert!(kernel_body.contains("call void @yuz_rt_string_release(ptr "));
+}
+
+#[test]
+fn print_list_view_slice_index_and_alias_string_functions_stay_vm_ineligible() {
+    let string = ValueType::String;
+    let println = function(
+        vec![],
+        vec![ValueType::Unit],
+        ValueType::Unit,
+        vec![
+            Op::Constant {
+                dst: 0,
+                value: Constant::Unit,
+            },
+            Op::Builtin {
+                dst: 0,
+                builtin: Builtin::Println,
+                args: vec![0],
+            },
+            Op::Return { src: 0 },
+        ],
+    );
+    let print = function(
+        vec![],
+        vec![ValueType::Unit],
+        ValueType::Unit,
+        vec![
+            Op::Constant {
+                dst: 0,
+                value: Constant::Unit,
+            },
+            Op::Builtin {
+                dst: 0,
+                builtin: Builtin::Print,
+                args: vec![0],
+            },
+            Op::Return { src: 0 },
+        ],
+    );
+    let slice = function(
+        vec![string.clone()],
+        vec![string.clone(), string.clone()],
+        string.clone(),
+        vec![
+            Op::Slice {
+                dst: 1,
+                base: 0,
+                start: None,
+                end: None,
+                inclusive: false,
+            },
+            Op::Return { src: 1 },
+        ],
+    );
+    let index = function(
+        vec![string.clone(), int(64, true)],
+        vec![string.clone(), int(64, true), ValueType::Char],
+        ValueType::Char,
+        vec![
+            Op::Index {
+                dst: 2,
+                base: 0,
+                index: 1,
+            },
+            Op::Return { src: 2 },
+        ],
+    );
+    let alias = function(
+        vec![string.clone()],
+        vec![string.clone(), string.clone()],
+        string.clone(),
+        vec![Op::Alias { dst: 1, src: 0 }, Op::Return { src: 1 }],
+    );
+    let split = function(
+        vec![string.clone(), string.clone()],
+        vec![
+            string.clone(),
+            string.clone(),
+            ValueType::List {
+                element: Box::new(string.clone()),
+            },
+        ],
+        ValueType::List {
+            element: Box::new(string.clone()),
+        },
+        vec![
+            Op::Builtin {
+                dst: 2,
+                builtin: Builtin::Split,
+                args: vec![0, 1],
+            },
+            Op::Return { src: 2 },
+        ],
+    );
+    let chars = function(
+        vec![string.clone()],
+        vec![
+            string.clone(),
+            ValueType::List {
+                element: Box::new(ValueType::Char),
+            },
+        ],
+        ValueType::List {
+            element: Box::new(ValueType::Char),
+        },
+        vec![
+            Op::Builtin {
+                dst: 1,
+                builtin: Builtin::Chars,
+                args: vec![0],
+            },
+            Op::Return { src: 1 },
+        ],
+    );
+    let m = module(vec![println, print, slice, index, alias, split, chars]);
+    assert!(emitter::eligible_functions(&m).unwrap().is_empty());
+    let emission = emitter::emit(&m).unwrap();
+    assert!(emission.functions.is_empty());
+    assert!(emission.ir.is_empty());
 }
