@@ -3,9 +3,9 @@ use crate::ast::{Diagnostic, Span};
 use crate::vm::{
     execute::{
         self, Execution, HeapList, HeapStorage, HeapString, NativeDispatcher, Options, SliceValue,
-        Value,
+        StructValue, Value,
     },
-    ir::{Function, FunctionId, Module, Op, ValueType},
+    ir::{Function, FunctionId, Module, Op, StructField, ValueType},
 };
 use libloading::Library;
 use std::{
@@ -791,6 +791,189 @@ extern "C" fn yuz_rt_slice_from_array_whole(ptr: *const c_void) -> *mut c_void {
     let storage = unsafe { &*(ptr as *const HeapStorage) };
     owned_slice_result(execute::native_slice_from_array_whole(storage))
 }
+fn owned_struct_result(result: Result<Value, Diagnostic>) -> *mut c_void {
+    match result {
+        Ok(value) => execute::native_struct_into_raw(value)
+            .map(|ptr| ptr as *mut c_void)
+            .unwrap_or(ptr::null_mut()),
+        Err(error) => {
+            execute::set_native_failure(&error);
+            ptr::null_mut()
+        }
+    }
+}
+extern "C" fn yuz_rt_struct_retain(ptr: *const c_void) -> *const c_void {
+    if !ptr.is_null() {
+        unsafe { Rc::increment_strong_count(ptr as *const StructValue) };
+    }
+    ptr
+}
+extern "C" fn yuz_rt_struct_release(ptr: *const c_void) {
+    if !ptr.is_null() {
+        unsafe { drop(Rc::from_raw(ptr as *const StructValue)) };
+    }
+}
+fn descriptor_type(kind: i32) -> Option<ValueType> {
+    Some(match emit::list_kind_spec(kind)? {
+        emit::ListElementKind::Unit => ValueType::Unit,
+        emit::ListElementKind::Bool => ValueType::Bool,
+        emit::ListElementKind::Char => ValueType::Char,
+        emit::ListElementKind::Int { bits, signed } => ValueType::Int { bits, signed },
+        emit::ListElementKind::Float32 => ValueType::Float { bits: 32 },
+        emit::ListElementKind::Float64 => ValueType::Float { bits: 64 },
+        emit::ListElementKind::String => ValueType::String,
+    })
+}
+fn read_u32(bytes: &[u8], offset: &mut usize) -> Option<u32> {
+    let end = offset.checked_add(4)?;
+    let slice = bytes.get(*offset..end)?;
+    *offset = end;
+    Some(u32::from_le_bytes(slice.try_into().ok()?))
+}
+fn read_bytes<'a>(bytes: &'a [u8], offset: &mut usize, len: usize) -> Option<&'a [u8]> {
+    let end = offset.checked_add(len)?;
+    let slice = bytes.get(*offset..end)?;
+    *offset = end;
+    Some(slice)
+}
+fn parse_struct_descriptor(bytes: &[u8], field_count: usize) -> Option<ValueType> {
+    let mut offset = 0usize;
+    let symbol = read_u32(bytes, &mut offset)?;
+    let name_len = usize::try_from(read_u32(bytes, &mut offset)?).ok()?;
+    let name = String::from_utf8(read_bytes(bytes, &mut offset, name_len)?.to_vec()).ok()?;
+    let fields_len = usize::try_from(read_u32(bytes, &mut offset)?).ok()?;
+    if fields_len != field_count {
+        return None;
+    }
+    let mut fields = Vec::new();
+    fields.try_reserve_exact(fields_len).ok()?;
+    for _ in 0..fields_len {
+        let field_name_len = usize::try_from(read_u32(bytes, &mut offset)?).ok()?;
+        let field_name =
+            String::from_utf8(read_bytes(bytes, &mut offset, field_name_len)?.to_vec()).ok()?;
+        let kind = i32::try_from(read_u32(bytes, &mut offset)?).ok()?;
+        let ty = descriptor_type(kind)?;
+        fields.push(StructField {
+            name: field_name,
+            ty,
+        });
+    }
+    if offset != bytes.len() {
+        return None;
+    }
+    Some(ValueType::Struct {
+        symbol,
+        name,
+        arguments: Vec::new(),
+        fields,
+    })
+}
+extern "C" fn yuz_rt_struct_new(
+    descriptor: *const u8,
+    descriptor_len: i64,
+    slots: *const c_void,
+    field_count: i64,
+) -> *mut c_void {
+    let Ok(descriptor_len) = usize::try_from(descriptor_len) else {
+        execute::set_native_failure_message("invalid native struct descriptor");
+        return ptr::null_mut();
+    };
+    if descriptor.is_null() || descriptor_len == 0 {
+        execute::set_native_failure_message("invalid native struct descriptor");
+        return ptr::null_mut();
+    }
+    let Ok(field_count) = usize::try_from(field_count) else {
+        execute::set_native_failure_message("invalid native struct field count");
+        return ptr::null_mut();
+    };
+    let bytes = unsafe { std::slice::from_raw_parts(descriptor, descriptor_len) };
+    let Some(ty) = parse_struct_descriptor(bytes, field_count) else {
+        execute::set_native_failure_message("invalid native struct descriptor");
+        return ptr::null_mut();
+    };
+    let ValueType::Struct { fields, .. } = &ty else {
+        unreachable!()
+    };
+    let mut values = Vec::new();
+    if values.try_reserve_exact(field_count).is_err() {
+        execute::set_native_failure_message("struct allocation failed");
+        return ptr::null_mut();
+    }
+    if field_count > 0 && slots.is_null() {
+        execute::set_native_failure_message("invalid native struct slots");
+        return ptr::null_mut();
+    }
+    let raw = if field_count > 0 {
+        Some(unsafe { std::slice::from_raw_parts(slots as *const i64, field_count) })
+    } else {
+        None
+    };
+    for (index, field) in fields.iter().enumerate() {
+        let Some(kind) = emit::list_kind(&field.ty) else {
+            return ptr::null_mut();
+        };
+        let bits = raw
+            .and_then(|slots| slots.get(index))
+            .copied()
+            .unwrap_or(0);
+        let Some(value) = decode_list_slot(bits as u64, kind) else {
+            execute::set_native_failure_message("invalid native struct slot");
+            return ptr::null_mut();
+        };
+        values.push(value);
+    }
+    owned_struct_result(execute::native_struct_new(ty, values))
+}
+extern "C" fn yuz_rt_struct_clone(ptr: *const c_void) -> *mut c_void {
+    if ptr.is_null() {
+        return ptr::null_mut();
+    }
+    let value = unsafe { &*(ptr as *const StructValue) };
+    owned_struct_result(execute::native_struct_clone(value))
+}
+extern "C" fn yuz_rt_struct_get(
+    ptr: *const c_void,
+    field: i64,
+    out_slot: *mut c_void,
+    kind: i32,
+) -> i32 {
+    if ptr.is_null() || out_slot.is_null() || emit::list_kind_spec(kind).is_none() {
+        return 1;
+    }
+    let Ok(field) = usize::try_from(field) else {
+        return 1;
+    };
+    let value = unsafe { &*(ptr as *const StructValue) };
+    let Ok(field_value) = execute::native_struct_get(value, field) else {
+        return 1;
+    };
+    let Some(bits) = encode_list_slot(field_value, kind) else {
+        return 1;
+    };
+    unsafe { *(out_slot as *mut i64) = bits as i64 };
+    0
+}
+extern "C" fn yuz_rt_struct_set(
+    ptr: *const c_void,
+    field: i64,
+    value_slot: i64,
+    kind: i32,
+) -> i32 {
+    if ptr.is_null() || emit::list_kind_spec(kind).is_none() {
+        return 1;
+    }
+    let Ok(field) = usize::try_from(field) else {
+        return 1;
+    };
+    let Some(value) = decode_list_slot(value_slot as u64, kind) else {
+        return 1;
+    };
+    let value_ref = unsafe { &*(ptr as *const StructValue) };
+    if execute::native_struct_set(value_ref, field, value).is_err() {
+        return 1;
+    }
+    0
+}
 // Status: 0 success, 2 division by zero, 3 invalid Unicode scalar cast,
 // 4 assertion failed, 5 assert_eq failed, 6 terminal trap diagnostic whose
 // message is read from the trap instruction at the reported PC, 7 invalid or
@@ -1187,6 +1370,33 @@ fn register_runtime_symbols(api: &Api, jit: Handle) -> Result<(), Diagnostic> {
                 as extern "C" fn(*const c_void) -> *mut c_void
                 as usize as u64,
         ),
+        (
+            c"yuz_rt_struct_retain",
+            yuz_rt_struct_retain as extern "C" fn(*const c_void) -> *const c_void as usize as u64,
+        ),
+        (
+            c"yuz_rt_struct_release",
+            yuz_rt_struct_release as extern "C" fn(*const c_void) as usize as u64,
+        ),
+        (
+            c"yuz_rt_struct_new",
+            yuz_rt_struct_new
+                as extern "C" fn(*const u8, i64, *const c_void, i64) -> *mut c_void
+                as usize as u64,
+        ),
+        (
+            c"yuz_rt_struct_clone",
+            yuz_rt_struct_clone as extern "C" fn(*const c_void) -> *mut c_void as usize as u64,
+        ),
+        (
+            c"yuz_rt_struct_get",
+            yuz_rt_struct_get as extern "C" fn(*const c_void, i64, *mut c_void, i32) -> i32
+                as usize as u64,
+        ),
+        (
+            c"yuz_rt_struct_set",
+            yuz_rt_struct_set as extern "C" fn(*const c_void, i64, i64, i32) -> i32 as usize as u64,
+        ),
     ];
     let mut pairs = Vec::with_capacity(entries.len());
     for (name, address) in entries {
@@ -1554,6 +1764,7 @@ fn value_matches(value: &Value, ty: &ValueType) -> bool {
         | (Value::List(_), ValueType::List { .. })
         | (Value::Slice(_), ValueType::Slice { .. })
         | (Value::Array(_), ValueType::Array { .. })
+        | (Value::Struct(_), ValueType::Struct { .. })
         | (Value::Float32(_), ValueType::Float { bits: 32 })
         | (Value::Float64(_), ValueType::Float { bits: 64 }) => true,
         (
@@ -1582,7 +1793,13 @@ fn encode(value: &Value) -> Result<u64, Diagnostic> {
         Value::Slice(v) => Rc::as_ptr(v) as usize as u64,
         Value::Array(_) => execute::native_array_storage_ptr(value)
             .ok_or_else(|| error("invalid native array argument"))? as usize as u64,
-        _ => return Err(error("native arguments must be scalar, string, list, view or array")),
+        Value::Struct(_) => execute::native_struct_ptr(value)
+            .ok_or_else(|| error("invalid native struct argument"))? as usize as u64,
+        _ => {
+            return Err(error(
+                "native arguments must be scalar, string, list, view, array or struct",
+            ));
+        }
     })
 }
 fn decode(bits: u64, ty: &ValueType) -> Result<Value, Diagnostic> {
@@ -1640,7 +1857,18 @@ fn decode(bits: u64, ty: &ValueType) -> Result<Value, Diagnostic> {
             // `%out` transfers exactly one owned strong reference to us.
             execute::native_array_from_ptr(bits as usize as *const HeapStorage)
         }
-        _ => return Err(error("native result must be scalar, string, list, view or array")),
+        ValueType::Struct { .. } => {
+            if bits == 0 {
+                return Err(error("native struct result is null"));
+            }
+            // `%out` transfers exactly one owned strong reference to us.
+            execute::native_struct_from_ptr(bits as usize as *const StructValue)
+        }
+        _ => {
+            return Err(error(
+                "native result must be scalar, string, list, view, array or struct",
+            ));
+        }
     })
 }
 impl NativeDispatcher for Dispatcher<'_> {

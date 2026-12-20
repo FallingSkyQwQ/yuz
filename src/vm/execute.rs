@@ -228,7 +228,7 @@ pub enum Value {
     String(Rc<HeapString>),
     /// Standard language error; diagnostics never use this representation.
     Error(Rc<HeapString>),
-    Struct(StructValue),
+    Struct(Rc<StructValue>),
     Enum(EnumValue),
     List(Rc<HeapList>),
     Array(ArrayValue),
@@ -1234,13 +1234,13 @@ impl Budget {
             self.layouts.insert(ty.clone(), Rc::clone(&layout));
             layout
         };
-        Ok(Value::Struct(StructValue {
+        Ok(Value::Struct(Rc::new(StructValue {
             layout,
             storage: Rc::new(HeapStorage {
                 data: RefCell::new(data),
                 _receipt: receipt,
             }),
-        }))
+        })))
     }
     fn enumeration(
         &mut self,
@@ -1898,6 +1898,78 @@ pub(crate) fn native_slice_join(slice: &SliceValue, separator: &str) -> Result<V
         }),
         span,
     )
+}
+#[cfg(feature = "llvm-jit")]
+pub(crate) fn native_struct_ptr(value: &Value) -> Option<*const StructValue> {
+    match value {
+        Value::Struct(value) => Some(Rc::as_ptr(value)),
+        _ => None,
+    }
+}
+#[cfg(feature = "llvm-jit")]
+pub(crate) fn native_struct_from_ptr(ptr: *const StructValue) -> Value {
+    Value::Struct(unsafe { Rc::from_raw(ptr) })
+}
+#[cfg(feature = "llvm-jit")]
+pub(crate) fn native_struct_into_raw(value: Value) -> Option<*mut StructValue> {
+    match value {
+        Value::Struct(value) => Some(Rc::into_raw(value) as *mut StructValue),
+        _ => None,
+    }
+}
+#[cfg(feature = "llvm-jit")]
+pub(crate) fn native_struct_new(
+    ty: ValueType,
+    values: Vec<Value>,
+) -> Result<Value, Diagnostic> {
+    let span = Span::default();
+    let mut budget = native_budget();
+    let (mut data, receipt) = budget.field_values(values.len(), span)?;
+    data.extend(values);
+    budget.structure(&ty, data, receipt, span)
+}
+#[cfg(feature = "llvm-jit")]
+pub(crate) fn native_struct_clone(value: &StructValue) -> Result<Value, Diagnostic> {
+    let span = Span::default();
+    let data = value
+        .storage
+        .try_borrow()
+        .map_err(|_| error("struct backing is borrowed", span))?;
+    let mut budget = native_budget();
+    let (mut values, receipt) = budget.field_values(data.len(), span)?;
+    for field in data.iter() {
+        values.push(field.clone());
+    }
+    drop(data);
+    budget.structure(&value.layout.ty, values, receipt, span)
+}
+#[cfg(feature = "llvm-jit")]
+pub(crate) fn native_struct_get(value: &StructValue, field: usize) -> Result<Value, Diagnostic> {
+    let span = Span::default();
+    let data = value
+        .storage
+        .try_borrow()
+        .map_err(|_| error("struct backing is borrowed", span))?;
+    data.get(field)
+        .cloned()
+        .ok_or_else(|| error("struct field index out of bounds", span))
+}
+#[cfg(feature = "llvm-jit")]
+pub(crate) fn native_struct_set(
+    value: &StructValue,
+    field: usize,
+    new_value: Value,
+) -> Result<(), Diagnostic> {
+    let span = Span::default();
+    let mut data = value
+        .storage
+        .try_borrow_mut()
+        .map_err(|_| error("struct backing is borrowed", span))?;
+    let slot = data
+        .get_mut(field)
+        .ok_or_else(|| error("struct field index out of bounds", span))?;
+    *slot = new_value;
+    Ok(())
 }
 #[cfg(feature = "llvm-jit")]
 pub(crate) fn native_array_storage_ptr(value: &Value) -> Option<*const HeapStorage> {
@@ -3239,8 +3311,29 @@ pub fn execute_with_resources_and_memory_stats(
 ) -> Result<Execution, Diagnostic> {
     execute_inner(module, options, None, stats.clone(), resources)
 }
+fn native_struct_type(ty: &ValueType) -> bool {
+    let ValueType::Struct {
+        arguments, fields, ..
+    } = ty
+    else {
+        return false;
+    };
+    arguments.is_empty()
+        && fields.iter().all(|field| {
+            matches!(
+                field.ty,
+                ValueType::Unit
+                    | ValueType::Bool
+                    | ValueType::Char
+                    | ValueType::Int { .. }
+                    | ValueType::Float { .. }
+                    | ValueType::String
+            )
+        })
+}
 fn contains_aggregate(ty: &ValueType) -> bool {
     match ty {
+        ValueType::Struct { .. } if native_struct_type(ty) => false,
         ValueType::Struct { .. }
         | ValueType::StructRef { .. }
         | ValueType::Enum { .. }

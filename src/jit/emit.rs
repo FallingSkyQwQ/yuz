@@ -24,11 +24,14 @@
 //! `store index`. Native Array support covers fixed Array handles whose
 //! element type is a native scalar or String: literals, by-value parameter
 //! entry copies, Copy/Cast/Clone deep clones, `len`, `index`, `store index`,
-//! and Array-to-View conversion. Each String, List, View or Array register
-//! owns one strong managed reference: entries retain borrowed argument handles
-//! (Arrays deep-clone for by-value semantics), register writes release the
-//! previous pointer, returns move ownership into `%out`, and every
-//! return/error exit releases still-owned registers. CFG last-use
+//! and Array-to-View conversion. Native Struct support covers non-generic
+//! inline structs whose fields are native scalar/String values: descriptor-
+//! driven construction, by-value entry copies and Copy/Cast/Clone deep clones,
+//! and Field/StoreField access. Each String, List, View, Array or Struct
+//! register owns one strong managed reference: entries retain borrowed
+//! argument handles (Arrays/Structs deep-clone for by-value semantics),
+//! register writes release the previous pointer, returns move ownership into
+//! `%out`, and every return/error exit releases still-owned registers. CFG last-use
 //! analysis elides retain+release pairs: a Copy or same-type Cast whose
 //! managed source register is dead afterwards moves the pointer and clears the
 //! source slot, and a self copy/cast is a no-op, so no refcount traffic is
@@ -226,6 +229,16 @@ fn native_slice(ty: &ValueType) -> bool {
 fn native_array(ty: &ValueType) -> bool {
     matches!(ty, ValueType::Array { element, .. } if native_element(element))
 }
+fn native_struct(ty: &ValueType) -> bool {
+    matches!(
+        ty,
+        ValueType::Struct {
+            arguments,
+            fields,
+            ..
+        } if arguments.is_empty() && fields.iter().all(|field| native_element(&field.ty))
+    )
+}
 fn native_collection(ty: &ValueType) -> bool {
     matches!(ty, ValueType::String)
         || native_list(ty)
@@ -233,7 +246,11 @@ fn native_collection(ty: &ValueType) -> bool {
         || native_array(ty)
 }
 fn native_type(ty: &ValueType) -> bool {
-    native_element(ty) || native_list(ty) || native_slice(ty) || native_array(ty)
+    native_element(ty)
+        || native_list(ty)
+        || native_slice(ty)
+        || native_array(ty)
+        || native_struct(ty)
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HandleKind {
@@ -241,6 +258,7 @@ enum HandleKind {
     List,
     Slice,
     Array,
+    Struct,
 }
 impl HandleKind {
     fn retain(self) -> &'static str {
@@ -249,6 +267,7 @@ impl HandleKind {
             Self::List => "yuz_rt_list_retain",
             Self::Slice => "yuz_rt_slice_retain",
             Self::Array => "yuz_rt_array_retain",
+            Self::Struct => "yuz_rt_struct_retain",
         }
     }
     fn release(self) -> &'static str {
@@ -257,6 +276,7 @@ impl HandleKind {
             Self::List => "yuz_rt_list_release",
             Self::Slice => "yuz_rt_slice_release",
             Self::Array => "yuz_rt_array_release",
+            Self::Struct => "yuz_rt_struct_release",
         }
     }
 }
@@ -266,6 +286,7 @@ fn handle_kind(ty: &ValueType) -> Option<HandleKind> {
         ValueType::List { element } if native_element(element) => Some(HandleKind::List),
         ValueType::Slice { element } if native_element(element) => Some(HandleKind::Slice),
         ValueType::Array { element, .. } if native_element(element) => Some(HandleKind::Array),
+        ValueType::Struct { .. } if native_struct(ty) => Some(HandleKind::Struct),
         _ => None,
     }
 }
@@ -306,13 +327,21 @@ fn native_candidate(f: &Function) -> bool {
                 | Op::Trap { .. } => true,
                 Op::Binary { left, .. } => !matches!(
                     register(*left),
-                    ValueType::List { .. } | ValueType::Slice { .. } | ValueType::Array { .. }
+                    ValueType::List { .. }
+                        | ValueType::Slice { .. }
+                        | ValueType::Array { .. }
+                        | ValueType::Struct { .. }
                 ),
                 Op::Len { base, .. } => native_collection(register(*base)),
                 Op::List { dst, .. } => native_list(register(*dst)),
                 Op::Array { dst, .. } => native_array(register(*dst)),
+                Op::Struct { dst, .. } => native_struct(register(*dst)),
+                Op::Field { base, .. } => native_struct(register(*base)),
+                Op::StoreField { base, .. } => native_struct(register(*base)),
                 Op::Clone { src, .. } => {
-                    native_array(register(*src)) || native_list(register(*src))
+                    native_array(register(*src))
+                        || native_list(register(*src))
+                        || native_struct(register(*src))
                 }
                 Op::Index { base, .. } => native_collection(register(*base)),
                 Op::StoreIndex { base, .. } => {
@@ -386,6 +415,7 @@ fn native_candidate(f: &Function) -> bool {
                             ValueType::List { .. }
                                 | ValueType::Slice { .. }
                                 | ValueType::Array { .. }
+                                | ValueType::Struct { .. }
                         ))
                 }
                 _ => false,
@@ -404,8 +434,11 @@ fn ty(ty: &ValueType) -> String {
         ValueType::List { element } if native_element(element) => "ptr".into(),
         ValueType::Slice { element } if native_element(element) => "ptr".into(),
         ValueType::Array { element, .. } if native_element(element) => "ptr".into(),
+        ValueType::Struct { .. } if native_struct(ty) => "ptr".into(),
         _ => {
-            unreachable!("only verified scalar/string/list/view/array functions are emitted")
+            unreachable!(
+                "only verified scalar/string/list/view/array/struct functions are emitted"
+            )
         }
     }
 }
@@ -839,11 +872,17 @@ impl Kernel<'_> {
         ty: &ValueType,
         ptr: &str,
     ) -> Result<String, Diagnostic> {
-        if handle_kind(ty) == Some(HandleKind::Array) {
-            // Fixed arrays are by-value parameters: clone the borrowed backing
-            // so callee mutation cannot alias the caller or VM frame storage.
-            self.declare("declare ptr @yuz_rt_array_clone(ptr)");
-            let owned = self.value(format_args!("call ptr @yuz_rt_array_clone(ptr {ptr})"))?;
+        let clone_symbol = match handle_kind(ty) {
+            Some(HandleKind::Array) => Some("yuz_rt_array_clone"),
+            Some(HandleKind::Struct) => Some("yuz_rt_struct_clone"),
+            _ => None,
+        };
+        if let Some(symbol) = clone_symbol {
+            // Fixed arrays and structs are by-value parameters: clone the
+            // borrowed backing so callee mutation cannot alias the caller or
+            // VM frame storage.
+            self.declare(&format!("declare ptr @{symbol}(ptr)"));
+            let owned = self.value(format_args!("call ptr @{symbol}(ptr {ptr})"))?;
             let failed = self.value(format_args!("icmp eq ptr {owned}, null"))?;
             self.text.line(format_args!(
                 "  br i1 {failed}, label %entry_clone_failed{label}, label %entry_clone_ok{label}"
@@ -857,6 +896,19 @@ impl Kernel<'_> {
         } else {
             self.retain(ty, ptr)
         }
+    }
+    fn clone_struct_checked(&mut self, pc: usize, ptr: &str) -> Result<String, Diagnostic> {
+        self.declare("declare ptr @yuz_rt_struct_clone(ptr)");
+        let cloned = self.value(format_args!("call ptr @yuz_rt_struct_clone(ptr {ptr})"))?;
+        let failed = self.value(format_args!("icmp eq ptr {cloned}, null"))?;
+        self.text.line(format_args!(
+            "  br i1 {failed}, label %struct_clone_failed{pc}, label %struct_clone_ok{pc}"
+        ))?;
+        self.text
+            .line(format_args!("struct_clone_failed{pc}:"))?;
+        self.status(pc, 12)?;
+        self.text.line(format_args!("struct_clone_ok{pc}:"))?;
+        Ok(cloned)
     }
     fn clone_array_checked(&mut self, pc: usize, ptr: &str) -> Result<String, Diagnostic> {
         self.declare("declare ptr @yuz_rt_array_clone(ptr)");
@@ -904,11 +956,10 @@ impl Kernel<'_> {
         }
         self.raw_store(r, value)
     }
-    fn string_global(&mut self, value: &str) -> String {
+    fn bytes_global(&mut self, prefix: &str, bytes: &[u8]) -> String {
         let index = *self.next_string;
         *self.next_string += 1;
-        let name = format!("yuz_string_{index}");
-        let bytes = value.as_bytes();
+        let name = format!("{prefix}_{index}");
         let (array_len, escaped) = if bytes.is_empty() {
             (1usize, "\\00".to_string())
         } else {
@@ -928,6 +979,45 @@ impl Kernel<'_> {
             "@{name} = private unnamed_addr constant [{array_len} x i8] c\"{escaped}\", align 1"
         ));
         name
+    }
+    fn string_global(&mut self, value: &str) -> String {
+        self.bytes_global("yuz_string", value.as_bytes())
+    }
+    fn struct_descriptor(&mut self, ty: &ValueType) -> Result<(String, usize), Diagnostic> {
+        let ValueType::Struct {
+            symbol,
+            name,
+            fields,
+            ..
+        } = ty
+        else {
+            unreachable!("native struct descriptor requires a struct type")
+        };
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&symbol.to_le_bytes());
+        let name_len = u32::try_from(name.len())
+            .map_err(|_| error("struct descriptor name exceeds 4 GiB", Span::default()))?;
+        bytes.extend_from_slice(&name_len.to_le_bytes());
+        bytes.extend_from_slice(name.as_bytes());
+        let field_count = u32::try_from(fields.len())
+            .map_err(|_| error("struct descriptor has too many fields", Span::default()))?;
+        bytes.extend_from_slice(&field_count.to_le_bytes());
+        for field in fields {
+            let field_name_len = u32::try_from(field.name.len())
+                .map_err(|_| error("struct field name exceeds 4 GiB", Span::default()))?;
+            bytes.extend_from_slice(&field_name_len.to_le_bytes());
+            bytes.extend_from_slice(field.name.as_bytes());
+            let kind = list_kind(&field.ty).ok_or_else(|| {
+                error(
+                    "struct field type is not a native scalar or string",
+                    Span::default(),
+                )
+            })?;
+            bytes.extend_from_slice(&(kind as u32).to_le_bytes());
+        }
+        let len = bytes.len();
+        let global = self.bytes_global("yuz_struct_desc", &bytes);
+        Ok((global, len))
     }
     fn string_bool_call(&mut self, symbol: &str, a: &str, b: &str) -> Result<String, Diagnostic> {
         self.declare(&format!("declare i32 @{symbol}(ptr, ptr)"));
@@ -1021,10 +1111,18 @@ impl Kernel<'_> {
                 Op::List { values, .. } | Op::Array { values, .. } => {
                     scratch_slots = scratch_slots.max(values.len().max(1));
                 }
+                Op::Struct { values, .. } => {
+                    scratch_slots = scratch_slots.max(values.len().max(1));
+                }
                 Op::Index { base, .. }
                     if list_element(&self.f.registers[*base as usize]).is_some()
                         || slice_element(&self.f.registers[*base as usize]).is_some()
                         || array_element(&self.f.registers[*base as usize]).is_some() =>
+                {
+                    scratch_slots = scratch_slots.max(1);
+                }
+                Op::Field { base, .. }
+                    if native_struct(&self.f.registers[*base as usize]) =>
                 {
                     scratch_slots = scratch_slots.max(1);
                 }
@@ -1055,6 +1153,18 @@ impl Kernel<'_> {
                 Op::Array { .. } => {
                     self.text.line(format_args!(
                         "  %array_values_{pc} = getelementptr i64, ptr %scratch, i64 0"
+                    ))?;
+                }
+                Op::Struct { .. } => {
+                    self.text.line(format_args!(
+                        "  %struct_values_{pc} = getelementptr i64, ptr %scratch, i64 0"
+                    ))?;
+                }
+                Op::Field { base, .. }
+                    if native_struct(&self.f.registers[*base as usize]) =>
+                {
+                    self.text.line(format_args!(
+                        "  %struct_field_out_{pc} = getelementptr i64, ptr %scratch, i64 0"
                     ))?;
                 }
                 Op::Index { base, .. }
@@ -1234,6 +1344,9 @@ impl Kernel<'_> {
                 } else if handle_kind(&source) == Some(HandleKind::Array) {
                     let cloned = self.clone_array_checked(pc, &value)?;
                     self.assign(*dst, &cloned)?;
+                } else if handle_kind(&source) == Some(HandleKind::Struct) {
+                    let cloned = self.clone_struct_checked(pc, &value)?;
+                    self.assign(*dst, &cloned)?;
                 } else {
                     let value = if handle_kind(&source).is_some() {
                         self.retain(&source, &value)?
@@ -1347,12 +1460,94 @@ impl Kernel<'_> {
                 self.text.line(format_args!("array_new_ok{pc}:"))?;
                 self.assign(*dst, &created)?;
             }
+            Op::Struct { dst, values } => {
+                let target = self.f.registers[*dst as usize].clone();
+                let ValueType::Struct { fields, .. } = &target else {
+                    unreachable!("eligible Struct destination is a struct")
+                };
+                let fields = fields.clone();
+                for (slot, r) in values.iter().enumerate() {
+                    let field_ty = fields[slot].ty.clone();
+                    let value = self.load(*r)?;
+                    let raw = self.encode(&field_ty, &value)?;
+                    let pointer = self.value(format_args!(
+                        "getelementptr i64, ptr %struct_values_{pc}, i64 {slot}"
+                    ))?;
+                    self.text
+                        .line(format_args!("  store i64 {raw}, ptr {pointer}, align 8"))?;
+                }
+                let (descriptor, descriptor_len) = self.struct_descriptor(&target)?;
+                let field_count = values.len();
+                self.declare(
+                    "declare ptr @yuz_rt_struct_new(ptr, i64, ptr, i64)",
+                );
+                let created = self.value(format_args!(
+                    "call ptr @yuz_rt_struct_new(ptr @{descriptor}, i64 {descriptor_len}, ptr %struct_values_{pc}, i64 {field_count})"
+                ))?;
+                let failed = self.value(format_args!("icmp eq ptr {created}, null"))?;
+                self.text.line(format_args!(
+                    "  br i1 {failed}, label %struct_new_failed{pc}, label %struct_new_ok{pc}"
+                ))?;
+                self.text.line(format_args!("struct_new_failed{pc}:"))?;
+                self.status(pc, 12)?;
+                self.text.line(format_args!("struct_new_ok{pc}:"))?;
+                self.assign(*dst, &created)?;
+            }
+            Op::Field { dst, base, field } => {
+                let base_ty = self.f.registers[*base as usize].clone();
+                let ValueType::Struct { fields, .. } = &base_ty else {
+                    unreachable!("eligible Field base is a struct")
+                };
+                let field_ty = fields[*field as usize].ty.clone();
+                let kind = list_kind(&field_ty).expect("supported struct field kind");
+                let base_ptr = self.load(*base)?;
+                self.declare("declare i32 @yuz_rt_struct_get(ptr, i64, ptr, i32)");
+                let status = self.value(format_args!(
+                    "call i32 @yuz_rt_struct_get(ptr {base_ptr}, i64 {field}, ptr %struct_field_out_{pc}, i32 {kind})"
+                ))?;
+                let failed = self.value(format_args!("icmp ne i32 {status}, 0"))?;
+                self.text.line(format_args!(
+                    "  br i1 {failed}, label %struct_field_failed{pc}, label %struct_field_ok{pc}"
+                ))?;
+                self.text.line(format_args!("struct_field_failed{pc}:"))?;
+                self.status(pc, 7)?;
+                self.text.line(format_args!("struct_field_ok{pc}:"))?;
+                let raw =
+                    self.value(format_args!("load i64, ptr %struct_field_out_{pc}, align 8"))?;
+                let value = self.decode(&field_ty, &raw)?;
+                self.assign(*dst, &value)?;
+            }
+            Op::StoreField { base, field, value } => {
+                let base_ty = self.f.registers[*base as usize].clone();
+                let ValueType::Struct { fields, .. } = &base_ty else {
+                    unreachable!("eligible StoreField base is a struct")
+                };
+                let field_ty = fields[*field as usize].ty.clone();
+                let kind = list_kind(&field_ty).expect("supported struct field kind");
+                let base_ptr = self.load(*base)?;
+                let value_ty = self.f.registers[*value as usize].clone();
+                let source_value = self.load(*value)?;
+                let encoded = self.encode(&value_ty, &source_value)?;
+                self.declare("declare i32 @yuz_rt_struct_set(ptr, i64, i64, i32)");
+                let status = self.value(format_args!(
+                    "call i32 @yuz_rt_struct_set(ptr {base_ptr}, i64 {field}, i64 {encoded}, i32 {kind})"
+                ))?;
+                let failed = self.value(format_args!("icmp ne i32 {status}, 0"))?;
+                self.text.line(format_args!(
+                    "  br i1 {failed}, label %struct_store_failed{pc}, label %struct_store_ok{pc}"
+                ))?;
+                self.text.line(format_args!("struct_store_failed{pc}:"))?;
+                self.status(pc, 7)?;
+                self.text.line(format_args!("struct_store_ok{pc}:"))?;
+            }
             Op::Clone { dst, src } => {
                 let source_ty = self.f.registers[*src as usize].clone();
                 debug_assert_eq!(self.f.registers[*dst as usize], source_ty);
                 let source = self.load(*src)?;
                 let cloned = if native_array(&source_ty) {
                     self.clone_array_checked(pc, &source)?
+                } else if native_struct(&source_ty) {
+                    self.clone_struct_checked(pc, &source)?
                 } else {
                     debug_assert!(native_list(&source_ty));
                     self.clone_list_checked(pc, &source)?
@@ -1966,7 +2161,8 @@ impl Kernel<'_> {
             ValueType::String
             | ValueType::List { .. }
             | ValueType::Slice { .. }
-            | ValueType::Array { .. } => {
+            | ValueType::Array { .. }
+            | ValueType::Struct { .. } => {
                 self.value(format_args!("ptrtoint ptr {value} to i64"))
             }
             _ => unreachable!(),
@@ -1989,10 +2185,13 @@ impl Kernel<'_> {
             ValueType::String
             | ValueType::List { .. }
             | ValueType::Slice { .. }
-            | ValueType::Array { .. } => {
+            | ValueType::Array { .. }
+            | ValueType::Struct { .. } => {
                 self.value(format_args!("inttoptr i64 {raw} to ptr"))
             }
-            _ => unreachable!("only verified scalar/string/list/view/array result types are decoded"),
+            _ => unreachable!(
+                "only verified scalar/string/list/view/array/struct result types are decoded"
+            ),
         }
     }
     fn cast(
@@ -2007,6 +2206,11 @@ impl Kernel<'_> {
                 // Fixed arrays copy by value; a live source cast deep-clones
                 // backing storage.
                 return self.clone_array_checked(pc, value);
+            }
+            if handle_kind(source) == Some(HandleKind::Struct) {
+                // Struct values copy by value; a live source cast clones the
+                // struct handle backing.
+                return self.clone_struct_checked(pc, value);
             }
             if handle_kind(source).is_some() {
                 // Same-type managed casts copy the handle like Op::Copy:
