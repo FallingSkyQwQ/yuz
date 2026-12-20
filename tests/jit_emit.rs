@@ -634,7 +634,8 @@ fn eligibility_never_emits_heap_calls_or_effects_and_limits_text_after_verifying
         emitter::emit(&only_effects).unwrap(),
         emitter::Emission {
             ir: String::new(),
-            functions: vec![]
+            functions: vec![],
+            osr: vec![]
         }
     );
     let mut huge = unit_function();
@@ -1037,6 +1038,273 @@ fn emit_functions_includes_transitive_callees_without_duplicates_or_unselected_k
     assert!(declined.ir.is_empty());
     let out_of_bounds = emitter::emit_functions(&m, &[99]).unwrap_err();
     assert!(out_of_bounds.message.contains("out of bounds"));
+}
+
+#[test]
+fn osr_emission_targets_only_static_backward_jump_and_branch_edges() {
+    let i64ty = int(64, true);
+    let loop_ops = |branch_backward: bool| {
+        let mut ops = vec![
+            Op::Constant {
+                dst: 1,
+                value: Constant::Int(0),
+            },
+            Op::Constant {
+                dst: 2,
+                value: Constant::Int(0),
+            },
+            Op::Constant {
+                dst: 3,
+                value: Constant::Int(1),
+            },
+            Op::Binary {
+                dst: 4,
+                op: B::Lt,
+                left: 2,
+                right: 0,
+            },
+        ];
+        if branch_backward {
+            ops.extend([
+                Op::Binary {
+                    dst: 1,
+                    op: B::Add,
+                    left: 1,
+                    right: 2,
+                },
+                Op::Binary {
+                    dst: 2,
+                    op: B::Add,
+                    left: 2,
+                    right: 3,
+                },
+                Op::Branch {
+                    condition: 4,
+                    if_true: 3,
+                    if_false: 7,
+                },
+                Op::Return { src: 1 },
+            ]);
+        } else {
+            ops.extend([
+                Op::Branch {
+                    condition: 4,
+                    if_true: 5,
+                    if_false: 8,
+                },
+                Op::Binary {
+                    dst: 1,
+                    op: B::Add,
+                    left: 1,
+                    right: 2,
+                },
+                Op::Binary {
+                    dst: 2,
+                    op: B::Add,
+                    left: 2,
+                    right: 3,
+                },
+                Op::Jump { target: 3 },
+                Op::Return { src: 1 },
+            ]);
+        }
+        ops
+    };
+    let registers = vec![
+        i64ty.clone(),
+        i64ty.clone(),
+        i64ty.clone(),
+        i64ty.clone(),
+        ValueType::Bool,
+    ];
+    let jump_loop = function(
+        vec![i64ty.clone()],
+        registers.clone(),
+        i64ty.clone(),
+        loop_ops(false),
+    );
+    let branch_loop = function(
+        vec![i64ty.clone()],
+        registers,
+        i64ty.clone(),
+        loop_ops(true),
+    );
+    let forward_only = function(
+        vec![],
+        vec![i64ty.clone(), ValueType::Bool],
+        i64ty.clone(),
+        vec![
+            Op::Constant {
+                dst: 0,
+                value: Constant::Int(7),
+            },
+            Op::Constant {
+                dst: 1,
+                value: Constant::Bool(true),
+            },
+            Op::Branch {
+                condition: 1,
+                if_true: 3,
+                if_false: 3,
+            },
+            Op::Return { src: 0 },
+        ],
+    );
+    let m = module(vec![unit_function(), jump_loop, branch_loop, forward_only]);
+    let jump = emitter::emit_function_with_osr(&m, 1).unwrap();
+    assert_eq!(jump.functions, vec![1]);
+    assert_eq!(jump.osr, vec![(1, 3)]);
+    assert!(jump.ir.contains("define i32 @yuz_kernel_1("));
+    assert!(jump.ir.contains(
+        "define i32 @yuz_osr_1_3(ptr noalias readonly %args, ptr noalias %out, ptr noalias %steps) {"
+    ));
+    assert_eq!(jump.ir.matches("define i32 @yuz_osr_").count(), 1);
+    let osr_body = jump
+        .ir
+        .split("define i32 @yuz_osr_1_3(")
+        .nth(1)
+        .unwrap()
+        .split("}\n")
+        .next()
+        .unwrap();
+    assert_eq!(
+        osr_body
+            .matches("getelementptr i64, ptr %args, i64 ")
+            .count(),
+        5,
+        "every scalar register slot is decoded at OSR entry"
+    );
+    assert!(osr_body.contains("%r0 = alloca i64"));
+    assert!(osr_body.contains("%r4 = alloca i1"));
+    assert!(osr_body.contains("  br label %bb3\n"));
+    let branch = emitter::emit_function_with_osr(&m, 2).unwrap();
+    assert_eq!(branch.functions, vec![2]);
+    assert_eq!(branch.osr, vec![(2, 3)]);
+    assert!(branch.ir.contains("define i32 @yuz_osr_2_3("));
+    assert_eq!(branch.ir.matches("define i32 @yuz_osr_").count(), 1);
+    let forward = emitter::emit_function_with_osr(&m, 3).unwrap();
+    assert_eq!(forward.functions, vec![3]);
+    assert!(forward.osr.is_empty());
+    assert!(forward.ir.contains("define i32 @yuz_kernel_3("));
+    assert!(!forward.ir.contains("@yuz_osr_"));
+    let straight = emitter::emit_function_with_osr(&m, 0).unwrap();
+    assert_eq!(straight.functions, vec![0]);
+    assert!(straight.osr.is_empty());
+    assert!(!straight.ir.contains("@yuz_osr_"));
+    let ordinary = emitter::emit_functions(&m, &[1, 2]).unwrap();
+    assert!(ordinary.osr.is_empty());
+    assert!(!ordinary.ir.contains("@yuz_osr_"));
+    let all = emitter::emit(&m).unwrap();
+    assert!(all.osr.is_empty());
+    assert!(!all.ir.contains("@yuz_osr_"));
+}
+
+#[test]
+fn osr_emission_keeps_callees_unique_and_recursive_functions_declined() {
+    let i64ty = int(64, true);
+    let leaf = function(
+        vec![],
+        vec![i64ty.clone()],
+        i64ty.clone(),
+        vec![
+            Op::Constant {
+                dst: 0,
+                value: Constant::Int(5),
+            },
+            Op::Return { src: 0 },
+        ],
+    );
+    let top = function(
+        vec![],
+        vec![
+            i64ty.clone(),
+            i64ty.clone(),
+            i64ty.clone(),
+            i64ty.clone(),
+            ValueType::Bool,
+        ],
+        i64ty.clone(),
+        vec![
+            Op::Constant {
+                dst: 0,
+                value: Constant::Int(0),
+            },
+            Op::Constant {
+                dst: 1,
+                value: Constant::Int(0),
+            },
+            Op::Constant {
+                dst: 2,
+                value: Constant::Int(1),
+            },
+            Op::Call {
+                dst: 3,
+                function: 1,
+                args: vec![],
+            },
+            Op::Binary {
+                dst: 4,
+                op: B::Lt,
+                left: 1,
+                right: 2,
+            },
+            Op::Branch {
+                condition: 4,
+                if_true: 6,
+                if_false: 9,
+            },
+            Op::Binary {
+                dst: 0,
+                op: B::Add,
+                left: 0,
+                right: 3,
+            },
+            Op::Binary {
+                dst: 1,
+                op: B::Add,
+                left: 1,
+                right: 2,
+            },
+            Op::Jump { target: 4 },
+            Op::Return { src: 0 },
+        ],
+    );
+    let recursive = function(
+        vec![i64ty.clone()],
+        vec![i64ty.clone(), i64ty.clone()],
+        i64ty.clone(),
+        vec![
+            Op::Call {
+                dst: 1,
+                function: 3,
+                args: vec![0],
+            },
+            Op::Return { src: 1 },
+        ],
+    );
+    let m = module(vec![unit_function(), leaf, top, recursive]);
+    assert_eq!(
+        emitter::eligible_functions(&m).unwrap(),
+        vec![0, 1, 2],
+        "acyclic call eligibility is unchanged and recursion remains declined"
+    );
+    let emission = emitter::emit_function_with_osr(&m, 2).unwrap();
+    assert_eq!(emission.functions, vec![1, 2]);
+    assert_eq!(emission.osr, vec![(2, 4)]);
+    assert_eq!(emission.ir.matches("define i32 @yuz_kernel_1(").count(), 1);
+    assert_eq!(emission.ir.matches("define i32 @yuz_kernel_2(").count(), 1);
+    assert_eq!(emission.ir.matches("define i32 @yuz_osr_").count(), 1);
+    assert!(emission.ir.contains("define i32 @yuz_osr_2_4("));
+    assert!(!emission.ir.contains("@yuz_osr_1_"));
+    assert!(
+        emission
+            .ir
+            .contains("call i32 @yuz_kernel_1(ptr %call_args_3, ptr %call_out_3, ptr %steps)")
+    );
+    let declined = emitter::emit_function_with_osr(&m, 3).unwrap();
+    assert!(declined.functions.is_empty());
+    assert!(declined.osr.is_empty());
+    assert!(declined.ir.is_empty());
 }
 
 #[test]

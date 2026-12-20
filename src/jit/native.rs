@@ -2,7 +2,7 @@ use super::emit;
 use crate::ast::{Diagnostic, Span};
 use crate::vm::{
     execute::{self, Execution, NativeDispatcher, Options, Value},
-    ir::{FunctionId, Module, Op, ValueType},
+    ir::{Function, FunctionId, Module, Op, ValueType},
 };
 use libloading::Library;
 use std::{
@@ -315,7 +315,9 @@ struct CompiledJit {
     api: std::sync::Arc<Api>,
     jit: Handle,
     kernels: BTreeMap<FunctionId, Kernel>,
+    osr: BTreeMap<(FunctionId, u32), Kernel>,
     arguments: Vec<u64>,
+    osr_arguments: Vec<u64>,
 }
 impl Drop for CompiledJit {
     fn drop(&mut self) {
@@ -360,7 +362,9 @@ impl CompiledJit {
             api,
             jit,
             kernels: BTreeMap::new(),
+            osr: BTreeMap::new(),
             arguments: Vec::new(),
+            osr_arguments: Vec::new(),
         };
         register_runtime_symbols(&compiled.api, jit)?;
         {
@@ -417,7 +421,7 @@ impl CompiledJit {
             // Resolve every emitted kernel: full emission covers all eligible
             // functions, while tiered emission includes the selected hot
             // function plus any transitive eligible scalar callees it calls.
-            for id in emitted.functions {
+            for &id in &emitted.functions {
                 let symbol = CString::new(format!("yuz_kernel_{id}")).unwrap();
                 let mut address = 0;
                 api.check(unsafe { (api.lookup)(jit, &mut address, symbol.as_ptr()) })?;
@@ -431,6 +435,21 @@ impl CompiledJit {
                     )
                 };
                 compiled.kernels.insert(id, kernel);
+            }
+            for &(id, target) in &emitted.osr {
+                let symbol = CString::new(format!("yuz_osr_{id}_{target}")).unwrap();
+                let mut address = 0;
+                api.check(unsafe { (api.lookup)(jit, &mut address, symbol.as_ptr()) })?;
+                if address == 0 {
+                    return Err(error("OSR kernel address is null"));
+                }
+                let kernel = unsafe {
+                    std::mem::transmute::<usize, Kernel>(
+                        usize::try_from(address)
+                            .map_err(|_| error("OSR kernel address exceeds pointer width"))?,
+                    )
+                };
+                compiled.osr.insert((id, target), kernel);
             }
         }
         Ok(compiled)
@@ -454,7 +473,11 @@ impl<'m> Dispatcher<'m> {
         function: FunctionId,
         path: &Path,
     ) -> Result<Self, Diagnostic> {
-        Self::with_emission(module, path, emit::emit_functions(module, &[function])?)
+        Self::with_emission(
+            module,
+            path,
+            emit::emit_function_with_osr(module, function)?,
+        )
     }
     fn with_emission(
         module: &'m Module,
@@ -473,6 +496,89 @@ impl<'m> Dispatcher<'m> {
             native_calls: 0,
             _module: PhantomData,
         }
+    }
+    fn has_osr(&self, function: FunctionId, target: u32) -> bool {
+        self.compiled.osr.contains_key(&(function, target))
+    }
+    pub fn osr(
+        &mut self,
+        module: &Module,
+        function: FunctionId,
+        target: u32,
+        registers: &[Option<Value>],
+        executed_steps: &mut u64,
+    ) -> Result<Option<Value>, Diagnostic> {
+        self.invoke_osr(module, function, target, registers, executed_steps)
+    }
+    fn invoke_osr(
+        &mut self,
+        module: &Module,
+        function: FunctionId,
+        target: u32,
+        registers: &[Option<Value>],
+        executed_steps: &mut u64,
+    ) -> Result<Option<Value>, Diagnostic> {
+        if self.module_id != module as *const Module as usize {
+            return Err(error("dispatcher belongs to a different module"));
+        }
+        let Some(kernel) = self.compiled.osr.get(&(function, target)).copied() else {
+            return Ok(None);
+        };
+        let f = module
+            .functions
+            .get(function as usize)
+            .ok_or_else(|| error("function ID out of bounds"))?;
+        if registers.len() != f.registers.len() {
+            return Err(error("native register count mismatch"));
+        }
+        for (value, ty) in registers.iter().zip(&f.registers) {
+            if let Some(value) = value
+                && !scalar_value_matches(value, ty)
+            {
+                return Err(error("native register type mismatch"));
+            }
+        }
+        self.compiled.osr_arguments.clear();
+        self.compiled
+            .osr_arguments
+            .try_reserve(registers.len())
+            .map_err(|_| error("native register allocation failed"))?;
+        for value in registers {
+            self.compiled.osr_arguments.push(match value {
+                None => 0,
+                Some(value) => encode(value)?,
+            });
+        }
+        let mut out = 0;
+        // Counts actual dispatcher-to-kernel invocations. Direct calls between
+        // eligible scalar kernels stay inside this single native invocation.
+        self.native_calls = self.native_calls.saturating_add(1);
+        let status = unsafe {
+            kernel(
+                self.compiled.osr_arguments.as_ptr(),
+                &mut out,
+                executed_steps,
+            )
+        };
+        Ok(Some(kernel_value(f, status, out)?))
+    }
+}
+fn scalar_value_matches(value: &Value, ty: &ValueType) -> bool {
+    match (value, ty) {
+        (Value::Unit, ValueType::Unit)
+        | (Value::Bool(_), ValueType::Bool)
+        | (Value::Char(_), ValueType::Char)
+        | (Value::Float32(_), ValueType::Float { bits: 32 })
+        | (Value::Float64(_), ValueType::Float { bits: 64 }) => true,
+        (
+            Value::Int {
+                value,
+                bits,
+                signed,
+            },
+            ValueType::Int { bits: b, signed: s },
+        ) => bits == b && signed == s && (*bits == 64 || (*bits < 64 && *value < (1u64 << bits))),
+        _ => false,
     }
 }
 fn encode(value: &Value) -> Result<u64, Diagnostic> {
@@ -535,23 +641,7 @@ impl NativeDispatcher for Dispatcher<'_> {
             return Err(error("native argument count mismatch"));
         }
         for (value, param) in args.iter().zip(&f.params) {
-            let valid = match (value, &param.ty) {
-                (Value::Unit, ValueType::Unit)
-                | (Value::Bool(_), ValueType::Bool)
-                | (Value::Char(_), ValueType::Char)
-                | (Value::Float32(_), ValueType::Float { bits: 32 })
-                | (Value::Float64(_), ValueType::Float { bits: 64 }) => true,
-                (
-                    Value::Int {
-                        value,
-                        bits,
-                        signed,
-                    },
-                    ValueType::Int { bits: b, signed: s },
-                ) => bits == b && signed == s && (*bits == 64 || *value < (1u64 << bits)),
-                _ => false,
-            };
-            if !valid {
+            if !scalar_value_matches(value, &param.ty) {
                 return Err(error("native argument type mismatch"));
             }
         }
@@ -570,39 +660,67 @@ impl NativeDispatcher for Dispatcher<'_> {
         // eligible scalar kernels stay inside this single native invocation.
         self.native_calls = self.native_calls.saturating_add(1);
         let status = unsafe { kernel(self.compiled.arguments.as_ptr(), &mut out, executed_steps) };
-        match status {
-            0 => Ok(Some(decode(out, &f.return_type)?)),
-            2 => {
-                let span = f.code.get(out as usize).map(|i| i.span).unwrap_or(f.span);
-                Err(Diagnostic::new("LLVM: division by zero", span))
+        Ok(Some(kernel_value(f, status, out)?))
+    }
+    fn osr(
+        &mut self,
+        module: &Module,
+        function: FunctionId,
+        target: u32,
+        registers: &[Option<Value>],
+        executed_steps: &mut u64,
+    ) -> Result<Option<Value>, Diagnostic> {
+        self.invoke_osr(module, function, target, registers, executed_steps)
+    }
+}
+fn is_backward_target(f: &Function, target: u32) -> bool {
+    f.code
+        .iter()
+        .enumerate()
+        .any(|(pc, instruction)| match &instruction.op {
+            Op::Jump { target: edge } => *edge == target && *edge as usize <= pc,
+            Op::Branch {
+                if_true, if_false, ..
+            } => {
+                (*if_true == target && *if_true as usize <= pc)
+                    || (*if_false == target && *if_false as usize <= pc)
             }
-            3 => {
-                let span = f.code.get(out as usize).map(|i| i.span).unwrap_or(f.span);
-                Err(Diagnostic::new("LLVM: invalid Unicode scalar", span))
-            }
-            4 => {
-                let span = f.code.get(out as usize).map(|i| i.span).unwrap_or(f.span);
-                Err(Diagnostic::new("LLVM: assertion failed", span))
-            }
-            5 => {
-                let span = f.code.get(out as usize).map(|i| i.span).unwrap_or(f.span);
-                Err(Diagnostic::new("LLVM: assert_eq failed", span))
-            }
-            6 => {
-                let Some(instruction) = f.code.get(out as usize) else {
-                    return Err(error(format!(
-                        "invalid trap status location {out}: PC out of range"
-                    )));
-                };
-                let Op::Trap { message } = &instruction.op else {
-                    return Err(error(format!(
-                        "invalid trap status location {out}: instruction is not a trap"
-                    )));
-                };
-                Err(Diagnostic::new(message.clone(), instruction.span))
-            }
-            _ => Err(error(format!("unexpected kernel status {status}"))),
+            _ => false,
+        })
+}
+fn kernel_value(f: &Function, status: u32, out: u64) -> Result<Value, Diagnostic> {
+    match status {
+        0 => decode(out, &f.return_type),
+        2 => {
+            let span = f.code.get(out as usize).map(|i| i.span).unwrap_or(f.span);
+            Err(Diagnostic::new("LLVM: division by zero", span))
         }
+        3 => {
+            let span = f.code.get(out as usize).map(|i| i.span).unwrap_or(f.span);
+            Err(Diagnostic::new("LLVM: invalid Unicode scalar", span))
+        }
+        4 => {
+            let span = f.code.get(out as usize).map(|i| i.span).unwrap_or(f.span);
+            Err(Diagnostic::new("LLVM: assertion failed", span))
+        }
+        5 => {
+            let span = f.code.get(out as usize).map(|i| i.span).unwrap_or(f.span);
+            Err(Diagnostic::new("LLVM: assert_eq failed", span))
+        }
+        6 => {
+            let Some(instruction) = f.code.get(out as usize) else {
+                return Err(error(format!(
+                    "invalid trap status location {out}: PC out of range"
+                )));
+            };
+            let Op::Trap { message } = &instruction.op else {
+                return Err(error(format!(
+                    "invalid trap status location {out}: instruction is not a trap"
+                )));
+            };
+            Err(Diagnostic::new(message.clone(), instruction.span))
+        }
+        _ => Err(error(format!("unexpected kernel status {status}"))),
     }
 }
 pub struct RunReport {
@@ -755,6 +873,7 @@ pub struct TieredDispatcher<'m> {
     policy: TieringPolicy,
     eligible: Vec<bool>,
     counts: Vec<u64>,
+    osr_counts: BTreeMap<(FunctionId, u32), u64>,
     async_compilation: bool,
     compiled: BTreeMap<FunctionId, Dispatcher<'m>>,
     pending: BTreeMap<FunctionId, PendingJob>,
@@ -799,6 +918,7 @@ impl<'m> TieredDispatcher<'m> {
             policy,
             eligible,
             counts: vec![0; module.functions.len()],
+            osr_counts: BTreeMap::new(),
             async_compilation,
             compiled: BTreeMap::new(),
             pending: BTreeMap::new(),
@@ -829,7 +949,7 @@ impl<'m> TieredDispatcher<'m> {
             .name(format!("yuz-jit-{function}"))
             .spawn(move || {
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let emitted = emit::emit_functions(&module, &[function])?;
+                    let emitted = emit::emit_function_with_osr(&module, function)?;
                     CompiledJit::from_emission(&path, emitted)
                 }));
                 let outcome = match outcome {
@@ -951,6 +1071,73 @@ impl<'m> TieredDispatcher<'m> {
         }
         Ok(None)
     }
+    fn dispatch_osr(
+        &mut self,
+        module: &Module,
+        function: FunctionId,
+        target: u32,
+        registers: &[Option<Value>],
+        executed_steps: &mut u64,
+    ) -> Result<Option<Value>, Diagnostic> {
+        if !self.eligible[function as usize] || self.disabled.contains(&function) {
+            return Ok(None);
+        }
+        let code_len = self.module.functions[function as usize].code.len();
+        if target as usize >= code_len {
+            return Ok(None);
+        }
+        if self.compiled.contains_key(&function) {
+            let has_osr = match self.compiled.get(&function) {
+                Some(compiled) => compiled.has_osr(function, target),
+                None => false,
+            };
+            if !has_osr {
+                return Ok(None);
+            }
+            if let Some(compiled) = self.compiled.get_mut(&function) {
+                self.native_calls = self.native_calls.saturating_add(1);
+                return compiled.invoke_osr(module, function, target, registers, executed_steps);
+            }
+            return Ok(None);
+        }
+        let count = {
+            let count = self.osr_counts.entry((function, target)).or_insert(0);
+            *count = count.saturating_add(1);
+            *count
+        };
+        if count < self.policy.hot_threshold
+            || self.pending.contains_key(&function)
+            || self.compiled.len().saturating_add(self.pending.len())
+                >= self.policy.max_compiled_functions
+        {
+            return Ok(None);
+        }
+        if !is_backward_target(&self.module.functions[function as usize], target) {
+            return Ok(None);
+        }
+        if self.async_compilation {
+            if let Err(e) = self.spawn_compilation(function) {
+                self.record_compilation_failure(function, e);
+            }
+            return Ok(None);
+        }
+        match Dispatcher::new_function(self.module, function, &self.path) {
+            Ok(mut compiled) => {
+                let result = if compiled.has_osr(function, target) {
+                    self.native_calls = self.native_calls.saturating_add(1);
+                    compiled.invoke_osr(module, function, target, registers, executed_steps)
+                } else {
+                    Ok(None)
+                };
+                self.compiled.insert(function, compiled);
+                result
+            }
+            Err(e) => {
+                self.record_compilation_failure(function, e);
+                Ok(None)
+            }
+        }
+    }
 }
 impl Drop for TieredDispatcher<'_> {
     fn drop(&mut self) {
@@ -975,6 +1162,25 @@ impl NativeDispatcher for TieredDispatcher<'_> {
         }
         self.poll_compilations();
         let result = self.dispatch_call(module, function, args, executed_steps);
+        self.poll_compilations();
+        result
+    }
+    fn osr(
+        &mut self,
+        module: &Module,
+        function: FunctionId,
+        target: u32,
+        registers: &[Option<Value>],
+        executed_steps: &mut u64,
+    ) -> Result<Option<Value>, Diagnostic> {
+        if !std::ptr::eq(module, self.module) {
+            return Err(error("dispatcher belongs to a different module"));
+        }
+        if function as usize >= self.module.functions.len() {
+            return Err(error("function ID out of bounds"));
+        }
+        self.poll_compilations();
+        let result = self.dispatch_osr(module, function, target, registers, executed_steps);
         self.poll_compilations();
         result
     }

@@ -89,7 +89,10 @@ fn async_dispatcher_drains_pending_jobs_and_disables_failed_function_once() {
     dispatcher.wait_for_pending();
     assert_eq!(dispatcher.pending_compilations(), 0);
     assert_eq!(dispatcher.compiled_functions(), 0);
-    assert_eq!(dispatcher.compilation_failures, 1);
+    assert_eq!(
+        dispatcher.compilation_failures, 2,
+        "value and the hot OSR-eligible main loop are each disabled once"
+    );
     assert!(dispatcher.last_compile_error.is_some());
     assert_eq!(dispatcher.native_calls, 0);
     assert_eq!(dispatcher.poll_compilations(), 0);
@@ -97,7 +100,7 @@ fn async_dispatcher_drains_pending_jobs_and_disables_failed_function_once() {
     assert_eq!(again, expected);
     dispatcher.wait_for_pending();
     assert_eq!(
-        dispatcher.compilation_failures, 1,
+        dispatcher.compilation_failures, 2,
         "disabled functions must not spawn or fail again"
     );
     assert_eq!(dispatcher.pending_compilations(), 0);

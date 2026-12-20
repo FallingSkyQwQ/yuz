@@ -758,6 +758,22 @@ pub trait NativeDispatcher {
     /// Observe an actual VM callee entry, including managed functions which
     /// must never be offered to the native ABI. The module entry is excluded.
     fn on_vm_entry(&mut self, _module: &Module, _function: FunctionId) {}
+    /// Offered at a backward jump/branch immediately before the target loop
+    /// header executes. `None` means continue in the VM. `Some(value)` means
+    /// native execution continued from the target loop header through function
+    /// return; the VM must complete the current frame return without replay or
+    /// re-running effects. Native work is reported in `executed_steps` and
+    /// accumulated saturatingly, including on error.
+    fn osr(
+        &mut self,
+        _module: &Module,
+        _function: FunctionId,
+        _target: u32,
+        _registers: &[Option<Value>],
+        _executed_steps: &mut u64,
+    ) -> Result<Option<Value>, Diagnostic> {
+        Ok(None)
+    }
 }
 
 // Count native work even on error; terminal failures must not replay the callee.
@@ -772,6 +788,49 @@ fn dispatch_native(
     let result = native.call(module, function, args, &mut executed_steps);
     *steps = steps.saturating_add(executed_steps);
     result
+}
+
+// Count native OSR work even on error; terminal failures must not replay.
+fn dispatch_osr(
+    native: &mut dyn NativeDispatcher,
+    module: &Module,
+    function: FunctionId,
+    target: u32,
+    registers: &[Option<Value>],
+    steps: &mut u64,
+) -> Result<Option<Value>, Diagnostic> {
+    let mut executed_steps = 0;
+    let result = native.osr(module, function, target, registers, &mut executed_steps);
+    *steps = steps.saturating_add(executed_steps);
+    result
+}
+
+fn try_osr(
+    module: &Module,
+    dispatcher: &mut Option<&mut dyn NativeDispatcher>,
+    frame: &Frame,
+    target: u32,
+    current_pc: usize,
+    steps: &mut u64,
+) -> Result<Option<Value>, Diagnostic> {
+    if target as usize > current_pc
+        || !frame.controls.is_empty()
+        || !frame.task_groups.is_empty()
+        || frame.host_operation.is_some()
+    {
+        return Ok(None);
+    }
+    let Some(native) = dispatcher.as_deref_mut() else {
+        return Ok(None);
+    };
+    dispatch_osr(
+        native,
+        module,
+        frame.function as FunctionId,
+        target,
+        &frame.registers,
+        steps,
+    )
 }
 
 fn error(message: impl Into<String>, span: Span) -> Diagnostic {
@@ -3859,7 +3918,29 @@ fn execute_inner(
                     )?;
                     frame.set(*dst, v, span)?;
                 }
-                Op::Jump { target } => frame.pc = *target as usize,
+                Op::Jump { target } => {
+                    let target_pc = *target as usize;
+                    let current_pc = frame.pc - 1;
+                    if let Some(value) = try_osr(
+                        module,
+                        &mut dispatcher,
+                        frame,
+                        *target,
+                        current_pc,
+                        &mut steps,
+                    )? {
+                        if !value_matches_type(module, &value, &function.return_type) {
+                            return Err(error(
+                                "native OSR result does not match function return type",
+                                span,
+                            ));
+                        }
+                        let value = budget.copy(&value, span)?;
+                        pending = Some(Pending::Return(value));
+                    } else {
+                        frame.pc = target_pc;
+                    }
+                }
                 Op::Branch {
                     condition,
                     if_true,
@@ -3868,11 +3949,28 @@ fn execute_inner(
                     let Value::Bool(condition) = frame.get(*condition, span)? else {
                         return Err(error("branch condition is not bool", span));
                     };
-                    frame.pc = if *condition {
-                        *if_true as usize
+                    let target = if *condition { *if_true } else { *if_false };
+                    let target_pc = target as usize;
+                    let current_pc = frame.pc - 1;
+                    if let Some(value) = try_osr(
+                        module,
+                        &mut dispatcher,
+                        frame,
+                        target,
+                        current_pc,
+                        &mut steps,
+                    )? {
+                        if !value_matches_type(module, &value, &function.return_type) {
+                            return Err(error(
+                                "native OSR result does not match function return type",
+                                span,
+                            ));
+                        }
+                        let value = budget.copy(&value, span)?;
+                        pending = Some(Pending::Return(value));
                     } else {
-                        *if_false as usize
-                    };
+                        frame.pc = target_pc;
+                    }
                 }
                 Op::Call {
                     dst,

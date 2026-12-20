@@ -11,7 +11,10 @@
 //! instruction at the reported PC, so direct native calls to trap-containing
 //! functions are declined. Print, Println, heap, managed, unsupported and
 //! effectful operations stay VM-executed. No execution, loader, dispatcher
-//! fallback, target selection or LLVM binding.
+//! fallback, target selection or LLVM binding. OSR emission adds one
+//! `@yuz_osr_{id}_{target}` entry symbol per static backward branch target of an
+//! explicitly selected function, using the same scalar kernel ABI with every
+//! register slot decoded from `%args`.
 use crate::{
     ast::{BinaryOp, Diagnostic, Span, UnaryOp},
     vm::{ir::*, verify},
@@ -27,6 +30,8 @@ const MAX_IR_BYTES: usize = 32 * 1024 * 1024;
 pub struct Emission {
     pub ir: String,
     pub functions: Vec<FunctionId>,
+    /// Sorted `(function, target PC)` entries emitted as `@yuz_osr_*` symbols.
+    pub osr: Vec<(FunctionId, u32)>,
 }
 
 fn error(message: &str, span: Span) -> Diagnostic {
@@ -247,9 +252,26 @@ pub fn eligible_functions(module: &Module) -> Result<Vec<FunctionId>, Diagnostic
         .collect())
 }
 pub fn emit(module: &Module) -> Result<Emission, Diagnostic> {
-    render(module, eligible_functions(module)?)
+    render(module, eligible_functions(module)?, &BTreeSet::new())
 }
 pub fn emit_functions(module: &Module, selected: &[FunctionId]) -> Result<Emission, Diagnostic> {
+    let (functions, _) = select_functions(module, selected)?;
+    render(module, functions, &BTreeSet::new())
+}
+/// Emit one selected eligible scalar function plus its transitive eligible
+/// scalar callees, adding `@yuz_osr_{id}_{target}` entries for every static
+/// backward branch target of the selected function itself.
+pub fn emit_function_with_osr(
+    module: &Module,
+    function: FunctionId,
+) -> Result<Emission, Diagnostic> {
+    let (functions, osr) = select_functions(module, &[function])?;
+    render(module, functions, &osr)
+}
+fn select_functions(
+    module: &Module,
+    selected: &[FunctionId],
+) -> Result<(Vec<FunctionId>, BTreeSet<FunctionId>), Diagnostic> {
     let eligible: BTreeSet<FunctionId> = eligible_functions(module)?.into_iter().collect();
     let selected: BTreeSet<FunctionId> = selected.iter().copied().collect();
     if selected
@@ -262,9 +284,11 @@ pub fn emit_functions(module: &Module, selected: &[FunctionId]) -> Result<Emissi
     // callees into the same LLVM module so every direct kernel reference resolves.
     let mut functions = BTreeSet::new();
     let mut pending: Vec<FunctionId> = selected
-        .into_iter()
+        .iter()
+        .copied()
         .filter(|id| eligible.contains(id))
         .collect();
+    let osr: BTreeSet<FunctionId> = pending.iter().copied().collect();
     while let Some(id) = pending.pop() {
         if !functions.insert(id) {
             continue;
@@ -277,14 +301,40 @@ pub fn emit_functions(module: &Module, selected: &[FunctionId]) -> Result<Emissi
             }
         }
     }
-    render(module, functions.into_iter().collect())
+    Ok((functions.into_iter().collect(), osr))
 }
-fn render(module: &Module, functions: Vec<FunctionId>) -> Result<Emission, Diagnostic> {
+fn backward_targets(f: &Function) -> BTreeSet<u32> {
+    let mut targets = BTreeSet::new();
+    for (pc, instruction) in f.code.iter().enumerate() {
+        match &instruction.op {
+            Op::Jump { target } if *target as usize <= pc => {
+                targets.insert(*target);
+            }
+            Op::Branch {
+                if_true, if_false, ..
+            } => {
+                for target in [*if_true, *if_false] {
+                    if target as usize <= pc {
+                        targets.insert(target);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    targets
+}
+fn render(
+    module: &Module,
+    functions: Vec<FunctionId>,
+    osr_functions: &BTreeSet<FunctionId>,
+) -> Result<Emission, Diagnostic> {
     let mut text = Text {
         ir: String::new(),
         span: Span::default(),
     };
     let mut intrinsics = BTreeSet::new();
+    let mut osr = Vec::new();
     for &id in &functions {
         let f = &module.functions[id as usize];
         text.span = f.span;
@@ -295,6 +345,19 @@ fn render(module: &Module, functions: Vec<FunctionId>) -> Result<Emission, Diagn
             next_value: 0,
         }
         .emit(id)?;
+        if osr_functions.contains(&id) {
+            for target in backward_targets(f) {
+                text.span = f.span;
+                Kernel {
+                    f,
+                    text: &mut text,
+                    intrinsics: &mut intrinsics,
+                    next_value: 0,
+                }
+                .emit_osr(id, target)?;
+                osr.push((id, target));
+            }
+        }
     }
     for declaration in intrinsics {
         text.line(format_args!("{declaration}"))?;
@@ -302,6 +365,7 @@ fn render(module: &Module, functions: Vec<FunctionId>) -> Result<Emission, Diagn
     Ok(Emission {
         ir: text.ir,
         functions,
+        osr,
     })
 }
 
@@ -330,7 +394,20 @@ impl Kernel<'_> {
             .line(format_args!("  store {t} {value}, ptr %r{r}"))
     }
     fn emit(&mut self, id: FunctionId) -> Result<(), Diagnostic> {
-        self.text.line(format_args!("define i32 @yuz_kernel_{id}(ptr noalias readonly %args, ptr noalias %out, ptr noalias %steps) {{"))?;
+        self.define(id, None)
+    }
+    fn emit_osr(&mut self, id: FunctionId, target: u32) -> Result<(), Diagnostic> {
+        self.define(id, Some(target))
+    }
+    fn define(&mut self, id: FunctionId, osr_target: Option<u32>) -> Result<(), Diagnostic> {
+        match osr_target {
+            None => self.text.line(format_args!(
+                "define i32 @yuz_kernel_{id}(ptr noalias readonly %args, ptr noalias %out, ptr noalias %steps) {{"
+            ))?,
+            Some(target) => self.text.line(format_args!(
+                "define i32 @yuz_osr_{id}_{target}(ptr noalias readonly %args, ptr noalias %out, ptr noalias %steps) {{"
+            ))?,
+        }
         self.text.line(format_args!("entry:"))?;
         for (r, register) in self.f.registers.iter().enumerate() {
             self.text
@@ -348,18 +425,29 @@ impl Kernel<'_> {
                     .line(format_args!("  %call_out_{pc} = alloca i64, align 8"))?;
             }
         }
-        for (r, parameter) in self.f.params.iter().enumerate() {
-            let r = r as Register;
-            let value = if parameter.ty == ValueType::Unit {
-                "0".into()
-            } else {
+        if let Some(target) = osr_target {
+            for (r, register) in self.f.registers.iter().enumerate() {
                 let pointer = self.value(format_args!("getelementptr i64, ptr %args, i64 {r}"))?;
                 let raw = self.value(format_args!("load i64, ptr {pointer}, align 8"))?;
-                self.decode(&parameter.ty, &raw)?
-            };
-            self.store(r, &value)?;
+                let value = self.decode(register, &raw)?;
+                self.store(r as Register, &value)?;
+            }
+            self.text.line(format_args!("  br label %bb{target}"))?;
+        } else {
+            for (r, parameter) in self.f.params.iter().enumerate() {
+                let r = r as Register;
+                let value = if parameter.ty == ValueType::Unit {
+                    "0".into()
+                } else {
+                    let pointer =
+                        self.value(format_args!("getelementptr i64, ptr %args, i64 {r}"))?;
+                    let raw = self.value(format_args!("load i64, ptr {pointer}, align 8"))?;
+                    self.decode(&parameter.ty, &raw)?
+                };
+                self.store(r, &value)?;
+            }
+            self.text.line(format_args!("  br label %bb0"))?;
         }
-        self.text.line(format_args!("  br label %bb0"))?;
         for (pc, instruction) in self.f.code.iter().enumerate() {
             self.text.span = instruction.span;
             self.text.line(format_args!("bb{pc}:"))?;
