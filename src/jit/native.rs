@@ -8,8 +8,11 @@ use libloading::Library;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{CStr, CString, c_char, c_int, c_uint, c_void},
+    marker::PhantomData,
     path::{Path, PathBuf},
     ptr,
+    sync::mpsc,
+    thread::{self, JoinHandle},
 };
 type Handle = *mut c_void;
 // LLVM callbacks have process lifetime; do not unload their library early.
@@ -305,15 +308,16 @@ impl Drop for IrOwner<'_> {
         }
     }
 }
-pub struct Dispatcher<'m> {
-    module: &'m Module,
+/// Fully materialized LLVM JIT instance and its resolved scalar kernels.
+/// This has no borrow of the source module, so a background worker can build
+/// one from an owned module clone and transfer it to the main thread.
+struct CompiledJit {
     api: std::sync::Arc<Api>,
     jit: Handle,
     kernels: BTreeMap<FunctionId, Kernel>,
     arguments: Vec<u64>,
-    pub native_calls: u64,
 }
-impl Drop for Dispatcher<'_> {
+impl Drop for CompiledJit {
     fn drop(&mut self) {
         if !self.jit.is_null() {
             let result = unsafe { (self.api.dispose_jit)(self.jit) };
@@ -321,22 +325,13 @@ impl Drop for Dispatcher<'_> {
         }
     }
 }
-impl<'m> Dispatcher<'m> {
-    pub fn new(module: &'m Module, path: &Path) -> Result<Self, Diagnostic> {
-        Self::with_emission(module, path, emit::emit(module)?)
-    }
-    pub fn new_function(
-        module: &'m Module,
-        function: FunctionId,
-        path: &Path,
-    ) -> Result<Self, Diagnostic> {
-        Self::with_emission(module, path, emit::emit_functions(module, &[function])?)
-    }
-    fn with_emission(
-        module: &'m Module,
-        path: &Path,
-        emitted: emit::Emission,
-    ) -> Result<Self, Diagnostic> {
+// Raw LLVM handles are only used by the thread that owns this value. A
+// completed worker moves ownership to the main thread after it stops touching
+// the JIT; the wrapper is the single transfer boundary.
+struct SendCompiled(CompiledJit);
+unsafe impl Send for SendCompiled {}
+impl CompiledJit {
+    fn from_emission(path: &Path, emitted: emit::Emission) -> Result<Self, Diagnostic> {
         if !cfg!(target_arch = "x86_64") {
             return Err(error("only x64 is supported"));
         }
@@ -361,17 +356,15 @@ impl<'m> Dispatcher<'m> {
         if jit.is_null() {
             return Err(error("LLJIT returned a null instance"));
         }
-        let mut dispatcher = Self {
-            module,
+        let mut compiled = Self {
             api,
             jit,
             kernels: BTreeMap::new(),
             arguments: Vec::new(),
-            native_calls: 0,
         };
-        register_runtime_symbols(&dispatcher.api, jit)?;
+        register_runtime_symbols(&compiled.api, jit)?;
         {
-            let api = &dispatcher.api;
+            let api = &compiled.api;
             let mut owner = IrOwner {
                 api,
                 context: unsafe { (api.context)() },
@@ -437,10 +430,49 @@ impl<'m> Dispatcher<'m> {
                             .map_err(|_| error("kernel address exceeds pointer width"))?,
                     )
                 };
-                dispatcher.kernels.insert(id, kernel);
+                compiled.kernels.insert(id, kernel);
             }
         }
-        Ok(dispatcher)
+        Ok(compiled)
+    }
+}
+pub struct Dispatcher<'m> {
+    // Address of the module this dispatcher was created for. Borrowed and
+    // worker-compiled dispatchers both validate against the original module's
+    // identity, while never retaining an actual borrow in worker results.
+    module_id: usize,
+    compiled: CompiledJit,
+    pub native_calls: u64,
+    _module: PhantomData<&'m Module>,
+}
+impl<'m> Dispatcher<'m> {
+    pub fn new(module: &'m Module, path: &Path) -> Result<Self, Diagnostic> {
+        Self::with_emission(module, path, emit::emit(module)?)
+    }
+    pub fn new_function(
+        module: &'m Module,
+        function: FunctionId,
+        path: &Path,
+    ) -> Result<Self, Diagnostic> {
+        Self::with_emission(module, path, emit::emit_functions(module, &[function])?)
+    }
+    fn with_emission(
+        module: &'m Module,
+        path: &Path,
+        emitted: emit::Emission,
+    ) -> Result<Self, Diagnostic> {
+        Ok(Self::from_compiled(
+            module,
+            CompiledJit::from_emission(path, emitted)?,
+        ))
+    }
+    fn from_compiled(module: &'m Module, compiled: CompiledJit) -> Self {
+        Self {
+            module_id: module as *const Module as usize,
+            compiled,
+            native_calls: 0,
+            _module: PhantomData,
+        }
     }
 }
 fn encode(value: &Value) -> Result<u64, Diagnostic> {
@@ -489,10 +521,10 @@ impl NativeDispatcher for Dispatcher<'_> {
         args: &[Value],
         executed_steps: &mut u64,
     ) -> Result<Option<Value>, Diagnostic> {
-        if !std::ptr::eq(module, self.module) {
+        if self.module_id != module as *const Module as usize {
             return Err(error("dispatcher belongs to a different module"));
         }
-        let Some(kernel) = self.kernels.get(&function).copied() else {
+        let Some(kernel) = self.compiled.kernels.get(&function).copied() else {
             return Ok(None);
         };
         let f = module
@@ -525,18 +557,19 @@ impl NativeDispatcher for Dispatcher<'_> {
         }
         // Reuse one argument buffer across native calls; the kernel only reads
         // it during this synchronous invocation.
-        self.arguments.clear();
-        self.arguments
+        self.compiled.arguments.clear();
+        self.compiled
+            .arguments
             .try_reserve(args.len())
             .map_err(|_| error("native argument allocation failed"))?;
         for value in args {
-            self.arguments.push(encode(value)?);
+            self.compiled.arguments.push(encode(value)?);
         }
         let mut out = 0;
         // Counts actual dispatcher-to-kernel invocations. Direct calls between
         // eligible scalar kernels stay inside this single native invocation.
         self.native_calls = self.native_calls.saturating_add(1);
-        let status = unsafe { kernel(self.arguments.as_ptr(), &mut out, executed_steps) };
+        let status = unsafe { kernel(self.compiled.arguments.as_ptr(), &mut out, executed_steps) };
         match status {
             0 => Ok(Some(decode(out, &f.return_type)?)),
             2 => {
@@ -612,7 +645,7 @@ pub fn execute_report_with_resources(
 ) -> Result<RunReport, Diagnostic> {
     crate::vm::verify::verify(module)?;
     let mut dispatcher = Dispatcher::new(module, &library_path()?)?;
-    let compiled_functions = dispatcher.kernels.len();
+    let compiled_functions = dispatcher.compiled.kernels.len();
     let mut executed_steps = 0;
     let execution =
         if let Some(value) = dispatcher.call(module, module.entry, &[], &mut executed_steps)? {
@@ -653,13 +686,78 @@ pub struct TieredReport {
     pub compilation_failures: usize,
     pub last_compile_error: Option<Diagnostic>,
 }
+struct PendingJob {
+    receiver: mpsc::Receiver<Result<SendCompiled, Diagnostic>>,
+    handle: Option<JoinHandle<()>>,
+}
+impl PendingJob {
+    fn poll(&self) -> Option<Result<SendCompiled, Diagnostic>> {
+        match self.receiver.try_recv() {
+            Ok(result) => Some(result),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err(error(
+                "background compilation worker terminated without reporting a result",
+            ))),
+        }
+    }
+    fn wait(&self) -> Result<SendCompiled, Diagnostic> {
+        self.receiver.recv().unwrap_or_else(|_| {
+            Err(error(
+                "background compilation worker terminated without reporting a result",
+            ))
+        })
+    }
+    fn join(mut self) -> Result<(), Diagnostic> {
+        match self.handle.take() {
+            Some(handle) => handle.join().map_err(|payload| {
+                error(format!(
+                    "background compilation worker panicked: {}",
+                    panic_message(payload)
+                ))
+            }),
+            None => Ok(()),
+        }
+    }
+}
+impl Drop for PendingJob {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        (*text).to_string()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "unknown panic payload".into()
+    }
+}
+fn finish_job(
+    job: PendingJob,
+    ready: Option<Result<SendCompiled, Diagnostic>>,
+) -> Result<SendCompiled, Diagnostic> {
+    let outcome = match ready {
+        Some(outcome) => outcome,
+        None => job.wait(),
+    };
+    let joined = job.join();
+    match joined {
+        Ok(()) => outcome,
+        Err(join_error) => Err(join_error),
+    }
+}
 pub struct TieredDispatcher<'m> {
     module: &'m Module,
     path: PathBuf,
     policy: TieringPolicy,
     eligible: Vec<bool>,
     counts: Vec<u64>,
+    async_compilation: bool,
     compiled: BTreeMap<FunctionId, Dispatcher<'m>>,
+    pending: BTreeMap<FunctionId, PendingJob>,
     disabled: BTreeSet<FunctionId>,
     pub native_calls: u64,
     pub vm_calls: u64,
@@ -667,7 +765,27 @@ pub struct TieredDispatcher<'m> {
     pub last_compile_error: Option<Diagnostic>,
 }
 impl<'m> TieredDispatcher<'m> {
+    /// Construct the synchronous tiered dispatcher. Hot functions compile
+    /// inline and run natively on the same call, preserving exact counts.
     pub fn new(module: &'m Module, path: &Path, policy: TieringPolicy) -> Result<Self, Diagnostic> {
+        Self::new_with_mode(module, path, policy, false)
+    }
+    /// Construct a tiered dispatcher whose hot functions compile on background
+    /// worker threads. The call that spawns a job runs in the VM; completed
+    /// jobs are installed by polling/draining and used by later calls.
+    pub fn new_async(
+        module: &'m Module,
+        path: &Path,
+        policy: TieringPolicy,
+    ) -> Result<Self, Diagnostic> {
+        Self::new_with_mode(module, path, policy, true)
+    }
+    fn new_with_mode(
+        module: &'m Module,
+        path: &Path,
+        policy: TieringPolicy,
+        async_compilation: bool,
+    ) -> Result<Self, Diagnostic> {
         if policy.hot_threshold == 0 {
             return Err(error("hot threshold must be positive"));
         }
@@ -681,13 +799,167 @@ impl<'m> TieredDispatcher<'m> {
             policy,
             eligible,
             counts: vec![0; module.functions.len()],
+            async_compilation,
             compiled: BTreeMap::new(),
+            pending: BTreeMap::new(),
             disabled: BTreeSet::new(),
             native_calls: 0,
             vm_calls: 0,
             compilation_failures: 0,
             last_compile_error: None,
         })
+    }
+    /// Toggle asynchronous background compilation. Intended for construction
+    /// chains before executing calls.
+    pub fn with_async_compilation(mut self, enabled: bool) -> Self {
+        self.async_compilation = enabled;
+        self
+    }
+    pub fn compiled_functions(&self) -> usize {
+        self.compiled.len()
+    }
+    pub fn pending_compilations(&self) -> usize {
+        self.pending.len()
+    }
+    fn spawn_compilation(&mut self, function: FunctionId) -> Result<(), Diagnostic> {
+        let module = self.module.clone();
+        let path = self.path.clone();
+        let (sender, receiver) = mpsc::channel();
+        let handle = thread::Builder::new()
+            .name(format!("yuz-jit-{function}"))
+            .spawn(move || {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let emitted = emit::emit_functions(&module, &[function])?;
+                    CompiledJit::from_emission(&path, emitted)
+                }));
+                let outcome = match outcome {
+                    Ok(result) => result.map(SendCompiled),
+                    Err(payload) => Err(error(format!(
+                        "background compilation worker panicked: {}",
+                        panic_message(payload)
+                    ))),
+                };
+                let _ = sender.send(outcome);
+            })
+            .map_err(|e| {
+                error(format!(
+                    "failed to spawn background compilation worker: {e}"
+                ))
+            })?;
+        self.pending.insert(
+            function,
+            PendingJob {
+                receiver,
+                handle: Some(handle),
+            },
+        );
+        Ok(())
+    }
+    fn record_compilation_failure(&mut self, function: FunctionId, e: Diagnostic) {
+        self.disabled.insert(function);
+        self.compilation_failures = self.compilation_failures.saturating_add(1);
+        let declaration = &self.module.functions[function as usize];
+        self.last_compile_error = Some(Diagnostic::new(
+            format!("{}: {}", declaration.name, e.message),
+            declaration.span,
+        ));
+    }
+    fn settle_compilation(
+        &mut self,
+        function: FunctionId,
+        outcome: Result<SendCompiled, Diagnostic>,
+    ) {
+        match outcome {
+            Ok(compiled) => {
+                let dispatcher = Dispatcher::from_compiled(self.module, compiled.0);
+                self.compiled.insert(function, dispatcher);
+            }
+            Err(e) => self.record_compilation_failure(function, e),
+        }
+    }
+    /// Nonblocking poll: install completed background jobs and record failed
+    /// ones (disabling each failed function exactly once). Returns the number
+    /// of jobs settled by this poll.
+    pub fn poll_compilations(&mut self) -> usize {
+        let functions: Vec<FunctionId> = self.pending.keys().copied().collect();
+        let mut settled = 0usize;
+        for function in functions {
+            let Some(ready) = self.pending.get(&function).and_then(|job| job.poll()) else {
+                continue;
+            };
+            let Some(job) = self.pending.remove(&function) else {
+                continue;
+            };
+            let outcome = finish_job(job, Some(ready));
+            self.settle_compilation(function, outcome);
+            settled = settled.saturating_add(1);
+        }
+        settled
+    }
+    /// Block until every in-flight background compilation finishes, joining
+    /// all worker threads and installing outcomes in deterministic FunctionId
+    /// order. Compilation failures are recorded as disabled functions and do
+    /// not return an error from this method.
+    pub fn wait_for_pending(&mut self) {
+        let pending = std::mem::take(&mut self.pending);
+        for (function, job) in pending {
+            let outcome = finish_job(job, None);
+            self.settle_compilation(function, outcome);
+        }
+    }
+    fn dispatch_call(
+        &mut self,
+        module: &Module,
+        function: FunctionId,
+        args: &[Value],
+        executed_steps: &mut u64,
+    ) -> Result<Option<Value>, Diagnostic> {
+        let count = {
+            let count = self
+                .counts
+                .get_mut(function as usize)
+                .ok_or_else(|| error("function ID out of bounds"))?;
+            *count = count.saturating_add(1);
+            *count
+        };
+        if let Some(compiled) = self.compiled.get_mut(&function) {
+            self.native_calls = self.native_calls.saturating_add(1);
+            return compiled.call(module, function, args, executed_steps);
+        }
+        if !self.disabled.contains(&function)
+            && self.eligible[function as usize]
+            && count >= self.policy.hot_threshold
+            && !self.pending.contains_key(&function)
+            && self.compiled.len().saturating_add(self.pending.len())
+                < self.policy.max_compiled_functions
+        {
+            if self.async_compilation {
+                if let Err(e) = self.spawn_compilation(function) {
+                    self.record_compilation_failure(function, e);
+                }
+                return Ok(None);
+            }
+            match Dispatcher::new_function(self.module, function, &self.path) {
+                Ok(mut compiled) => {
+                    self.native_calls = self.native_calls.saturating_add(1);
+                    let result = compiled.call(module, function, args, executed_steps);
+                    self.compiled.insert(function, compiled);
+                    return result;
+                }
+                Err(e) => self.record_compilation_failure(function, e),
+            }
+        }
+        Ok(None)
+    }
+}
+impl Drop for TieredDispatcher<'_> {
+    fn drop(&mut self) {
+        let pending = std::mem::take(&mut self.pending);
+        for (_function, job) in pending {
+            // Join every worker and discard results; CompiledJit disposes its
+            // LLJIT on the main thread when the outcome is dropped.
+            let _ = finish_job(job, None);
+        }
     }
 }
 impl NativeDispatcher for TieredDispatcher<'_> {
@@ -701,39 +973,10 @@ impl NativeDispatcher for TieredDispatcher<'_> {
         if !std::ptr::eq(module, self.module) {
             return Err(error("dispatcher belongs to a different module"));
         }
-        let count = self
-            .counts
-            .get_mut(function as usize)
-            .ok_or_else(|| error("function ID out of bounds"))?;
-        *count = count.saturating_add(1);
-        if let Some(compiled) = self.compiled.get_mut(&function) {
-            self.native_calls = self.native_calls.saturating_add(1);
-            return compiled.call(module, function, args, executed_steps);
-        }
-        if !self.disabled.contains(&function)
-            && self.eligible[function as usize]
-            && *count >= self.policy.hot_threshold
-            && self.compiled.len() < self.policy.max_compiled_functions
-        {
-            match Dispatcher::new_function(self.module, function, &self.path) {
-                Ok(mut compiled) => {
-                    self.native_calls = self.native_calls.saturating_add(1);
-                    let result = compiled.call(module, function, args, executed_steps);
-                    self.compiled.insert(function, compiled);
-                    return result;
-                }
-                Err(e) => {
-                    self.disabled.insert(function);
-                    self.compilation_failures = self.compilation_failures.saturating_add(1);
-                    let declaration = &self.module.functions[function as usize];
-                    self.last_compile_error = Some(Diagnostic::new(
-                        format!("{}: {}", declaration.name, e.message),
-                        declaration.span,
-                    ));
-                }
-            }
-        }
-        Ok(None)
+        self.poll_compilations();
+        let result = self.dispatch_call(module, function, args, executed_steps);
+        self.poll_compilations();
+        result
     }
     fn on_vm_entry(&mut self, _module: &Module, _function: FunctionId) {
         self.vm_calls = self.vm_calls.saturating_add(1);
@@ -763,6 +1006,42 @@ pub fn execute_tiered_with_resources(
         compiled_functions: dispatcher.compiled.len(),
         vm_calls: dispatcher.vm_calls,
         compilation_failures: dispatcher.compilation_failures,
-        last_compile_error: dispatcher.last_compile_error,
+        last_compile_error: dispatcher.last_compile_error.take(),
+    })
+}
+/// Run with background tiered compilation and wait for every spawned job
+/// before returning. Jobs that finish after the last VM call are still
+/// installed, so `compiled_functions` includes them even if they never ran
+/// natively and `native_calls` only counts actual kernel invocations.
+pub fn execute_tiered_async(
+    module: &Module,
+    options: &Options,
+    policy: TieringPolicy,
+    path: &Path,
+) -> Result<TieredReport, Diagnostic> {
+    execute_tiered_async_with_resources(module, options, policy, path, &Default::default())
+}
+/// Asynchronous counterpart to `execute_tiered_with_resources`. Pending
+/// background compilations are drained even when VM execution returns an
+/// error, ensuring workers are joined and report counters are deterministic.
+pub fn execute_tiered_async_with_resources(
+    module: &Module,
+    options: &Options,
+    policy: TieringPolicy,
+    path: &Path,
+    resources: &BTreeMap<String, Vec<u8>>,
+) -> Result<TieredReport, Diagnostic> {
+    let mut dispatcher = TieredDispatcher::new_async(module, path, policy)?;
+    let execution =
+        execute::execute_with_native_and_resources(module, options, &mut dispatcher, resources);
+    dispatcher.wait_for_pending();
+    let execution = execution?;
+    Ok(TieredReport {
+        execution,
+        native_calls: dispatcher.native_calls,
+        compiled_functions: dispatcher.compiled.len(),
+        vm_calls: dispatcher.vm_calls,
+        compilation_failures: dispatcher.compilation_failures,
+        last_compile_error: dispatcher.last_compile_error.take(),
     })
 }

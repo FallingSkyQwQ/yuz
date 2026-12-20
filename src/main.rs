@@ -281,7 +281,7 @@ fn run_loaded(
                     {
                         if engine == Engine::Auto {
                             if let Some(path) = yuz::jit::native::auto_library_path() {
-                                let report = yuz::jit::native::execute_tiered_with_resources(
+                                let report = yuz::jit::native::execute_tiered_async_with_resources(
                                     &module,
                                     &yuz::vm::execute::Options::default(),
                                     yuz::jit::native::TieringPolicy::default(),
