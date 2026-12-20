@@ -294,10 +294,17 @@ pub struct DocumentModel {
     pub uri: String,
 }
 
+pub(crate) fn is_source_range(text: &str, start: usize, end: usize) -> bool {
+    start < end && end <= text.len() && text.is_char_boundary(start) && text.is_char_boundary(end)
+}
+
 impl DocumentModel {
     pub fn occurrence_at(&self, offset: usize) -> Option<&Occurrence> {
         let mut best: Option<&Occurrence> = None;
         for occurrence in &self.occurrences {
+            if !is_source_range(&self.text, occurrence.start, occurrence.end) {
+                continue;
+            }
             if occurrence.start <= offset && offset <= occurrence.end {
                 let better = match best {
                     None => true,
@@ -315,7 +322,7 @@ impl DocumentModel {
         let mut out: Vec<&Occurrence> = self
             .occurrences
             .iter()
-            .filter(|o| o.symbol == symbol)
+            .filter(|o| o.symbol == symbol && is_source_range(&self.text, o.start, o.end))
             .collect();
         out.sort_by_key(|o| (o.start, o.end));
         out.dedup_by_key(|o| (o.start, o.end));
@@ -3378,6 +3385,9 @@ fn build_outline(text: &str, program: &Program, analyzer: &Analyzer<'_, '_>) -> 
     for item in &program.items {
         match item {
             Item::Function(f) => {
+                if !is_source_range(text, f.span.start, f.span.end) {
+                    continue;
+                }
                 let (ns, ne) = analyzer.decl_name_span(f.span, &f.name);
                 out.push(OutlineNode {
                     name: f.name.clone(),
@@ -3391,10 +3401,16 @@ fn build_outline(text: &str, program: &Program, analyzer: &Analyzer<'_, '_>) -> 
                 });
             }
             Item::Struct(s) => {
+                if !is_source_range(text, s.span.start, s.span.end) {
+                    continue;
+                }
                 let (ns, ne) =
                     find_decl_name(tokens, s.span, &s.name).unwrap_or((s.span.start, s.span.start));
                 let mut children = Vec::new();
                 for field in &s.fields {
+                    if !is_source_range(text, field.span.start, field.span.end) {
+                        continue;
+                    }
                     let (fns, fne) = find_decl_name(tokens, field.span, &field.name)
                         .unwrap_or((field.span.start, field.span.start));
                     children.push(OutlineNode {
@@ -3411,7 +3427,9 @@ fn build_outline(text: &str, program: &Program, analyzer: &Analyzer<'_, '_>) -> 
                 if let Some(members) = analyzer.struct_members.get(&s.name) {
                     for &id in members {
                         let symbol = &analyzer.symbols[id];
-                        if symbol.kind == SymKind::Method {
+                        if symbol.kind == SymKind::Method
+                            && is_source_range(text, symbol.decl_start, symbol.decl_end)
+                        {
                             children.push(OutlineNode {
                                 name: symbol.name.clone(),
                                 detail: symbol.detail.clone(),
@@ -3438,10 +3456,16 @@ fn build_outline(text: &str, program: &Program, analyzer: &Analyzer<'_, '_>) -> 
                 });
             }
             Item::Enum(e) => {
+                if !is_source_range(text, e.span.start, e.span.end) {
+                    continue;
+                }
                 let (ns, ne) =
                     find_decl_name(tokens, e.span, &e.name).unwrap_or((e.span.start, e.span.start));
                 let mut children = Vec::new();
                 for variant in &e.variants {
+                    if !is_source_range(text, variant.span.start, variant.span.end) {
+                        continue;
+                    }
                     let (vns, vne) = find_decl_name(tokens, variant.span, &variant.name)
                         .unwrap_or((variant.span.start, variant.span.start));
                     children.push(OutlineNode {
@@ -3467,10 +3491,16 @@ fn build_outline(text: &str, program: &Program, analyzer: &Analyzer<'_, '_>) -> 
                 });
             }
             Item::Interface(i) => {
+                if !is_source_range(text, i.span.start, i.span.end) {
+                    continue;
+                }
                 let (ns, ne) =
                     find_decl_name(tokens, i.span, &i.name).unwrap_or((i.span.start, i.span.start));
                 let mut children = Vec::new();
                 for method in &i.methods {
+                    if !is_source_range(text, method.span.start, method.span.end) {
+                        continue;
+                    }
                     let (mns, mne) = find_decl_name(tokens, method.span, &method.name)
                         .unwrap_or((method.span.start, method.span.start));
                     children.push(OutlineNode {
@@ -3496,6 +3526,9 @@ fn build_outline(text: &str, program: &Program, analyzer: &Analyzer<'_, '_>) -> 
                 });
             }
             Item::Use(u) => {
+                if !is_source_range(text, u.span.start, u.span.end) {
+                    continue;
+                }
                 if let Some(alias) = use_alias(u) {
                     let span = analyzer.use_alias_span(u, &alias);
                     out.push(OutlineNode {
