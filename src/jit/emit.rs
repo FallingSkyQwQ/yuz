@@ -6,19 +6,21 @@
 //! builtins Pow, Sin, Cos, Tan, Asin, Acos, Atan, Atan2, Exp, Log, Log10,
 //! Log2, Sinh, Cosh and Tanh. Native immutable-String support covers String
 //! parameters/returns/registers, String constants, `len` (Unicode scalar
-//! count), String concatenation and ordering/equality, `assert_eq`, and the
-//! string builtins Contains, StartsWith, EndsWith, IndexOf, LastIndexOf,
-//! Trim, TrimStart, TrimEnd, ToLower, ToUpper and Replace. Each String
-//! register owns one strong `Rc<HeapString>` reference: entries retain
-//! borrowed argument handles, register writes release the previous pointer,
-//! returns move ownership into `%out`, and every return/error exit releases
-//! still-owned registers. Transcendental math, float remainder and String
-//! helpers call host runtime wrapper symbols (`@yuz_rt_*`) registered as
-//! absolute symbols in the JITDylib; no direct dynamic libm lookup occurs.
-//! Trap emits terminal status 6 without embedding its message in IR: the call
-//! reads the diagnostic from the trap instruction at the reported PC, so
-//! direct native calls to trap-containing functions are declined. Print,
-//! Println, List/View/Array/Slice/Index/Get/Clone and other managed or
+//! count), String `index` (Unicode scalar `char`) and `slice` (half-open or
+//! inclusive Unicode scalar substring), String concatenation and
+//! ordering/equality, `assert_eq`, and the string builtins Contains,
+//! StartsWith, EndsWith, IndexOf, LastIndexOf, Trim, TrimStart, TrimEnd,
+//! ToLower, ToUpper and Replace. Each String register owns one strong
+//! `Rc<HeapString>` reference: entries retain borrowed argument handles,
+//! register writes release the previous pointer, returns move ownership into
+//! `%out`, and every return/error exit releases still-owned registers.
+//! Transcendental math, float remainder and String helpers call host runtime
+//! wrapper symbols (`@yuz_rt_*`) registered as absolute symbols in the
+//! JITDylib; no direct dynamic libm lookup occurs. Trap emits terminal status
+//! 6 without embedding its message in IR: the call reads the diagnostic from
+//! the trap instruction at the reported PC, so direct native calls to
+//! trap-containing functions are declined. Print, Println, collection
+//! List/View/Array/Slice/Index/Get/Push/Clone/Join and other managed or
 //! effectful operations stay VM-executed. No execution, loader, dispatcher
 //! fallback, target selection or LLVM binding. OSR emission adds one
 //! `@yuz_osr_{id}_{target}` entry symbol per static backward branch target of
@@ -102,6 +104,8 @@ fn native_candidate(f: &Function) -> bool {
                     | Op::Call { .. }
                     | Op::Return { .. }
                     | Op::Len { .. }
+                    | Op::Index { .. }
+                    | Op::Slice { .. }
                     | Op::Trap { .. }
                     | Op::Builtin {
                         builtin: Builtin::Abs
@@ -170,15 +174,19 @@ fn ty(ty: &ValueType) -> String {
 /// Sqrt, Min, Max, IsFinite, IsNaN, Assert, AssertEq, Floor, Ceil, Round,
 /// Trunc, Pow, Sin, Cos, Tan, Asin, Acos, Atan, Atan2, Exp, Log, Log10, Log2,
 /// Sinh, Cosh and Tanh. Native String support covers String constants, `len`
-/// on String (Unicode scalar count), String `+` concatenation and content
-/// equality/ordering, string `assert_eq`, and the string builtins Contains,
-/// StartsWith, EndsWith, IndexOf, LastIndexOf, Trim, TrimStart, TrimEnd,
-/// ToLower, ToUpper and Replace, backed by immutable `Rc<HeapString>`
-/// ownership helpers. Print/Println, List/View/Array/Slice/Index/Get/Clone,
-/// Split/Chars/Join and other managed or effectful operations stay
-/// VM-executed. Float remainder, transcendental math and String helpers call
-/// host runtime wrappers registered as absolute symbols in the JITDylib. Trap
-/// instructions are emitted as terminal status 6.
+/// on String (Unicode scalar count), String `index` (Unicode scalar `char`)
+/// and `slice` (half-open or inclusive Unicode scalar substring), String `+`
+/// concatenation and content equality/ordering, string `assert_eq`, and the
+/// string builtins Contains, StartsWith, EndsWith, IndexOf, LastIndexOf,
+/// Trim, TrimStart, TrimEnd, ToLower, ToUpper and Replace, backed by
+/// immutable `Rc<HeapString>` ownership helpers. The String index/slice
+/// helpers report invalid or out-of-range bounds through terminal statuses 7
+/// and 8 instead of returning a partial value. Print/Println, collection
+/// List/View/Array/Slice/Index/Get/Clone, Split/Chars/Join and other managed
+/// or effectful operations stay VM-executed. Float remainder, transcendental
+/// math and String helpers call host runtime wrappers registered as absolute
+/// symbols in the JITDylib. Trap instructions are emitted as terminal status
+/// 6.
 /// A function that
 /// directly calls a trap-containing function is declined so the dispatcher can
 /// map status 6 back to the trap instruction's own PC and message; that also
@@ -191,9 +199,10 @@ fn ty(ty: &ValueType) -> String {
 /// slots; String handles are borrowed `Rc<HeapString>` pointer bits in u64
 /// slots and `%out` (entry retains, return transfers ownership); u64 arguments
 /// carry accumulated saturating steps; i32 status is 0 success, 2 division by
-/// zero, 3 invalid Unicode scalar cast, 4 assertion failed, 5 assert_eq failed
-/// or 6 terminal trap diagnostic whose message is read from the trap
-/// instruction at the reported PC. On error out contains the failing PC and
+/// zero, 3 invalid Unicode scalar cast, 4 assertion failed, 5 assert_eq failed,
+/// 6 terminal trap diagnostic whose message is read from the trap instruction
+/// at the reported PC, 7 invalid or out-of-bounds String index, or 8 invalid
+/// or overflowed String slice bounds. On error out contains the failing PC and
 /// all still-owned String registers have been released.
 pub fn eligible_functions(module: &Module) -> Result<Vec<FunctionId>, Diagnostic> {
     verify::verify(module)?;
@@ -729,6 +738,88 @@ impl Kernel<'_> {
                     "call i64 @yuz_rt_string_char_len(ptr {base_ptr})"
                 ))?;
                 self.assign(*dst, &len)?;
+            }
+            Op::Index { dst, base, index } => {
+                debug_assert_eq!(self.f.registers[*base as usize], ValueType::String);
+                debug_assert_eq!(self.f.registers[*dst as usize], ValueType::Char);
+                debug_assert!(matches!(
+                    self.f.registers[*index as usize],
+                    ValueType::Int { .. }
+                ));
+                let base_ptr = self.load(*base)?;
+                let index_value = self.load(*index)?;
+                let index_ty = self.f.registers[*index as usize].clone();
+                // Widen the index to i64 like a scalar cast: signed narrow
+                // types sign-extend, unsigned types zero-extend, and 64-bit
+                // bit patterns pass through. The helper rejects negative
+                // signed values and any out-of-range index with a -1 sentinel.
+                let index_value = self.cast(pc, &index_ty, &ValueType::int(), &index_value)?;
+                self.declare("declare i64 @yuz_rt_string_char_at(ptr, i64)");
+                let char_value = self.value(format_args!(
+                    "call i64 @yuz_rt_string_char_at(ptr {base_ptr}, i64 {index_value})"
+                ))?;
+                let failed = self.value(format_args!("icmp slt i64 {char_value}, 0"))?;
+                self.text.line(format_args!(
+                    "  br i1 {failed}, label %string_index_failed{pc}, label %string_index_ok{pc}"
+                ))?;
+                self.text.line(format_args!("string_index_failed{pc}:"))?;
+                self.status(pc, 7)?;
+                self.text.line(format_args!("string_index_ok{pc}:"))?;
+                let value = self.value(format_args!("trunc i64 {char_value} to i32"))?;
+                self.assign(*dst, &value)?;
+            }
+            Op::Slice {
+                dst,
+                base,
+                start,
+                end,
+                inclusive,
+            } => {
+                debug_assert_eq!(self.f.registers[*base as usize], ValueType::String);
+                debug_assert_eq!(self.f.registers[*dst as usize], ValueType::String);
+                let base_ptr = self.load(*base)?;
+                let start_value = match start {
+                    Some(r) => {
+                        debug_assert!(matches!(
+                            self.f.registers[*r as usize],
+                            ValueType::Int { .. }
+                        ));
+                        let value = self.load(*r)?;
+                        let source = self.f.registers[*r as usize].clone();
+                        self.cast(pc, &source, &ValueType::int(), &value)?
+                    }
+                    None => "0".into(),
+                };
+                let end_value = match end {
+                    Some(r) => {
+                        debug_assert!(matches!(
+                            self.f.registers[*r as usize],
+                            ValueType::Int { .. }
+                        ));
+                        let value = self.load(*r)?;
+                        let source = self.f.registers[*r as usize].clone();
+                        self.cast(pc, &source, &ValueType::int(), &value)?
+                    }
+                    None => "0".into(),
+                };
+                // Bit 0: start present, bit 1: end present, bit 2: inclusive.
+                let flags = (start.is_some() as i32)
+                    | ((end.is_some() as i32) << 1)
+                    | ((*inclusive as i32) << 2);
+                self.declare("declare ptr @yuz_rt_string_slice(ptr, i64, i64, i32)");
+                let sliced = self.value(format_args!(
+                    "call ptr @yuz_rt_string_slice(ptr {base_ptr}, i64 {start_value}, i64 {end_value}, i32 {flags})"
+                ))?;
+                let failed = self.value(format_args!("icmp eq ptr {sliced}, null"))?;
+                self.text.line(format_args!(
+                    "  br i1 {failed}, label %string_slice_failed{pc}, label %string_slice_ok{pc}"
+                ))?;
+                self.text.line(format_args!("string_slice_failed{pc}:"))?;
+                self.status(pc, 8)?;
+                self.text.line(format_args!("string_slice_ok{pc}:"))?;
+                // The helper returns a new owned Rc; assign releases any
+                // previous value in dst, including when dst aliases base.
+                self.assign(*dst, &sliced)?;
             }
             Op::Jump { target } => return self.text.line(format_args!("  br label %bb{target}")),
             Op::Branch {

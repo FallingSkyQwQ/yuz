@@ -535,3 +535,411 @@ fn osr_string_loop_failure_releases_live_strings_and_reports_exact_span() {
     assert_eq!(dispatcher.compilation_failures, 0);
     assert!(dispatcher.last_compile_error.is_none());
 }
+
+#[test]
+#[ignore = "requires YUZ_LLVM_LIBRARY"]
+fn native_string_index_and_slice_unicode_semantics_match_vm() {
+    let m = module(
+        r#"
+        use std.io;
+        use std.string as s;
+        func at(text string, i int) char { return text[i]; }
+        func first(text string) string { return text[..=1]; }
+        func middle(text string) string { return text[1..3]; }
+        func tail(text string) string { const rest = text[2:]; return rest; }
+        func wrap(text string) string { return "[" + text + "]"; }
+        func decorated(text string) string { return wrap(first(text)); }
+        func sumCodes(text string) int {
+            var total = 0;
+            for i in 0..text.len() {
+                const ch = text[i];
+                total += int(ch);
+            }
+            return total;
+        }
+        func main() {
+            const text = "A猫😀Bé";
+            io.println(at(text, 0));
+            io.println(at(text, 1));
+            io.println(at(text, 2));
+            io.println(at(text, 4));
+            io.println(text.len());
+            io.println(first(text));
+            io.println(middle(text));
+            io.println(tail(text));
+            io.println(decorated(text));
+            io.println(text[..]);
+            io.println(text[1..=3]);
+            io.println(text[2:2]);
+            io.println(text[..0]);
+            io.println(text[1:3][1:2]);
+            io.println(text[1:3] + "!");
+            io.println(s.contains(text[1..3], "😀"));
+            assert_eq(text[1..3], "猫😀");
+            assert_eq(middle("xa😀b"), "a😀");
+            assert_eq(wrap(text[..=1]), "[A猫]");
+            assert_eq(sumCodes("A猫😀"), 65 + 29483 + 128512);
+            io.println(sumCodes("A猫😀Bé"));
+        }
+    "#,
+    );
+    let eligible = emit::eligible_functions(&m).unwrap();
+    for expected in [
+        "at",
+        "first",
+        "middle",
+        "tail",
+        "wrap",
+        "decorated",
+        "sumCodes",
+    ] {
+        assert!(
+            eligible
+                .iter()
+                .any(|id| m.functions[*id as usize].name == expected),
+            "string index/slice helper {expected} should be native eligible"
+        );
+    }
+    let main = m.functions.iter().position(|f| f.name == "main").unwrap() as u32;
+    assert!(!eligible.contains(&main));
+    let expected = execute::execute(&m).unwrap();
+    let report = native::execute_report(&m, &Options::default()).unwrap();
+    assert_eq!(report.execution, expected);
+    assert_eq!(report.compiled_functions, eligible.len());
+    assert!(report.native_calls > 0);
+
+    let middle_id = m.functions.iter().position(|f| f.name == "middle").unwrap() as u32;
+    let at_id = m.functions.iter().position(|f| f.name == "at").unwrap() as u32;
+    let mut dispatcher = native::Dispatcher::new(&m, &library()).unwrap();
+    let argument = string_value("猫a😀b");
+    let mut steps = 0;
+    let returned = dispatcher
+        .call(&m, middle_id, std::slice::from_ref(&argument), &mut steps)
+        .unwrap()
+        .unwrap();
+    let Value::String(slice) = &returned else {
+        panic!("string slice result expected");
+    };
+    assert_eq!(&***slice, "a😀");
+    let Value::String(argument_rc) = &argument else {
+        unreachable!()
+    };
+    assert!(!Rc::ptr_eq(argument_rc, slice));
+    assert_eq!(
+        Rc::strong_count(argument_rc),
+        1,
+        "direct slice call must release its retained String argument"
+    );
+    drop(returned);
+    let mut steps = 0;
+    let ch = dispatcher
+        .call(&m, at_id, &[argument.clone(), int_value(1)], &mut steps)
+        .unwrap()
+        .unwrap();
+    assert_eq!(ch, Value::Char('a'));
+    assert_eq!(Rc::strong_count(argument_rc), 1);
+}
+
+#[test]
+#[ignore = "requires YUZ_LLVM_LIBRARY"]
+fn string_index_and_slice_failures_map_exact_spans_and_release_live_values() {
+    let cases = [
+        (
+            r#"
+            use std.io;
+            func fail(s string, i int) char {
+                const held = std.string.toUpper(s);
+                const ch = s[i];
+                return ch;
+            }
+            func main() { fail("猫", 2); io.println("done"); }
+            "#,
+            "index out of bounds",
+            "LLVM: index out of bounds",
+        ),
+        (
+            r#"
+            use std.io;
+            func fail(s string, i int) char {
+                const held = std.string.trim(s);
+                const ch = s[i];
+                return ch;
+            }
+            func main() { fail("猫", -1); io.println("done"); }
+            "#,
+            "negative index or slice bound",
+            "LLVM: index out of bounds",
+        ),
+        (
+            r#"
+            use std.io;
+            func fail(s string, end int) string {
+                const held = std.string.toUpper(s);
+                const part = s[0:end];
+                return part;
+            }
+            func main() { fail("猫a😀", 4); io.println("done"); }
+            "#,
+            "slice bounds out of range",
+            "LLVM: slice bounds out of range",
+        ),
+        (
+            r#"
+            use std.io;
+            func fail(s string, start int) string {
+                const held = std.string.trim(s);
+                const part = s[start:];
+                return part;
+            }
+            func main() { fail("猫a😀", -1); io.println("done"); }
+            "#,
+            "negative index or slice bound",
+            "LLVM: slice bounds out of range",
+        ),
+        (
+            r#"
+            use std.io;
+            func fail(s string, end int) string {
+                const held = std.string.toUpper(s);
+                const part = s[..=end];
+                return part;
+            }
+            func main() { fail("猫a😀", 3); io.println("done"); }
+            "#,
+            "slice bounds out of range",
+            "LLVM: slice bounds out of range",
+        ),
+    ];
+    for (source, vm_fragment, native_message) in cases {
+        let m = module(source);
+        let eligible = emit::eligible_functions(&m).unwrap();
+        let fail = m.functions.iter().position(|f| f.name == "fail").unwrap();
+        assert!(
+            eligible.contains(&(fail as u32)),
+            "{vm_fragment}: failing String index/slice function must be native eligible"
+        );
+        let vm = execute::execute(&m).unwrap_err();
+        assert!(vm.message.contains(vm_fragment), "{vm_fragment}: {vm}");
+        let actual = native::execute(&m).unwrap_err();
+        assert_eq!(actual.span, vm.span, "{vm_fragment}: {actual}");
+        assert_eq!(actual.message, native_message, "{vm_fragment}");
+    }
+
+    // Repeated failing native calls must balance the borrowed argument count
+    // and release every live String local without leaking or double-freeing.
+    let index_module = module(cases[0].0);
+    let index_fail = index_module
+        .functions
+        .iter()
+        .position(|f| f.name == "fail")
+        .unwrap() as u32;
+    let slice_module = module(cases[2].0);
+    let slice_fail = slice_module
+        .functions
+        .iter()
+        .position(|f| f.name == "fail")
+        .unwrap() as u32;
+    for (m_case, fail, args, message) in [
+        (
+            &index_module,
+            index_fail,
+            vec![string_value("猫"), int_value(2)],
+            "LLVM: index out of bounds",
+        ),
+        (
+            &slice_module,
+            slice_fail,
+            vec![string_value("猫a😀"), int_value(4)],
+            "LLVM: slice bounds out of range",
+        ),
+    ] {
+        let mut dispatcher = native::Dispatcher::new(m_case, &library()).unwrap();
+        let Value::String(argument) = &args[0] else {
+            unreachable!()
+        };
+        for _ in 0..64 {
+            let mut steps = 0;
+            let error = dispatcher
+                .call(m_case, fail, &args, &mut steps)
+                .unwrap_err();
+            assert_eq!(error.message, message);
+            assert_eq!(Rc::strong_count(argument), 1);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires YUZ_LLVM_LIBRARY"]
+fn tiered_string_index_and_slice_hot_loop_osr_matches_vm_sync_and_async() {
+    let m = module(
+        r#"
+        use std.io;
+        func scan(s string, n int) int {
+            var total = 0;
+            var last = "";
+            for i in 0..n {
+                const c = s[i % s.len()];
+                const part = s[0..=1];
+                total += int(c) + part.len();
+                last = part;
+            }
+            if n > 0 { assert_eq(last, s[0..=1]); }
+            return total;
+        }
+        func main() { io.println(scan("A猫😀", 100000)); }
+    "#,
+    );
+    let eligible = emit::eligible_functions(&m).unwrap();
+    assert_eq!(eligible.len(), 1);
+    assert_eq!(m.functions[eligible[0] as usize].name, "scan");
+    let expected = execute::execute(&m).unwrap();
+    let tiering = policy(4);
+    let sync = native::execute_tiered(&m, &Options::default(), tiering, &library()).unwrap();
+    assert_eq!(sync.execution, expected);
+    assert_eq!(sync.compiled_functions, 1);
+    assert!(sync.native_calls >= 1);
+    assert_eq!(sync.vm_calls, 1);
+    assert_eq!(sync.compilation_failures, 0);
+    assert!(sync.last_compile_error.is_none());
+    let asynchronous =
+        native::execute_tiered_async(&m, &Options::default(), tiering, &library()).unwrap();
+    assert_eq!(asynchronous.execution, expected);
+    assert_eq!(asynchronous.compiled_functions, 1);
+    assert!(asynchronous.native_calls >= 1);
+    assert_eq!(asynchronous.vm_calls, 1);
+    assert_eq!(asynchronous.compilation_failures, 0);
+    assert!(asynchronous.last_compile_error.is_none());
+}
+
+#[test]
+#[ignore = "requires YUZ_LLVM_LIBRARY"]
+fn osr_string_index_failure_releases_live_strings_and_reports_exact_span() {
+    let m = module(
+        r#"
+        use std.io;
+        func fail(s string, n int) int {
+            var label = std.string.toUpper("猫");
+            var total = 0;
+            for i in 0..n {
+                if i == 50 {
+                    const bad = s[i];
+                    total += int(bad);
+                }
+                total += label.len();
+            }
+            return total;
+        }
+        func main() { io.println(fail("猫😀", 200)); }
+    "#,
+    );
+    let eligible = emit::eligible_functions(&m).unwrap();
+    assert!(
+        eligible
+            .iter()
+            .any(|id| m.functions[*id as usize].name == "fail")
+    );
+    assert!(
+        !eligible
+            .iter()
+            .any(|id| m.functions[*id as usize].name == "main")
+    );
+    let vm = execute::execute(&m).unwrap_err();
+    assert!(vm.message.contains("index out of bounds"), "{vm}");
+    let mut dispatcher = native::TieredDispatcher::new(&m, &library(), policy(2)).unwrap();
+    let actual =
+        execute::execute_with_native(&m, &Options::default(), &mut dispatcher).unwrap_err();
+    assert_eq!(actual.message, "LLVM: index out of bounds");
+    assert_eq!(actual.span, vm.span);
+    assert_eq!(dispatcher.compiled_functions(), 1);
+    assert_eq!(dispatcher.native_calls, 1);
+    assert_eq!(dispatcher.vm_calls, 1);
+    assert_eq!(dispatcher.compilation_failures, 0);
+    assert!(dispatcher.last_compile_error.is_none());
+}
+
+#[test]
+#[ignore = "requires YUZ_LLVM_LIBRARY"]
+fn string_slice_ownership_balances_repeated_direct_calls_and_vm_dispatches() {
+    let m = module(
+        r#"
+        use std.io;
+        func cut(s string, start int, end int) string { return s[start..end]; }
+        func at(s string, i int) char { return s[i]; }
+        func main() {
+            const text = "A猫😀B";
+            assert_eq(cut(text, 1, 3), "猫😀");
+            assert_eq(cut(text, 2, 2), "");
+            assert_eq(at(text, 2), '😀');
+            var total = 0;
+            for i in 0..400 {
+                const part = cut("A猫😀B", 1, 4);
+                assert_eq(part, "猫😀B");
+                total += int(at(part, 1));
+            }
+            io.println(total);
+        }
+    "#,
+    );
+    let eligible = emit::eligible_functions(&m).unwrap();
+    let names: Vec<_> = eligible
+        .iter()
+        .map(|id| m.functions[*id as usize].name.as_str())
+        .collect();
+    assert!(names.contains(&"cut"));
+    assert!(names.contains(&"at"));
+    assert!(!names.contains(&"main"));
+    let expected = execute::execute(&m).unwrap();
+    for _ in 0..2 {
+        let report = native::execute_report(&m, &Options::default()).unwrap();
+        assert_eq!(report.execution, expected);
+        assert_eq!(report.compiled_functions, eligible.len());
+        assert_eq!(
+            report.native_calls,
+            3 + 400 * 2,
+            "three direct calls plus cut/at per VM loop iteration"
+        );
+    }
+
+    let cut_id = m.functions.iter().position(|f| f.name == "cut").unwrap() as u32;
+    let mut dispatcher = native::Dispatcher::new(&m, &library()).unwrap();
+    let argument = string_value("A猫😀B");
+    let mut args = [argument.clone(), int_value(1), int_value(3)];
+    let Value::String(argument_rc) = &argument else {
+        unreachable!()
+    };
+    for _ in 0..1000 {
+        let mut steps = 0;
+        let result = dispatcher
+            .call(&m, cut_id, &args, &mut steps)
+            .unwrap()
+            .unwrap();
+        let Value::String(returned) = &result else {
+            panic!("string slice result expected");
+        };
+        assert_eq!(&***returned, "猫😀");
+        assert!(
+            !Rc::ptr_eq(argument_rc, returned),
+            "slice result must be an independent owned String allocation"
+        );
+        assert_eq!(
+            Rc::strong_count(argument_rc),
+            2,
+            "caller argument plus cloned call argument; kernel must release its retained handle"
+        );
+        drop(result);
+    }
+    args[1] = int_value(2);
+    args[2] = int_value(2);
+    let mut steps = 0;
+    let empty = dispatcher
+        .call(&m, cut_id, &args, &mut steps)
+        .unwrap()
+        .unwrap();
+    let Value::String(empty_rc) = &empty else {
+        panic!("empty slice must still return an owned String handle");
+    };
+    assert_eq!(&***empty_rc, "");
+    assert!(!Rc::ptr_eq(argument_rc, empty_rc));
+    assert_eq!(Rc::strong_count(argument_rc), 2);
+    drop(empty);
+}

@@ -157,6 +157,57 @@ extern "C" fn yuz_rt_string_concat(a: *const c_void, b: *const c_void) -> *mut c
 extern "C" fn yuz_rt_string_char_len(ptr: *const c_void) -> i64 {
     i64::try_from(unsafe { string_ref(ptr) }.chars().count()).unwrap_or(i64::MAX)
 }
+extern "C" fn yuz_rt_string_char_at(ptr: *const c_void, index: i64) -> i64 {
+    let Ok(index) = usize::try_from(index) else {
+        return -1;
+    };
+    match unsafe { string_ref(ptr) }.chars().nth(index) {
+        Some(value) => value as u32 as i64,
+        None => -1,
+    }
+}
+extern "C" fn yuz_rt_string_slice(
+    ptr: *const c_void,
+    start: i64,
+    end: i64,
+    flags: i32,
+) -> *mut c_void {
+    let source = unsafe { string_ref(ptr) };
+    let has_start = flags & 1 != 0;
+    let has_end = flags & 2 != 0;
+    let inclusive = flags & 4 != 0;
+    let len = source.chars().count();
+    let start = if has_start {
+        match usize::try_from(start) {
+            Ok(start) => start,
+            Err(_) => return std::ptr::null_mut(),
+        }
+    } else {
+        0
+    };
+    let end = if has_end {
+        let Ok(end) = usize::try_from(end) else {
+            return std::ptr::null_mut();
+        };
+        if inclusive {
+            match end.checked_add(1) {
+                Some(end) => end,
+                None => return std::ptr::null_mut(),
+            }
+        } else {
+            end
+        }
+    } else if inclusive {
+        return std::ptr::null_mut();
+    } else {
+        len
+    };
+    if start > end || end > len {
+        return std::ptr::null_mut();
+    }
+    let result: String = source.chars().skip(start).take(end - start).collect();
+    owned_string(result)
+}
 extern "C" fn yuz_rt_string_contains(a: *const c_void, b: *const c_void) -> c_int {
     if unsafe { string_ref(a) }.contains(unsafe { string_ref(b) }) {
         1
@@ -234,8 +285,9 @@ extern "C" fn yuz_rt_string_replace(
 }
 // Status: 0 success, 2 division by zero, 3 invalid Unicode scalar cast,
 // 4 assertion failed, 5 assert_eq failed, 6 terminal trap diagnostic whose
-// message is read from the trap instruction at the reported PC. On nonzero
-// status `out` receives the failing PC.
+// message is read from the trap instruction at the reported PC, 7 invalid or
+// out-of-bounds String index, 8 invalid or overflowed String slice bounds.
+// On nonzero status `out` receives the failing PC.
 type Kernel = unsafe extern "C" fn(*const u64, *mut u64, *mut u64) -> u32;
 fn error(message: impl Into<String>) -> Diagnostic {
     Diagnostic::new(format!("LLVM: {}", message.into()), Span::default())
@@ -421,6 +473,15 @@ fn register_runtime_symbols(api: &Api, jit: Handle) -> Result<(), Diagnostic> {
         (
             c"yuz_rt_string_char_len",
             yuz_rt_string_char_len as extern "C" fn(*const c_void) -> i64 as usize as u64,
+        ),
+        (
+            c"yuz_rt_string_char_at",
+            yuz_rt_string_char_at as extern "C" fn(*const c_void, i64) -> i64 as usize as u64,
+        ),
+        (
+            c"yuz_rt_string_slice",
+            yuz_rt_string_slice as extern "C" fn(*const c_void, i64, i64, i32) -> *mut c_void
+                as usize as u64,
         ),
         (
             c"yuz_rt_string_contains",
@@ -955,6 +1016,14 @@ fn kernel_value(f: &Function, status: u32, out: u64) -> Result<Value, Diagnostic
                 )));
             };
             Err(Diagnostic::new(message.clone(), instruction.span))
+        }
+        7 => {
+            let span = f.code.get(out as usize).map(|i| i.span).unwrap_or(f.span);
+            Err(Diagnostic::new("LLVM: index out of bounds", span))
+        }
+        8 => {
+            let span = f.code.get(out as usize).map(|i| i.span).unwrap_or(f.span);
+            Err(Diagnostic::new("LLVM: slice bounds out of range", span))
         }
         _ => Err(error(format!("unexpected kernel status {status}"))),
     }

@@ -3313,8 +3313,17 @@ fn osr_string_kernel_retains_register_slots_and_targets_backward_loop() {
 }
 
 #[test]
-fn print_list_view_slice_index_and_alias_string_functions_stay_vm_ineligible() {
+fn print_list_view_alias_and_list_string_functions_stay_vm_ineligible() {
     let string = ValueType::String;
+    let integer_list = ValueType::List {
+        element: Box::new(ValueType::int()),
+    };
+    let string_list = ValueType::List {
+        element: Box::new(string.clone()),
+    };
+    let string_slice = ValueType::Slice {
+        element: Box::new(string.clone()),
+    };
     let println = function(
         vec![],
         vec![ValueType::Unit],
@@ -3349,34 +3358,6 @@ fn print_list_view_slice_index_and_alias_string_functions_stay_vm_ineligible() {
             Op::Return { src: 0 },
         ],
     );
-    let slice = function(
-        vec![string.clone()],
-        vec![string.clone(), string.clone()],
-        string.clone(),
-        vec![
-            Op::Slice {
-                dst: 1,
-                base: 0,
-                start: None,
-                end: None,
-                inclusive: false,
-            },
-            Op::Return { src: 1 },
-        ],
-    );
-    let index = function(
-        vec![string.clone(), int(64, true)],
-        vec![string.clone(), int(64, true), ValueType::Char],
-        ValueType::Char,
-        vec![
-            Op::Index {
-                dst: 2,
-                base: 0,
-                index: 1,
-            },
-            Op::Return { src: 2 },
-        ],
-    );
     let alias = function(
         vec![string.clone()],
         vec![string.clone(), string.clone()],
@@ -3385,16 +3366,8 @@ fn print_list_view_slice_index_and_alias_string_functions_stay_vm_ineligible() {
     );
     let split = function(
         vec![string.clone(), string.clone()],
-        vec![
-            string.clone(),
-            string.clone(),
-            ValueType::List {
-                element: Box::new(string.clone()),
-            },
-        ],
-        ValueType::List {
-            element: Box::new(string.clone()),
-        },
+        vec![string.clone(), string.clone(), string_list.clone()],
+        string_list.clone(),
         vec![
             Op::Builtin {
                 dst: 2,
@@ -3424,9 +3397,305 @@ fn print_list_view_slice_index_and_alias_string_functions_stay_vm_ineligible() {
             Op::Return { src: 1 },
         ],
     );
-    let m = module(vec![println, print, slice, index, alias, split, chars]);
+    let clone_list = function(
+        vec![integer_list.clone()],
+        vec![integer_list.clone(), integer_list.clone()],
+        integer_list.clone(),
+        vec![Op::Clone { dst: 1, src: 0 }, Op::Return { src: 1 }],
+    );
+    let join = function(
+        vec![string_slice.clone(), string.clone()],
+        vec![string_slice.clone(), string.clone(), string.clone()],
+        string.clone(),
+        vec![
+            Op::Builtin {
+                dst: 2,
+                builtin: Builtin::Join,
+                args: vec![0, 1],
+            },
+            Op::Return { src: 2 },
+        ],
+    );
+    let list = function(
+        vec![],
+        vec![integer_list.clone()],
+        integer_list.clone(),
+        vec![
+            Op::List {
+                dst: 0,
+                values: vec![],
+            },
+            Op::Return { src: 0 },
+        ],
+    );
+    let slice_view = function(
+        vec![integer_list.clone()],
+        vec![
+            integer_list.clone(),
+            ValueType::Slice {
+                element: Box::new(ValueType::int()),
+            },
+        ],
+        ValueType::Slice {
+            element: Box::new(ValueType::int()),
+        },
+        vec![
+            Op::Slice {
+                dst: 1,
+                base: 0,
+                start: None,
+                end: None,
+                inclusive: false,
+            },
+            Op::Return { src: 1 },
+        ],
+    );
+    let m = module(vec![
+        println, print, alias, split, chars, clone_list, join, list, slice_view,
+    ]);
     assert!(emitter::eligible_functions(&m).unwrap().is_empty());
     let emission = emitter::emit(&m).unwrap();
     assert!(emission.functions.is_empty());
     assert!(emission.ir.is_empty());
+}
+
+#[test]
+fn string_index_and_slice_emit_pointer_helpers_and_status_paths() {
+    let string = ValueType::String;
+    let index_signed = function(
+        vec![string.clone(), int(8, true)],
+        vec![string.clone(), int(8, true), ValueType::Char],
+        ValueType::Char,
+        vec![
+            Op::Index {
+                dst: 2,
+                base: 0,
+                index: 1,
+            },
+            Op::Return { src: 2 },
+        ],
+    );
+    let index_unsigned = function(
+        vec![string.clone(), int(16, false)],
+        vec![string.clone(), int(16, false), ValueType::Char],
+        ValueType::Char,
+        vec![
+            Op::Index {
+                dst: 2,
+                base: 0,
+                index: 1,
+            },
+            Op::Return { src: 2 },
+        ],
+    );
+    let slice_all = function(
+        vec![string.clone()],
+        vec![string.clone(), string.clone()],
+        string.clone(),
+        vec![
+            Op::Slice {
+                dst: 1,
+                base: 0,
+                start: None,
+                end: None,
+                inclusive: false,
+            },
+            Op::Return { src: 1 },
+        ],
+    );
+    let slice_half_open = function(
+        vec![string.clone(), int(64, true), int(32, false)],
+        vec![
+            string.clone(),
+            int(64, true),
+            int(32, false),
+            string.clone(),
+        ],
+        string.clone(),
+        vec![
+            Op::Slice {
+                dst: 3,
+                base: 0,
+                start: Some(1),
+                end: Some(2),
+                inclusive: false,
+            },
+            Op::Return { src: 3 },
+        ],
+    );
+    let slice_tail = function(
+        vec![string.clone(), int(64, true)],
+        vec![string.clone(), int(64, true), string.clone()],
+        string.clone(),
+        vec![
+            Op::Slice {
+                dst: 2,
+                base: 0,
+                start: Some(1),
+                end: None,
+                inclusive: false,
+            },
+            Op::Return { src: 2 },
+        ],
+    );
+    let slice_inclusive = function(
+        vec![string.clone(), int(64, true)],
+        vec![string.clone(), int(64, true), string.clone()],
+        string.clone(),
+        vec![
+            Op::Slice {
+                dst: 2,
+                base: 0,
+                start: None,
+                end: Some(1),
+                inclusive: true,
+            },
+            Op::Return { src: 2 },
+        ],
+    );
+    let slice_alias = function(
+        vec![string.clone()],
+        vec![string.clone()],
+        string.clone(),
+        vec![
+            Op::Slice {
+                dst: 0,
+                base: 0,
+                start: None,
+                end: None,
+                inclusive: false,
+            },
+            Op::Return { src: 0 },
+        ],
+    );
+    let mut m = module(vec![
+        index_signed,
+        index_unsigned,
+        slice_all,
+        slice_half_open,
+        slice_tail,
+        slice_inclusive,
+        slice_alias,
+        unit_function(),
+    ]);
+    m.entry = 7;
+    let ids = emitter::eligible_functions(&m).unwrap();
+    assert_eq!(ids, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+    let emission = emitter::emit(&m).unwrap();
+    assert_eq!(emission.functions, ids);
+    for declaration in [
+        "declare i64 @yuz_rt_string_char_at(ptr, i64)",
+        "declare ptr @yuz_rt_string_slice(ptr, i64, i64, i32)",
+    ] {
+        assert_eq!(emission.ir.matches(declaration).count(), 1, "{declaration}");
+    }
+
+    let signed_body = kernel(&emission.ir, 0);
+    assert!(signed_body.contains("%r0 = alloca ptr"));
+    assert!(signed_body.contains("store ptr null, ptr %r0"));
+    assert!(signed_body.contains("%r1 = alloca i8"));
+    assert!(signed_body.contains("%r2 = alloca i32"));
+    assert!(signed_body.contains("sext i8 "));
+    assert!(signed_body.contains("call i64 @yuz_rt_string_char_at(ptr "));
+    assert!(signed_body.contains("icmp slt i64 "));
+    assert!(signed_body.contains("label %string_index_failed0, label %string_index_ok0"));
+    let failed = signed_body
+        .split("string_index_failed0:")
+        .nth(1)
+        .unwrap()
+        .split("string_index_ok0:")
+        .next()
+        .unwrap();
+    assert_eq!(
+        failed
+            .matches("call void @yuz_rt_string_release(ptr ")
+            .count(),
+        1
+    );
+    assert!(failed.contains("store i64 0, ptr %out, align 8\n  ret i32 7\n"));
+    assert!(
+        failed.find("call void @yuz_rt_string_release").unwrap()
+            < failed.find("store i64 0, ptr %out").unwrap(),
+        "String index status 7 must release owned String registers before reporting out"
+    );
+    let ok = signed_body.split("string_index_ok0:").nth(1).unwrap();
+    assert!(ok.contains("trunc i64 "));
+    assert!(ok.contains("to i32"));
+    assert!(ok.contains("store i32 "));
+
+    let unsigned_body = kernel(&emission.ir, 1);
+    assert!(unsigned_body.contains("zext i16 "));
+    assert!(!unsigned_body.contains("sext i16 "));
+    assert!(unsigned_body.contains("call i64 @yuz_rt_string_char_at(ptr "));
+    assert!(unsigned_body.contains("ret i32 7"));
+
+    let all_body = kernel(&emission.ir, 2);
+    assert!(all_body.contains("%r0 = alloca ptr"));
+    assert!(all_body.contains("%r1 = alloca ptr"));
+    assert!(all_body.contains("store ptr null, ptr %r0"));
+    assert!(all_body.contains("store ptr null, ptr %r1"));
+    assert!(all_body.contains("call ptr @yuz_rt_string_slice(ptr "));
+    assert!(all_body.contains("i64 0, i64 0, i32 0)"));
+    assert!(all_body.contains("icmp eq ptr "));
+    assert!(all_body.contains("label %string_slice_failed0, label %string_slice_ok0"));
+    let failed = all_body
+        .split("string_slice_failed0:")
+        .nth(1)
+        .unwrap()
+        .split("string_slice_ok0:")
+        .next()
+        .unwrap();
+    assert_eq!(
+        failed
+            .matches("call void @yuz_rt_string_release(ptr ")
+            .count(),
+        2
+    );
+    assert!(failed.contains("store i64 0, ptr %out, align 8\n  ret i32 8\n"));
+    assert!(
+        failed.rfind("call void @yuz_rt_string_release").unwrap()
+            < failed.find("store i64 0, ptr %out").unwrap(),
+        "String slice status 8 must release owned String registers before reporting out"
+    );
+    let ok = all_body.split("string_slice_ok0:").nth(1).unwrap();
+    let release = ok.find("call void @yuz_rt_string_release(ptr ").unwrap();
+    let store = ok.find("store ptr ").unwrap();
+    assert!(
+        release < store && ok[store..].contains("ptr %r1"),
+        "slice destination assignment releases its previous String before storing the new slice"
+    );
+
+    let half_body = kernel(&emission.ir, 3);
+    assert!(half_body.contains("call ptr @yuz_rt_string_slice(ptr "));
+    assert!(half_body.contains("i32 3)"));
+    assert!(half_body.contains("zext i32 "));
+    assert!(half_body.contains("ret i32 8"));
+
+    let tail_body = kernel(&emission.ir, 4);
+    assert!(tail_body.contains("call ptr @yuz_rt_string_slice(ptr "));
+    assert!(tail_body.contains(", i64 0, i32 1)"));
+
+    let inclusive_body = kernel(&emission.ir, 5);
+    let inclusive_call = inclusive_body
+        .lines()
+        .find(|line| line.contains("call ptr @yuz_rt_string_slice"))
+        .unwrap();
+    assert!(inclusive_call.contains("i64 0, i64 "));
+    assert!(inclusive_call.contains("i32 6)"));
+
+    let alias_body = kernel(&emission.ir, 6);
+    let alias_call = alias_body
+        .lines()
+        .find(|line| line.contains("call ptr @yuz_rt_string_slice"))
+        .unwrap();
+    assert!(alias_call.contains("i32 0)"));
+    let alias_ok = alias_body.split("string_slice_ok0:").nth(1).unwrap();
+    let release = alias_ok
+        .find("call void @yuz_rt_string_release(ptr ")
+        .unwrap();
+    let store = alias_ok.find("store ptr ").unwrap();
+    assert!(
+        release < store && alias_ok[store..].contains("ptr %r0"),
+        "in-place slice assignment releases the old base pointer only after the helper returns"
+    );
 }
