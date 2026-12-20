@@ -1,8 +1,10 @@
 //! Verified, bounded LLVM text for scalar bytecode kernels.
 //! Eligible scalar functions may make direct native calls to other eligible
-//! scalar functions in an acyclic call graph. Heap, effect, managed,
-//! unsupported and recursive operations stay VM-executed.
-//! No execution, loader, dispatcher fallback, target selection or LLVM binding.
+//! scalar functions in an acyclic call graph. Native scalar builtins are Abs,
+//! Sqrt, Min, Max, IsFinite and IsNaN; none require external libm symbols.
+//! Heap, effect, managed, unsupported and recursive operations stay
+//! VM-executed. No execution, loader, dispatcher fallback, target selection or
+//! LLVM binding.
 use crate::{
     ast::{BinaryOp, Diagnostic, Span, UnaryOp},
     vm::{ir::*, verify},
@@ -89,7 +91,12 @@ fn scalar_candidate(f: &Function) -> bool {
                     | Op::Call { .. }
                     | Op::Return { .. }
                     | Op::Builtin {
-                        builtin: Builtin::Abs | Builtin::Sqrt,
+                        builtin: Builtin::Abs
+                            | Builtin::Sqrt
+                            | Builtin::Min
+                            | Builtin::Max
+                            | Builtin::IsFinite
+                            | Builtin::IsNaN,
                         ..
                     }
             )
@@ -112,7 +119,10 @@ fn ty(ty: &ValueType) -> String {
 /// A scalar function is eligible only when every transitive direct call target
 /// is also an eligible scalar function and the call graph is acyclic. Calls to
 /// non-scalar/unsupported targets and direct/indirect recursion decline the
-/// whole calling chain, keeping VM call-depth/stack safety intact.
+/// whole calling chain, keeping VM call-depth/stack safety intact. Supported
+/// native scalar builtins are Abs, Sqrt, Min, Max, IsFinite and IsNaN; other
+/// builtins (including floor/round/transcendental and string operations) stay
+/// VM-executed.
 /// Kernel ABI: char values use i32 Unicode scalar code points in u64 bit
 /// slots; u64 arguments carry accumulated saturating steps; i32 status is
 /// 0 success, 2 division by zero or 3 invalid Unicode scalar cast. On error
@@ -463,15 +473,39 @@ impl Kernel<'_> {
             }
             Op::Builtin { dst, builtin, args } => {
                 let source = self.f.registers[args[0] as usize].clone();
-                let value = self.load(args[0])?;
                 let value = match builtin {
-                    Builtin::Abs => self.abs(&source, &value)?,
+                    Builtin::Abs => {
+                        let value = self.load(args[0])?;
+                        self.abs(&source, &value)?
+                    }
                     Builtin::Sqrt => {
+                        let value = self.load(args[0])?;
                         let value = self.cast(pc, &source, &ValueType::float(), &value)?;
                         self.intrinsics
                             .insert("declare double @llvm.sqrt.f64(double)".into());
                         self.value(format_args!("call double @llvm.sqrt.f64(double {value})"))?
                     }
+                    Builtin::Min | Builtin::Max => {
+                        let a = self.load(args[0])?;
+                        let b = self.load(args[1])?;
+                        self.min_max(*builtin, &source, &a, &b)?
+                    }
+                    Builtin::IsFinite => match &source {
+                        ValueType::Int { .. } => "1".into(),
+                        ValueType::Float { .. } => {
+                            let value = self.load(args[0])?;
+                            self.is_finite(&source, &value)?
+                        }
+                        _ => unreachable!("verified isFinite numeric argument"),
+                    },
+                    Builtin::IsNaN => match &source {
+                        ValueType::Int { .. } => "0".into(),
+                        ValueType::Float { .. } => {
+                            let value = self.load(args[0])?;
+                            self.is_nan(&source, &value)?
+                        }
+                        _ => unreachable!("verified isNaN numeric argument"),
+                    },
                     _ => unreachable!("unsupported builtins are ineligible"),
                 };
                 self.store(*dst, &value)?;
@@ -618,6 +652,60 @@ impl Kernel<'_> {
             }
             _ => unreachable!("verified abs numeric argument"),
         }
+    }
+    fn min_max(
+        &mut self,
+        builtin: Builtin,
+        source: &ValueType,
+        a: &str,
+        b: &str,
+    ) -> Result<String, Diagnostic> {
+        let t = ty(source);
+        let minimum = builtin == Builtin::Min;
+        match source {
+            ValueType::Int { signed, .. } => {
+                let predicate = match (minimum, signed) {
+                    (true, true) => "slt",
+                    (false, true) => "sgt",
+                    (true, false) => "ult",
+                    (false, false) => "ugt",
+                };
+                let condition = self.value(format_args!("icmp {predicate} {t} {a}, {b}"))?;
+                self.value(format_args!("select i1 {condition}, {t} {a}, {t} {b}"))
+            }
+            ValueType::Float { .. } => {
+                // Match VM/Rust f32::min/max (IEEE minNum/maxNum) NaN behavior
+                // with ordered comparisons and explicit NaN selects, never
+                // libm: exactly one NaN yields the other operand and two NaNs
+                // yield a NaN. Equal operands, including +/-0.0, select `b`.
+                let predicate = if minimum { "olt" } else { "ogt" };
+                let a_nan = self.value(format_args!("fcmp uno {t} {a}, {a}"))?;
+                let b_nan = self.value(format_args!("fcmp uno {t} {b}, {b}"))?;
+                let ordered = self.value(format_args!("fcmp {predicate} {t} {a}, {b}"))?;
+                let chooses_a =
+                    self.value(format_args!("select i1 {ordered}, {t} {a}, {t} {b}"))?;
+                let not_b_nan =
+                    self.value(format_args!("select i1 {b_nan}, {t} {a}, {t} {chooses_a}"))?;
+                self.value(format_args!("select i1 {a_nan}, {t} {b}, {t} {not_b_nan}"))
+            }
+            _ => unreachable!("verified min/max numeric argument"),
+        }
+    }
+    fn is_nan(&mut self, source: &ValueType, value: &str) -> Result<String, Diagnostic> {
+        let t = ty(source);
+        debug_assert!(matches!(source, ValueType::Float { .. }));
+        self.value(format_args!("fcmp uno {t} {value}, {value}"))
+    }
+    fn is_finite(&mut self, source: &ValueType, value: &str) -> Result<String, Diagnostic> {
+        let t = ty(source);
+        debug_assert!(matches!(source, ValueType::Float { .. }));
+        // Without fast-math flags x-x cannot fold to zero: infinities and NaN
+        // produce NaN, while finite inputs satisfy both ordered predicates.
+        let self_ordered = self.value(format_args!("fcmp ord {t} {value}, {value}"))?;
+        let difference = self.value(format_args!("fsub {t} {value}, {value}"))?;
+        let difference_ordered =
+            self.value(format_args!("fcmp ord {t} {difference}, {difference}"))?;
+        self.value(format_args!("and i1 {self_ordered}, {difference_ordered}"))
     }
     fn binary(
         &mut self,

@@ -300,15 +300,33 @@ fn new_scalar_builtins_stay_in_vm_and_old_native_leaves_stay_eligible() {
     let module = both(
         r#"
         func oldNative(v float64) float64{return std.math.sqrt(std.math.abs(v));}
-        func floorVm(v float64) float64{return std.math.floor(v);}
         func minVm(a uint64,b uint64) uint64{return std.math.min(a,b);}
+        func maxVm32(a float32,b float32) float32{return std.math.max(a,b);}
+        func finiteVm(v float64) bool{return std.math.isFinite(v);}
+        func nanVm(v float64) bool{return std.math.isNaN(v);}
+        func floorVm(v float64) float64{return std.math.floor(v);}
         func stringVm(s string) string{return std.string.toUpper(s);}
-        func main(){assert_eq(oldNative(-4.0),2.0);assert_eq(floorVm(1.5),1.0);assert_eq(minVm(uint64(2),uint64(3)),uint64(2));assert_eq(stringVm("猫ß"),"猫SS");}
+        func main(){assert_eq(oldNative(-4.0),2.0);assert_eq(floorVm(1.5),1.0);assert_eq(minVm(uint64(2),uint64(3)),uint64(2));assert_eq(maxVm32(float32(1),float32(2)),float32(2));assert(finiteVm(1.0));assert(nanVm(std.math.log(-1)));assert_eq(stringVm("猫ß"),"猫SS");}
     "#,
     );
     let eligible = yuz::jit::emit::eligible_functions(&module).unwrap();
-    assert_eq!(eligible.len(), 1);
-    assert_eq!(module.functions[eligible[0] as usize].name, "oldNative");
+    let names: Vec<_> = eligible
+        .iter()
+        .map(|id| module.functions[*id as usize].name.as_str())
+        .collect();
+    assert_eq!(eligible.len(), 5);
+    for expected in ["oldNative", "minVm", "maxVm32", "finiteVm", "nanVm"] {
+        assert!(
+            names.contains(&expected),
+            "scalar math helper {expected} should be native eligible"
+        );
+    }
+    for ineligible in ["floorVm", "stringVm"] {
+        assert!(
+            !names.contains(&ineligible),
+            "unsupported builtin helper {ineligible} must stay VM-executed"
+        );
+    }
     assert_eq!(yuz::jit::emit::emit(&module).unwrap().functions, eligible);
 }
 

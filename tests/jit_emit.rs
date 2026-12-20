@@ -1295,3 +1295,336 @@ fn char_int_casts_emit_width_conversions_and_validated_unicode_error_paths() {
         }
     }
 }
+
+#[test]
+fn min_max_native_builtins_emit_typed_compare_select_and_float_nan_checks() {
+    let mut functions = vec![unit_function()];
+    let integer_start = functions.len() as u32;
+    for builtin in [Builtin::Min, Builtin::Max] {
+        for bits in [8, 16, 32, 64] {
+            for signed in [true, false] {
+                let t = int(bits, signed);
+                functions.push(function(
+                    vec![t.clone(), t.clone()],
+                    vec![t.clone(), t.clone(), t.clone()],
+                    t,
+                    vec![
+                        Op::Builtin {
+                            dst: 2,
+                            builtin,
+                            args: vec![0, 1],
+                        },
+                        Op::Return { src: 2 },
+                    ],
+                ));
+            }
+        }
+    }
+    let float_start = functions.len() as u32;
+    for builtin in [Builtin::Min, Builtin::Max] {
+        for bits in [32, 64] {
+            let t = ValueType::Float { bits };
+            functions.push(function(
+                vec![t.clone(), t.clone()],
+                vec![t.clone(), t.clone(), t.clone()],
+                t,
+                vec![
+                    Op::Builtin {
+                        dst: 2,
+                        builtin,
+                        args: vec![0, 1],
+                    },
+                    Op::Return { src: 2 },
+                ],
+            ));
+        }
+    }
+    let m = module(functions);
+    let emission = emitter::emit(&m).unwrap();
+    assert_eq!(
+        emission.functions,
+        (0..m.functions.len() as FunctionId).collect::<Vec<_>>()
+    );
+    let mut id = integer_start;
+    for builtin in [Builtin::Min, Builtin::Max] {
+        for bits in [8, 16, 32, 64] {
+            for signed in [true, false] {
+                let predicate = match (builtin == Builtin::Min, signed) {
+                    (true, true) => "slt",
+                    (false, true) => "sgt",
+                    (true, false) => "ult",
+                    (false, false) => "ugt",
+                };
+                let body = kernel(&emission.ir, id as usize);
+                assert!(
+                    body.contains(&format!("icmp {predicate} i{bits} ")),
+                    "missing {predicate} i{bits} for {builtin:?}"
+                );
+                assert!(
+                    body.matches("select i1 ").count() >= 2,
+                    "min/max must select between loaded operands for {builtin:?} i{bits}"
+                );
+                assert!(body.contains(&format!(", i{bits} ")));
+                assert!(!body.contains("fcmp "));
+                id += 1;
+            }
+        }
+    }
+    assert_eq!(id, float_start);
+    for builtin in [Builtin::Min, Builtin::Max] {
+        for bits in [32, 64] {
+            let llvm_ty = if bits == 32 { "float" } else { "double" };
+            let predicate = if builtin == Builtin::Min {
+                "olt"
+            } else {
+                "ogt"
+            };
+            let body = kernel(&emission.ir, id as usize);
+            assert!(
+                body.contains(&format!("fcmp {predicate} {llvm_ty} ")),
+                "missing ordered {predicate} {llvm_ty} for {builtin:?}"
+            );
+            assert_eq!(
+                body.matches(&format!("fcmp uno {llvm_ty} ")).count(),
+                2,
+                "float min/max must test both operands for NaN"
+            );
+            assert!(
+                body.matches("select i1 ").count() >= 4,
+                "float min/max must select the ordered winner and both NaN cases"
+            );
+            id += 1;
+        }
+    }
+    assert!(!emission.ir.contains("declare "));
+    assert!(!emission.ir.contains("@llvm."));
+    assert!(!emission.ir.contains("call "));
+    for forbidden in [
+        "fmin",
+        "fmax",
+        "llvm.minnum",
+        "llvm.maxnum",
+        " fast ",
+        " nnan ",
+        " ninf ",
+        " nsz ",
+    ] {
+        assert!(!emission.ir.contains(forbidden), "unexpected {forbidden}");
+    }
+}
+
+#[test]
+fn is_finite_and_is_nan_native_builtins_emit_constant_integer_and_pure_float_ir() {
+    let mut functions = vec![unit_function()];
+    let integer_start = functions.len() as u32;
+    for builtin in [Builtin::IsNaN, Builtin::IsFinite] {
+        for bits in [8, 16, 32, 64] {
+            for signed in [true, false] {
+                let t = int(bits, signed);
+                functions.push(function(
+                    vec![t.clone()],
+                    vec![t, ValueType::Bool],
+                    ValueType::Bool,
+                    vec![
+                        Op::Builtin {
+                            dst: 1,
+                            builtin,
+                            args: vec![0],
+                        },
+                        Op::Return { src: 1 },
+                    ],
+                ));
+            }
+        }
+    }
+    let float_start = functions.len() as u32;
+    for builtin in [Builtin::IsNaN, Builtin::IsFinite] {
+        for bits in [32, 64] {
+            let t = ValueType::Float { bits };
+            functions.push(function(
+                vec![t.clone()],
+                vec![t, ValueType::Bool],
+                ValueType::Bool,
+                vec![
+                    Op::Builtin {
+                        dst: 1,
+                        builtin,
+                        args: vec![0],
+                    },
+                    Op::Return { src: 1 },
+                ],
+            ));
+        }
+    }
+    let m = module(functions);
+    let emission = emitter::emit(&m).unwrap();
+    assert_eq!(
+        emission.functions,
+        (0..m.functions.len() as FunctionId).collect::<Vec<_>>()
+    );
+    let mut id = integer_start;
+    for builtin in [Builtin::IsNaN, Builtin::IsFinite] {
+        for bits in [8, 16, 32, 64] {
+            for signed in [true, false] {
+                let body = kernel(&emission.ir, id as usize);
+                let expected = if builtin == Builtin::IsNaN {
+                    "store i1 0, ptr %r1"
+                } else {
+                    "store i1 1, ptr %r1"
+                };
+                assert!(
+                    body.contains(expected),
+                    "integer {builtin:?} i{bits}/{signed} must store a constant bool"
+                );
+                assert!(!body.contains("fcmp "));
+                assert!(!body.contains("fsub "));
+                id += 1;
+            }
+        }
+    }
+    assert_eq!(id, float_start);
+    for builtin in [Builtin::IsNaN, Builtin::IsFinite] {
+        for bits in [32, 64] {
+            let llvm_ty = if bits == 32 { "float" } else { "double" };
+            let body = kernel(&emission.ir, id as usize);
+            match builtin {
+                Builtin::IsNaN => {
+                    assert!(body.contains(&format!("fcmp uno {llvm_ty} ")));
+                    assert!(!body.contains("fsub "));
+                }
+                Builtin::IsFinite => {
+                    assert_eq!(body.matches(&format!("fcmp ord {llvm_ty} ")).count(), 2);
+                    assert!(body.contains(&format!("fsub {llvm_ty} ")));
+                    assert!(body.contains("and i1 "));
+                    assert!(!body.contains(&format!("fcmp uno {llvm_ty} ")));
+                }
+                _ => unreachable!(),
+            }
+            assert!(body.contains("store i1 "));
+            id += 1;
+        }
+    }
+    assert!(!emission.ir.contains("declare "));
+    assert!(!emission.ir.contains("@llvm."));
+    assert!(!emission.ir.contains("call "));
+    for forbidden in [" fast ", " nnan ", " ninf ", " nsz "] {
+        assert!(!emission.ir.contains(forbidden), "unexpected {forbidden}");
+    }
+}
+
+#[test]
+fn min_max_finite_queries_are_native_eligible_while_floor_string_and_transcendental_stay_vm() {
+    let i64ty = int(64, true);
+    let u32ty = int(32, false);
+    let i8ty = int(8, true);
+    let f32ty = ValueType::Float { bits: 32 };
+    let f64ty = ValueType::float();
+    let mut functions = vec![unit_function()];
+    functions.push(function(
+        vec![i64ty.clone(), i64ty.clone()],
+        vec![i64ty.clone(), i64ty.clone(), i64ty.clone()],
+        i64ty.clone(),
+        vec![
+            Op::Builtin {
+                dst: 2,
+                builtin: Builtin::Min,
+                args: vec![0, 1],
+            },
+            Op::Return { src: 2 },
+        ],
+    ));
+    functions.push(function(
+        vec![u32ty.clone(), u32ty.clone()],
+        vec![u32ty.clone(), u32ty.clone(), u32ty.clone()],
+        u32ty.clone(),
+        vec![
+            Op::Builtin {
+                dst: 2,
+                builtin: Builtin::Max,
+                args: vec![0, 1],
+            },
+            Op::Return { src: 2 },
+        ],
+    ));
+    functions.push(function(
+        vec![i8ty.clone()],
+        vec![i8ty, ValueType::Bool],
+        ValueType::Bool,
+        vec![
+            Op::Builtin {
+                dst: 1,
+                builtin: Builtin::IsFinite,
+                args: vec![0],
+            },
+            Op::Return { src: 1 },
+        ],
+    ));
+    functions.push(function(
+        vec![f32ty.clone()],
+        vec![f32ty, ValueType::Bool],
+        ValueType::Bool,
+        vec![
+            Op::Builtin {
+                dst: 1,
+                builtin: Builtin::IsNaN,
+                args: vec![0],
+            },
+            Op::Return { src: 1 },
+        ],
+    ));
+    let unary_float_builtin = |builtin: Builtin| {
+        function(
+            vec![f64ty.clone()],
+            vec![f64ty.clone(), f64ty.clone()],
+            f64ty.clone(),
+            vec![
+                Op::Builtin {
+                    dst: 1,
+                    builtin,
+                    args: vec![0],
+                },
+                Op::Return { src: 1 },
+            ],
+        )
+    };
+    functions.push(unary_float_builtin(Builtin::Floor));
+    functions.push(unary_float_builtin(Builtin::Sin));
+    functions.push(function(
+        vec![f64ty.clone(), f64ty.clone()],
+        vec![f64ty.clone(), f64ty.clone(), f64ty.clone()],
+        f64ty.clone(),
+        vec![
+            Op::Builtin {
+                dst: 2,
+                builtin: Builtin::Pow,
+                args: vec![0, 1],
+            },
+            Op::Return { src: 2 },
+        ],
+    ));
+    functions.push(function(
+        vec![ValueType::String],
+        vec![ValueType::String, ValueType::String],
+        ValueType::String,
+        vec![
+            Op::Builtin {
+                dst: 1,
+                builtin: Builtin::ToUpper,
+                args: vec![0],
+            },
+            Op::Return { src: 1 },
+        ],
+    ));
+    let m = module(functions);
+    let ids = emitter::eligible_functions(&m).unwrap();
+    assert_eq!(ids, vec![0, 1, 2, 3, 4]);
+    let emission = emitter::emit(&m).unwrap();
+    assert_eq!(emission.functions, ids);
+    assert_eq!(emission.ir.matches("define i32 @yuz_kernel_").count(), 5);
+    for id in 5..9 {
+        assert!(
+            !emission.ir.contains(&format!("@yuz_kernel_{id}(")),
+            "unsupported builtin function {id} must stay VM-executed"
+        );
+    }
+}
