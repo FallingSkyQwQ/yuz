@@ -28,14 +28,23 @@ fn invalid_unicode_conversions_and_string_bounds_fail() {
     }
 }
 #[test]
-fn char_native_hooks_are_type_checked_and_leaf_selection_declines_them() {
-    let module =
-        module("func identity(c char) char{return c;}func main(){assert_eq(identity('猫'),'猫');}");
-    assert!(
-        yuz::jit::emit::eligible_functions(&module)
-            .unwrap()
-            .is_empty()
+fn char_native_hooks_are_type_checked_and_scalar_functions_are_eligible() {
+    let module = module(
+        "func identity(c char) char{return c;}func next(c char) char{return char(int(c)+1);}func main(){assert_eq(identity('猫'),'猫');assert_eq(next('A'),'B');}",
     );
+    let eligible = yuz::jit::emit::eligible_functions(&module).unwrap();
+    let names: Vec<&str> = eligible
+        .iter()
+        .map(|id| module.functions[*id as usize].name.as_str())
+        .collect();
+    assert_eq!(eligible.len(), 2);
+    assert!(names.contains(&"identity"));
+    assert!(names.contains(&"next"));
+    assert!(
+        !names.contains(&"main"),
+        "main uses assert_eq, which is not a native scalar builtin"
+    );
+    assert_eq!(yuz::jit::emit::emit(&module).unwrap().functions, eligible);
     let encoded = serde_json::to_vec(&module).unwrap();
     let decoded = serde_json::from_slice(&encoded).unwrap();
     yuz::vm::verify::verify(&decoded).unwrap();

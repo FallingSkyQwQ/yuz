@@ -33,6 +33,8 @@ fn shared_api(path: &Path) -> Result<std::sync::Arc<Api>, Diagnostic> {
     Ok(api)
 }
 static TARGET_INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+// Status: 0 success, 2 division by zero, 3 invalid Unicode scalar cast.
+// On nonzero status `out` receives the failing PC.
 type Kernel = unsafe extern "C" fn(*const u64, *mut u64, *mut u64) -> u32;
 fn error(message: impl Into<String>) -> Diagnostic {
     Diagnostic::new(format!("LLVM: {}", message.into()), Span::default())
@@ -258,6 +260,7 @@ fn encode(value: &Value) -> Result<u64, Diagnostic> {
     Ok(match value {
         Value::Unit => 0,
         Value::Bool(v) => u64::from(*v),
+        Value::Char(v) => u64::from(*v as u32),
         Value::Int { value, .. } => *value,
         Value::Float32(v) => u64::from(v.to_bits()),
         Value::Float64(v) => v.to_bits(),
@@ -268,6 +271,12 @@ fn decode(bits: u64, ty: &ValueType) -> Result<Value, Diagnostic> {
     Ok(match ty {
         ValueType::Unit => Value::Unit,
         ValueType::Bool => Value::Bool(bits != 0),
+        ValueType::Char => Value::Char(
+            u32::try_from(bits)
+                .ok()
+                .and_then(char::from_u32)
+                .ok_or_else(|| error("invalid Unicode scalar in native result"))?,
+        ),
         ValueType::Int {
             bits: width,
             signed,
@@ -310,6 +319,7 @@ impl NativeDispatcher for Dispatcher<'_> {
             let valid = match (value, &param.ty) {
                 (Value::Unit, ValueType::Unit)
                 | (Value::Bool(_), ValueType::Bool)
+                | (Value::Char(_), ValueType::Char)
                 | (Value::Float32(_), ValueType::Float { bits: 32 })
                 | (Value::Float64(_), ValueType::Float { bits: 64 }) => true,
                 (
@@ -345,6 +355,10 @@ impl NativeDispatcher for Dispatcher<'_> {
             2 => {
                 let span = f.code.get(out as usize).map(|i| i.span).unwrap_or(f.span);
                 Err(Diagnostic::new("LLVM: division by zero", span))
+            }
+            3 => {
+                let span = f.code.get(out as usize).map(|i| i.span).unwrap_or(f.span);
+                Err(Diagnostic::new("LLVM: invalid Unicode scalar", span))
             }
             _ => Err(error(format!("unexpected kernel status {status}"))),
         }

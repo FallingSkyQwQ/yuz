@@ -1016,3 +1016,282 @@ fn emit_functions_includes_transitive_callees_without_duplicates_or_unselected_k
     let out_of_bounds = emitter::emit_functions(&m, &[99]).unwrap_err();
     assert!(out_of_bounds.message.contains("out of bounds"));
 }
+
+#[test]
+fn char_scalar_abi_constants_comparisons_and_direct_calls_emit_expected_ir() {
+    let char_ty = ValueType::Char;
+    let identity = function(
+        vec![char_ty.clone()],
+        vec![char_ty.clone(), char_ty.clone()],
+        char_ty.clone(),
+        vec![Op::Copy { dst: 1, src: 0 }, Op::Return { src: 1 }],
+    );
+    let constant = function(
+        vec![],
+        vec![char_ty.clone()],
+        char_ty.clone(),
+        vec![
+            Op::Constant {
+                dst: 0,
+                value: Constant::Char('猫'),
+            },
+            Op::Return { src: 0 },
+        ],
+    );
+    let comparisons = function(
+        vec![char_ty.clone(), char_ty.clone()],
+        vec![
+            char_ty.clone(),
+            char_ty.clone(),
+            ValueType::Bool,
+            ValueType::Bool,
+            ValueType::Bool,
+            ValueType::Bool,
+            ValueType::Bool,
+            ValueType::Bool,
+        ],
+        ValueType::Bool,
+        vec![
+            Op::Binary {
+                dst: 2,
+                op: B::Eq,
+                left: 0,
+                right: 1,
+            },
+            Op::Binary {
+                dst: 3,
+                op: B::Ne,
+                left: 0,
+                right: 1,
+            },
+            Op::Binary {
+                dst: 4,
+                op: B::Lt,
+                left: 0,
+                right: 1,
+            },
+            Op::Binary {
+                dst: 5,
+                op: B::Le,
+                left: 0,
+                right: 1,
+            },
+            Op::Binary {
+                dst: 6,
+                op: B::Gt,
+                left: 0,
+                right: 1,
+            },
+            Op::Binary {
+                dst: 7,
+                op: B::Ge,
+                left: 0,
+                right: 1,
+            },
+            Op::Return { src: 7 },
+        ],
+    );
+    let char_callee = function(
+        vec![char_ty.clone()],
+        vec![char_ty.clone(), char_ty.clone()],
+        char_ty.clone(),
+        vec![Op::Copy { dst: 1, src: 0 }, Op::Return { src: 1 }],
+    );
+    let char_caller = function(
+        vec![char_ty.clone()],
+        vec![char_ty.clone(), char_ty.clone()],
+        char_ty.clone(),
+        vec![
+            Op::Call {
+                dst: 1,
+                function: 4,
+                args: vec![0],
+            },
+            Op::Return { src: 1 },
+        ],
+    );
+    let m = module(vec![
+        unit_function(),
+        identity,
+        constant,
+        comparisons,
+        char_callee,
+        char_caller,
+    ]);
+    let eligible = emitter::eligible_functions(&m).unwrap();
+    assert_eq!(eligible, vec![0, 1, 2, 3, 4, 5]);
+    let emission = emitter::emit(&m).unwrap();
+    assert_eq!(emission.functions, eligible);
+
+    let identity_body = kernel(&emission.ir, 1);
+    assert!(identity_body.contains("%r0 = alloca i32"));
+    assert!(identity_body.contains("%r1 = alloca i32"));
+    assert!(identity_body.contains("trunc i64 %v1 to i32"));
+    assert!(identity_body.contains("store i32 %v2, ptr %r0"));
+    assert!(identity_body.contains("zext i32 "));
+    assert!(identity_body.contains(" to i64"));
+    assert!(identity_body.contains("store i64 "));
+    assert!(identity_body.contains("ptr %out, align 8"));
+
+    let constant_body = kernel(&emission.ir, 2);
+    assert!(constant_body.contains("store i32 29483, ptr %r0"));
+    assert!(constant_body.contains("zext i32 "));
+
+    let comparisons_body = kernel(&emission.ir, 3);
+    for predicate in [
+        "icmp eq i32",
+        "icmp ne i32",
+        "icmp ult i32",
+        "icmp ule i32",
+        "icmp ugt i32",
+        "icmp uge i32",
+    ] {
+        assert!(comparisons_body.contains(predicate), "missing {predicate}");
+    }
+    for forbidden in [
+        "icmp slt i32",
+        "icmp sle i32",
+        "icmp sgt i32",
+        "icmp sge i32",
+    ] {
+        assert!(
+            !comparisons_body.contains(forbidden),
+            "unexpected {forbidden}"
+        );
+    }
+
+    let caller_body = kernel(&emission.ir, 5);
+    assert!(caller_body.contains("%call_args_0 = alloca i64, i64 1, align 8"));
+    let call_site = caller_body
+        .split("bb0:")
+        .nth(1)
+        .unwrap()
+        .split("call_failed0:")
+        .next()
+        .unwrap();
+    assert!(call_site.contains("zext i32 "));
+    assert!(call_site.contains(" to i64"));
+    assert!(call_site.contains("store i64 "));
+    assert!(
+        call_site.contains("call i32 @yuz_kernel_4(ptr %call_args_0, ptr %call_out_0, ptr %steps)")
+    );
+    assert!(caller_body.contains("call_failed0:"));
+    assert!(caller_body.contains("call_invalid0:\n  store i64 0, ptr %out, align 8\n  ret i32 3"));
+    assert!(caller_body.contains("call_error0:\n  store i64 0, ptr %out, align 8\n  ret i32 2"));
+    let call_result = caller_body
+        .split("call_ok0:")
+        .nth(1)
+        .unwrap()
+        .split("bb1:")
+        .next()
+        .unwrap();
+    assert!(call_result.contains("load i64, ptr %call_out_0, align 8"));
+    assert!(call_result.contains("trunc i64 "));
+    assert!(call_result.contains(" to i32"));
+    assert!(call_result.contains("store i32 "));
+}
+
+#[test]
+fn char_int_casts_emit_width_conversions_and_validated_unicode_error_paths() {
+    let char_ty = ValueType::Char;
+    let mut functions = vec![unit_function()];
+    // Char -> int for every width and signedness.
+    for bits in [8, 16, 32, 64] {
+        for signed in [true, false] {
+            functions.push(conversion(char_ty.clone(), int(bits, signed)));
+        }
+    }
+    let first_to_char = functions.len();
+    // Int -> char for every source width and signedness.
+    for bits in [8, 16, 32, 64] {
+        for signed in [true, false] {
+            functions.push(conversion(int(bits, signed), char_ty.clone()));
+        }
+    }
+    let m = module(functions);
+    let eligible = emitter::eligible_functions(&m).unwrap();
+    assert_eq!(eligible.len(), m.functions.len());
+    let emission = emitter::emit(&m).unwrap();
+    assert_eq!(emission.functions, eligible);
+
+    let mut id = 1;
+    for bits in [8, 16, 32, 64] {
+        for signed in [true, false] {
+            let body = kernel(&emission.ir, id);
+            assert!(
+                body.contains("store i32 %v2, ptr %r0"),
+                "char parameter decode {bits}/{signed}"
+            );
+            match bits {
+                32 => {
+                    assert!(
+                        body.contains("store i32 %v3, ptr %r1"),
+                        "direct i32 char cast {bits}/{signed}"
+                    );
+                }
+                64 => {
+                    assert!(
+                        body.contains("%v4 = zext i32 %v3 to i64"),
+                        "zext i64 char cast {bits}/{signed}"
+                    );
+                    assert!(
+                        body.contains("store i64 %v4, ptr %r1"),
+                        "store i64 char cast {bits}/{signed}"
+                    );
+                }
+                _ => {
+                    assert!(
+                        body.contains(&format!("%v4 = trunc i32 %v3 to i{bits}")),
+                        "trunc char cast {bits}/{signed}"
+                    );
+                    assert!(body.contains(&format!("store i{bits} %v4, ptr %r1")));
+                }
+            }
+            id += 1;
+        }
+    }
+    assert_eq!(id, first_to_char);
+    for bits in [8, 16, 32, 64] {
+        for signed in [true, false] {
+            let body = kernel(&emission.ir, id);
+            if signed {
+                assert!(
+                    body.contains(&format!("icmp slt i{bits} ")),
+                    "negative signed validation {bits}/{signed}"
+                );
+            } else {
+                assert!(
+                    !body.contains("icmp slt "),
+                    "unsigned source skips sign validation {bits}/{signed}"
+                );
+            }
+            assert!(body.contains("icmp ugt i64 "));
+            assert!(body.contains(", 1114111"));
+            assert!(body.contains("icmp uge i64 "));
+            assert!(body.contains(", 55296"));
+            assert!(body.contains("icmp ule i64 "));
+            assert!(body.contains(", 57343"));
+            assert!(body.contains("and i1 "));
+            assert!(body.contains("or i1 "));
+            assert!(body.contains("br i1 "));
+            assert!(body.contains("label %cast_error0, label %cast_ok0"));
+            assert!(body.contains(
+                "cast_error0:\n  store i64 0, ptr %out, align 8\n  ret i32 3\ncast_ok0:"
+            ));
+            let ok = body
+                .split("cast_ok0:")
+                .nth(1)
+                .unwrap()
+                .split("bb1:")
+                .next()
+                .unwrap();
+            assert!(ok.contains("trunc i64 "), "candidate trunc {bits}/{signed}");
+            assert!(ok.contains(" to i32"), "candidate i32 {bits}/{signed}");
+            assert!(
+                ok.contains("store i32 "),
+                "destination store {bits}/{signed}"
+            );
+            id += 1;
+        }
+    }
+}

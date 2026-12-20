@@ -50,6 +50,7 @@ fn scalar(ty: &ValueType) -> bool {
         ty,
         ValueType::Unit
             | ValueType::Bool
+            | ValueType::Char
             | ValueType::Int {
                 bits: 8 | 16 | 32 | 64,
                 ..
@@ -98,6 +99,7 @@ fn ty(ty: &ValueType) -> String {
     match ty {
         ValueType::Unit => "i8".into(),
         ValueType::Bool => "i1".into(),
+        ValueType::Char => "i32".into(),
         ValueType::Int { bits, .. } => format!("i{bits}"),
         ValueType::Float { bits: 32 } => "float".into(),
         ValueType::Float { bits: 64 } => "double".into(),
@@ -111,8 +113,10 @@ fn ty(ty: &ValueType) -> String {
 /// is also an eligible scalar function and the call graph is acyclic. Calls to
 /// non-scalar/unsupported targets and direct/indirect recursion decline the
 /// whole calling chain, keeping VM call-depth/stack safety intact.
-/// Kernel ABI: u64 argument/value bit slots, accumulated saturating u64 steps,
-/// i32 status (0 success, 2 division by zero). On error out contains the PC.
+/// Kernel ABI: char values use i32 Unicode scalar code points in u64 bit
+/// slots; u64 arguments carry accumulated saturating steps; i32 status is
+/// 0 success, 2 division by zero or 3 invalid Unicode scalar cast. On error
+/// out contains the failing PC.
 pub fn eligible_functions(module: &Module) -> Result<Vec<FunctionId>, Diagnostic> {
     verify::verify(module)?;
     let count = module.functions.len();
@@ -243,6 +247,8 @@ fn render(module: &Module, functions: Vec<FunctionId>) -> Result<Emission, Diagn
 }
 
 struct Kernel<'a> {
+    // Each kernel maps char registers to i32 code points and exposes the u64
+    // slot ABI documented on eligible_functions, including status 3.
     f: &'a Function,
     text: &'a mut Text,
     intrinsics: &'a mut BTreeSet<String>,
@@ -344,6 +350,7 @@ impl Kernel<'_> {
                 let value = match (value, &self.f.registers[*dst as usize]) {
                     (Constant::Unit, _) => "0".into(),
                     (Constant::Bool(v), _) => v.to_string(),
+                    (Constant::Char(v), ValueType::Char) => (*v as u32).to_string(),
                     (Constant::Int(v), ValueType::Int { bits, .. }) => {
                         let mask = if *bits == 64 {
                             u64::MAX
@@ -395,7 +402,7 @@ impl Kernel<'_> {
                 let value = self.load(*src)?;
                 let source = self.f.registers[*src as usize].clone();
                 let target = self.f.registers[*dst as usize].clone();
-                let value = self.cast(&source, &target, &value)?;
+                let value = self.cast(pc, &source, &target, &value)?;
                 self.store(*dst, &value)?;
             }
             Op::Jump { target } => return self.text.line(format_args!("  br label %bb{target}")),
@@ -429,8 +436,15 @@ impl Kernel<'_> {
                 ))?;
                 let failed = self.value(format_args!("icmp ne i32 {status}, 0"))?;
                 self.text.line(format_args!(
-                    "  br i1 {failed}, label %call_error{pc}, label %call_ok{pc}"
+                    "  br i1 {failed}, label %call_failed{pc}, label %call_ok{pc}"
                 ))?;
+                self.text.line(format_args!("call_failed{pc}:"))?;
+                let invalid = self.value(format_args!("icmp eq i32 {status}, 3"))?;
+                self.text.line(format_args!(
+                    "  br i1 {invalid}, label %call_invalid{pc}, label %call_error{pc}"
+                ))?;
+                self.text.line(format_args!("call_invalid{pc}:"))?;
+                self.status(pc, 3)?;
                 self.text.line(format_args!("call_error{pc}:"))?;
                 self.status(pc, 2)?;
                 self.text.line(format_args!("call_ok{pc}:"))?;
@@ -453,7 +467,7 @@ impl Kernel<'_> {
                 let value = match builtin {
                     Builtin::Abs => self.abs(&source, &value)?,
                     Builtin::Sqrt => {
-                        let value = self.cast(&source, &ValueType::float(), &value)?;
+                        let value = self.cast(pc, &source, &ValueType::float(), &value)?;
                         self.intrinsics
                             .insert("declare double @llvm.sqrt.f64(double)".into());
                         self.value(format_args!("call double @llvm.sqrt.f64(double {value})"))?
@@ -470,6 +484,7 @@ impl Kernel<'_> {
         match source {
             ValueType::Unit => Ok("0".into()),
             ValueType::Bool => self.value(format_args!("zext i1 {value} to i64")),
+            ValueType::Char => self.value(format_args!("zext i32 {value} to i64")),
             ValueType::Int { bits: 64, .. } => Ok(value.into()),
             ValueType::Int { bits, .. } => self.value(format_args!("zext i{bits} {value} to i64")),
             ValueType::Float { bits: 32 } => {
@@ -486,6 +501,7 @@ impl Kernel<'_> {
         match target {
             ValueType::Unit => Ok("0".into()),
             ValueType::Bool => self.value(format_args!("trunc i64 {raw} to i1")),
+            ValueType::Char => self.value(format_args!("trunc i64 {raw} to i32")),
             ValueType::Int { bits: 64, .. } => Ok(raw.into()),
             ValueType::Int { bits, .. } => self.value(format_args!("trunc i64 {raw} to i{bits}")),
             ValueType::Float { bits: 32 } => {
@@ -500,6 +516,7 @@ impl Kernel<'_> {
     }
     fn cast(
         &mut self,
+        pc: usize,
         source: &ValueType,
         target: &ValueType,
         value: &str,
@@ -509,6 +526,43 @@ impl Kernel<'_> {
         }
         let (s, t) = (ty(source), ty(target));
         match (source, target) {
+            (ValueType::Char, ValueType::Int { bits, .. }) => match *bits {
+                32 => Ok(value.into()),
+                64 => self.value(format_args!("zext i32 {value} to i64")),
+                bits => self.value(format_args!("trunc i32 {value} to i{bits}")),
+            },
+            (ValueType::Int { bits, signed }, ValueType::Char) => {
+                // Match VM semantics: reject negative signed values, code
+                // points above U+10FFFF, and the surrogate range. Validation
+                // uses i64 so every source width/signedness shares one branch.
+                let mut invalid = if *signed {
+                    Some(self.value(format_args!("icmp slt {s} {value}, 0"))?)
+                } else {
+                    None
+                };
+                let wide = if *bits == 64 {
+                    value.to_string()
+                } else {
+                    self.value(format_args!("zext {s} {value} to i64"))?
+                };
+                let large = self.value(format_args!("icmp ugt i64 {wide}, 1114111"))?;
+                let low = self.value(format_args!("icmp uge i64 {wide}, 55296"))?;
+                let high = self.value(format_args!("icmp ule i64 {wide}, 57343"))?;
+                let surrogate = self.value(format_args!("and i1 {low}, {high}"))?;
+                let out_of_range = if let Some(negative) = invalid.take() {
+                    self.value(format_args!("or i1 {negative}, {large}"))?
+                } else {
+                    large
+                };
+                let rejected = self.value(format_args!("or i1 {out_of_range}, {surrogate}"))?;
+                self.text.line(format_args!(
+                    "  br i1 {rejected}, label %cast_error{pc}, label %cast_ok{pc}"
+                ))?;
+                self.text.line(format_args!("cast_error{pc}:"))?;
+                self.status(pc, 3)?;
+                self.text.line(format_args!("cast_ok{pc}:"))?;
+                self.value(format_args!("trunc i64 {wide} to i32"))
+            }
             (ValueType::Int { bits: from, signed }, ValueType::Int { bits: to, .. }) => {
                 if from == to {
                     return Ok(value.into());
