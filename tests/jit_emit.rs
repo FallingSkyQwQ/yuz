@@ -2101,3 +2101,185 @@ fn direct_calls_propagate_assert_and_assert_eq_statuses_without_remapping() {
     assert!(!caller_assert_eq_body.contains("ret i32 3"));
     assert!(!caller_assert_eq_body.contains("ret i32 5"));
 }
+
+#[test]
+fn trap_instructions_are_eligible_and_emit_terminal_status_without_message_or_external_calls() {
+    let trap_only = function(
+        vec![],
+        vec![ValueType::Unit],
+        ValueType::Unit,
+        vec![Op::Trap {
+            message: "hidden trap message".into(),
+        }],
+    );
+    let trap_after_instruction = function(
+        vec![ValueType::Unit],
+        vec![ValueType::Unit],
+        ValueType::Unit,
+        vec![
+            Op::Drop { src: 0 },
+            Op::Trap {
+                message: "second hidden message".into(),
+            },
+        ],
+    );
+    let m = module(vec![unit_function(), trap_only, trap_after_instruction]);
+    let eligible = emitter::eligible_functions(&m).unwrap();
+    assert_eq!(eligible, vec![0, 1, 2]);
+    let emission = emitter::emit(&m).unwrap();
+    assert_eq!(emission.functions, eligible);
+
+    let trap_only_body = kernel(&emission.ir, 1);
+    assert!(trap_only_body.contains("store i64 0, ptr %out, align 8\n  ret i32 6"));
+    assert_eq!(trap_only_body.matches("ret i32 ").count(), 1);
+    assert!(
+        !trap_only_body.contains("call ")
+            && !trap_only_body.contains("@")
+            && !trap_only_body.contains("declare ")
+    );
+    let trap_later_body = kernel(&emission.ir, 2);
+    assert!(trap_later_body.contains("store i64 1, ptr %out, align 8\n  ret i32 6"));
+    assert!(!trap_later_body.contains("call "));
+    for message in ["hidden trap message", "second hidden message"] {
+        assert!(!emission.ir.contains(message));
+    }
+    assert!(!emission.ir.contains("declare "));
+}
+
+#[test]
+fn trap_callers_stay_vm_ineligible_while_trap_targets_may_call_plain_scalars() {
+    let i64ty = int(64, true);
+    let unit = ValueType::Unit;
+    let trap_leaf = function(
+        vec![],
+        vec![i64ty.clone()],
+        i64ty.clone(),
+        vec![Op::Trap {
+            message: "leaf trap message".into(),
+        }],
+    );
+    let calls_trap = function(
+        vec![],
+        vec![i64ty.clone()],
+        i64ty.clone(),
+        vec![
+            Op::Call {
+                dst: 0,
+                function: 1,
+                args: vec![],
+            },
+            Op::Return { src: 0 },
+        ],
+    );
+    let calls_calls_trap = function(
+        vec![],
+        vec![i64ty.clone()],
+        i64ty.clone(),
+        vec![
+            Op::Call {
+                dst: 0,
+                function: 2,
+                args: vec![],
+            },
+            Op::Return { src: 0 },
+        ],
+    );
+    let trap_inner = function(
+        vec![],
+        vec![unit.clone()],
+        unit.clone(),
+        vec![Op::Trap {
+            message: "inner trap message".into(),
+        }],
+    );
+    let trap_outer_calls_trap = function(
+        vec![],
+        vec![unit.clone()],
+        unit.clone(),
+        vec![
+            Op::Call {
+                dst: 0,
+                function: 4,
+                args: vec![],
+            },
+            Op::Trap {
+                message: "outer trap message".into(),
+            },
+        ],
+    );
+    let plain_leaf = function(
+        vec![],
+        vec![i64ty.clone()],
+        i64ty.clone(),
+        vec![
+            Op::Constant {
+                dst: 0,
+                value: Constant::Int(7),
+            },
+            Op::Return { src: 0 },
+        ],
+    );
+    let trap_calls_plain = function(
+        vec![],
+        vec![i64ty.clone()],
+        i64ty.clone(),
+        vec![
+            Op::Call {
+                dst: 0,
+                function: 6,
+                args: vec![],
+            },
+            Op::Trap {
+                message: "after plain message".into(),
+            },
+        ],
+    );
+    let calls_trap_calls_plain = function(
+        vec![],
+        vec![i64ty.clone()],
+        i64ty.clone(),
+        vec![
+            Op::Call {
+                dst: 0,
+                function: 7,
+                args: vec![],
+            },
+            Op::Return { src: 0 },
+        ],
+    );
+    let m = module(vec![
+        unit_function(),
+        trap_leaf,
+        calls_trap,
+        calls_calls_trap,
+        trap_inner,
+        trap_outer_calls_trap,
+        plain_leaf,
+        trap_calls_plain,
+        calls_trap_calls_plain,
+    ]);
+    let eligible = emitter::eligible_functions(&m).unwrap();
+    assert_eq!(eligible, vec![0, 1, 4, 6, 7]);
+    let emission = emitter::emit(&m).unwrap();
+    assert_eq!(emission.functions, eligible);
+    for ineligible in [2, 3, 5, 8] {
+        assert!(
+            !emission.ir.contains(&format!("@yuz_kernel_{ineligible}(")),
+            "caller of a trap-containing function {ineligible} must stay VM-side"
+        );
+    }
+    let trap_calls_plain_body = kernel(&emission.ir, 7);
+    assert!(
+        trap_calls_plain_body
+            .contains("call i32 @yuz_kernel_6(ptr %call_args_0, ptr %call_out_0, ptr %steps)")
+    );
+    assert!(trap_calls_plain_body.contains("store i64 1, ptr %out, align 8\n  ret i32 6"));
+    for message in [
+        "leaf trap message",
+        "inner trap message",
+        "outer trap message",
+        "after plain message",
+    ] {
+        assert!(!emission.ir.contains(message));
+    }
+}

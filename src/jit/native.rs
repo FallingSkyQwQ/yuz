@@ -2,7 +2,7 @@ use super::emit;
 use crate::ast::{Diagnostic, Span};
 use crate::vm::{
     execute::{self, Execution, NativeDispatcher, Options, Value},
-    ir::{FunctionId, Module, ValueType},
+    ir::{FunctionId, Module, Op, ValueType},
 };
 use libloading::Library;
 use std::{
@@ -34,8 +34,9 @@ fn shared_api(path: &Path) -> Result<std::sync::Arc<Api>, Diagnostic> {
 }
 static TARGET_INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
 // Status: 0 success, 2 division by zero, 3 invalid Unicode scalar cast,
-// 4 assertion failed, 5 assert_eq failed. On nonzero status `out` receives the
-// failing PC.
+// 4 assertion failed, 5 assert_eq failed, 6 terminal trap diagnostic whose
+// message is read from the trap instruction at the reported PC. On nonzero
+// status `out` receives the failing PC.
 type Kernel = unsafe extern "C" fn(*const u64, *mut u64, *mut u64) -> u32;
 fn error(message: impl Into<String>) -> Diagnostic {
     Diagnostic::new(format!("LLVM: {}", message.into()), Span::default())
@@ -368,6 +369,19 @@ impl NativeDispatcher for Dispatcher<'_> {
             5 => {
                 let span = f.code.get(out as usize).map(|i| i.span).unwrap_or(f.span);
                 Err(Diagnostic::new("LLVM: assert_eq failed", span))
+            }
+            6 => {
+                let Some(instruction) = f.code.get(out as usize) else {
+                    return Err(error(format!(
+                        "invalid trap status location {out}: PC out of range"
+                    )));
+                };
+                let Op::Trap { message } = &instruction.op else {
+                    return Err(error(format!(
+                        "invalid trap status location {out}: instruction is not a trap"
+                    )));
+                };
+                Err(Diagnostic::new(message.clone(), instruction.span))
             }
             _ => Err(error(format!("unexpected kernel status {status}"))),
         }

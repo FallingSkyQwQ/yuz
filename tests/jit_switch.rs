@@ -2,7 +2,11 @@
 
 use yuz::{
     jit::{emit, native},
-    vm::{execute, ir::Module, lower},
+    vm::{
+        execute::{self, NativeDispatcher, Value},
+        ir::{Module, Op},
+        lower,
+    },
 };
 
 fn module(source: &str) -> Module {
@@ -52,22 +56,73 @@ fn partial_switch_traps_stay_terminal_without_native_replay() {
         "func leaf() int{return 1;}func partial(value int) int{switch value{case 1:return 11;}return 0;}func main(){assert_eq(leaf(),1);assert_eq(partial(1),11);}",
     );
     let eligible = emit::eligible_functions(&m).unwrap();
-    assert_eq!(eligible.len(), 1);
-    assert_eq!(m.functions[eligible[0] as usize].name, "leaf");
+    let names: Vec<_> = eligible
+        .iter()
+        .map(|id| m.functions[*id as usize].name.as_str())
+        .collect();
+    assert_eq!(eligible.len(), 2);
+    assert!(names.contains(&"leaf"));
+    assert!(names.contains(&"partial"));
+    assert!(
+        !names.contains(&"main"),
+        "a caller of a trap-containing function stays VM-ineligible"
+    );
     let expected = execute::execute(&m).unwrap();
     let report = native::execute_report(&m, &Default::default()).unwrap();
     assert_eq!(report.execution, expected);
-    assert_eq!(report.compiled_functions, 1);
-    assert_eq!(report.native_calls, 1);
+    assert_eq!(report.compiled_functions, 2);
+    assert_eq!(
+        report.native_calls, 2,
+        "VM main dispatches leaf and partial as two native calls"
+    );
     let m = module(
         "func leaf() int{return 1;}func partial(value int) int{switch value{case 1:return 11;}return 0;}func main(){leaf();partial(2);}",
     );
+    let partial = m.functions.iter().find(|f| f.name == "partial").unwrap();
+    let trap_span = partial
+        .code
+        .iter()
+        .find_map(|instruction| match &instruction.op {
+            Op::Trap { .. } => Some(instruction.span),
+            _ => None,
+        })
+        .unwrap();
+    let vm = execute::execute(&m).unwrap_err();
+    assert_eq!(vm.message, "non-exhaustive match: no arm matched");
+    assert_eq!(vm.span, trap_span);
     let error = native::execute_report(&m, &Default::default())
         .err()
         .unwrap();
-    assert!(
-        error
-            .message
-            .contains("non-exhaustive match: no arm matched")
+    assert_eq!(error.message, "non-exhaustive match: no arm matched");
+    assert_eq!(error.span, trap_span);
+    let mut dispatcher = native::Dispatcher::new(&m, &native::library_path().unwrap()).unwrap();
+    let through_vm =
+        execute::execute_with_native(&m, &Default::default(), &mut dispatcher).unwrap_err();
+    assert_eq!(through_vm.message, "non-exhaustive match: no arm matched");
+    assert_eq!(through_vm.span, trap_span);
+    assert_eq!(
+        dispatcher.native_calls, 2,
+        "leaf and the terminal partial trap run natively without VM replay"
     );
+    let mut direct = native::Dispatcher::new(&m, &native::library_path().unwrap()).unwrap();
+    let mut steps = 0;
+    let direct_error = direct
+        .call(
+            &m,
+            m.functions
+                .iter()
+                .position(|f| f.name == "partial")
+                .unwrap() as u32,
+            &[Value::Int {
+                value: 2,
+                bits: 64,
+                signed: true,
+            }],
+            &mut steps,
+        )
+        .unwrap_err();
+    assert_eq!(direct_error.message, "non-exhaustive match: no arm matched");
+    assert_eq!(direct_error.span, trap_span);
+    assert_eq!(direct.native_calls, 1);
+    assert!(steps > 0);
 }

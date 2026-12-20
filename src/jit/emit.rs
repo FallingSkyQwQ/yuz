@@ -2,7 +2,10 @@
 //! Eligible scalar functions may make direct native calls to other eligible
 //! scalar functions in an acyclic call graph. Native scalar builtins are Abs,
 //! Sqrt, Min, Max, IsFinite, IsNaN, Assert, AssertEq and the rounding family
-//! Floor, Ceil, Round and Trunc; none require external libm symbols. Print,
+//! Floor, Ceil, Round and Trunc; none require external libm symbols. Trap
+//! emits terminal status 6 without embedding its message in IR: the caller
+//! reads the diagnostic from the trap instruction at the reported PC, so
+//! direct native calls to trap-containing functions are declined. Print,
 //! Println, heap, managed, unsupported and effectful operations stay
 //! VM-executed. No execution, loader, dispatcher fallback, target selection or
 //! LLVM binding.
@@ -91,6 +94,7 @@ fn scalar_candidate(f: &Function) -> bool {
                     | Op::Branch { .. }
                     | Op::Call { .. }
                     | Op::Return { .. }
+                    | Op::Trap { .. }
                     | Op::Builtin {
                         builtin: Builtin::Abs
                             | Builtin::Sqrt
@@ -130,14 +134,33 @@ fn ty(ty: &ValueType) -> String {
 /// native scalar builtins are Abs, Sqrt, Min, Max, IsFinite, IsNaN, Assert,
 /// AssertEq, Floor, Ceil, Round and Trunc; other builtins (including
 /// Print/Println, transcendental and string operations) stay VM-executed.
+/// Trap instructions are emitted as terminal status 6. A function that
+/// directly calls a trap-containing function is declined so the dispatcher can
+/// map status 6 back to the trap instruction's own PC and message; that also
+/// declines every transitive caller of a trap-containing function. A
+/// trap-containing function that calls another trap-containing function is
+/// declined conservatively as well. Trap-containing functions that call no
+/// trap-containing function remain eligible as dispatcher-called targets, and
+/// they may still directly call ordinary eligible scalar helpers.
 /// Kernel ABI: char values use i32 Unicode scalar code points in u64 bit
 /// slots; u64 arguments carry accumulated saturating steps; i32 status is
 /// 0 success, 2 division by zero, 3 invalid Unicode scalar cast, 4 assertion
-/// failed or 5 assert_eq failed. On error out contains the failing PC.
+/// failed, 5 assert_eq failed or 6 terminal trap diagnostic whose message is
+/// read from the trap instruction at the reported PC. On error out contains
+/// the failing PC.
 pub fn eligible_functions(module: &Module) -> Result<Vec<FunctionId>, Diagnostic> {
     verify::verify(module)?;
     let count = module.functions.len();
     let base: Vec<bool> = module.functions.iter().map(scalar_candidate).collect();
+    let trap: Vec<bool> = module
+        .functions
+        .iter()
+        .map(|f| {
+            f.code
+                .iter()
+                .any(|instruction| matches!(instruction.op, Op::Trap { .. }))
+        })
+        .collect();
     let dependencies: Vec<Vec<FunctionId>> = module
         .functions
         .iter()
@@ -176,6 +199,17 @@ pub fn eligible_functions(module: &Module) -> Result<Vec<FunctionId>, Diagnostic
                 if dependency < count {
                     state[dependency] = 3;
                 }
+                for (node, _) in stack.drain(..) {
+                    state[node] = 3;
+                }
+                break;
+            }
+            if trap[dependency] {
+                // A direct native call into a trap-containing kernel would
+                // report status 6 at this caller's call PC, hiding the callee
+                // trap PC. Decline the caller chain (and any trap-containing
+                // caller too); the callee itself may still become eligible as
+                // a dispatcher-called target.
                 for (node, _) in stack.drain(..) {
                     state[node] = 3;
                 }
@@ -475,6 +509,7 @@ impl Kernel<'_> {
                     .line(format_args!("  store i64 {raw}, ptr %out, align 8"))?;
                 return self.text.line(format_args!("  ret i32 0"));
             }
+            Op::Trap { .. } => return self.status(pc, 6),
             Op::Builtin { dst, builtin, args } => {
                 if *builtin == Builtin::Assert {
                     debug_assert_eq!(self.f.registers[*dst as usize], ValueType::Unit);
