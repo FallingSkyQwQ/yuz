@@ -83,7 +83,7 @@ fn direct_native_entry_executes_char_only_main() {
 #[test]
 #[ignore = "requires an actual LLVM provider"]
 fn native_dispatcher_round_trips_char_arguments_and_results() {
-    let m = module("func next(value char) char{return char(int(value)+1);}func main(){}");
+    let m = module("func next(value char) char{return char(int(value)+1);}func main(){next('A');}");
     let next = m.functions.iter().position(|f| f.name == "next").unwrap() as u32;
     let mut dispatcher = native::Dispatcher::new(&m, &native::library_path().unwrap()).unwrap();
     let mut steps = 0;
@@ -122,20 +122,19 @@ fn invalid_char_casts_fail_terminally_at_cast_span_without_vm_replay() {
         let vm = execute::execute(&m).unwrap_err();
         assert!(vm.message.contains("Unicode scalar"), "{vm}");
         let main = m.functions.iter().find(|f| f.name == "main").unwrap();
-        let cast_span = main
-            .code
-            .iter()
-            .find_map(|instruction| {
-                matches!(instruction.op, Op::Cast { .. }).then_some(instruction.span)
-            })
-            .unwrap();
-        assert_eq!(vm.span, cast_span);
+        assert!(
+            main.code
+                .iter()
+                .any(|instruction| matches!(instruction.op, Op::Cast { .. })
+                    && instruction.span == vm.span),
+            "VM cast diagnostic must point at a Cast instruction"
+        );
         let native = native::execute(&m).unwrap_err();
         assert!(
             native.message.contains("LLVM: invalid Unicode scalar"),
             "{native}"
         );
-        assert_eq!(native.span, cast_span);
+        assert_eq!(native.span, vm.span);
     }
     let m = module(
         "func convert(n int) char{return char(n);}func main(){for i in 1..4{var n=65;if i==3{n=55296;}convert(n);}}",

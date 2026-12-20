@@ -199,10 +199,12 @@ fn native_rounding_builtins_match_vm_for_float64_cases() {
         f64::NAN,
         f64::from_bits(0x7ff8_0000_0000_1234),
     ];
-    for (builtin, name) in names
-        .into_iter()
-        .zip(["floor64", "ceil64", "round64", "trunc64"])
-    {
+    for (builtin, name) in [
+        ("floor", "floor64"),
+        ("ceil", "ceil64"),
+        ("round", "round64"),
+        ("trunc", "trunc64"),
+    ] {
         for value in values {
             check_call(&mut dispatcher, &m, builtin, name, &Value::Float64(value));
         }
