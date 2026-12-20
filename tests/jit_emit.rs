@@ -584,9 +584,12 @@ fn eligibility_never_emits_heap_calls_or_effects_and_limits_text_after_verifying
     }
     let mut m = module(functions);
     let emission = emitter::emit(&m).unwrap();
-    assert_eq!(emission.functions, vec![0]);
-    assert_eq!(emission.ir.matches("define i32").count(), 1);
-    assert!(!emission.ir.contains("heap") && !emission.ir.contains("call "));
+    // Functions 1 and 6 only call the eligible scalar unit function; the
+    // heap/effect/builtin-assert/array/float-rem functions all stay VM-side.
+    assert_eq!(emission.functions, vec![0, 1, 6]);
+    assert_eq!(emission.ir.matches("define i32").count(), 3);
+    assert!(!emission.ir.contains("heap") && !emission.ir.contains("untrusted"));
+    assert_eq!(emission.ir.matches("call i32 @yuz_kernel_0(").count(), 2);
     assert!(
         !emission.ir.contains("frem ") && !emission.ir.contains("fmod"),
         "float remainder functions must be left for dispatcher VM fallback"
@@ -637,4 +640,379 @@ fn eligibility_never_emits_heap_calls_or_effects_and_limits_text_after_verifying
         ),
     };
     assert!(diagnostic.message.contains("32 MiB"));
+}
+
+#[test]
+fn nonrecursive_scalar_call_chains_are_eligible_and_emit_direct_kernel_calls() {
+    let i64ty = int(64, true);
+    let entry = unit_function();
+    let leaf = function(
+        vec![i64ty.clone(), i64ty.clone()],
+        vec![i64ty.clone(), i64ty.clone(), i64ty.clone()],
+        i64ty.clone(),
+        vec![
+            Op::Binary {
+                dst: 2,
+                op: B::Add,
+                left: 0,
+                right: 1,
+            },
+            Op::Return { src: 2 },
+        ],
+    );
+    let middle = function(
+        vec![i64ty.clone()],
+        vec![i64ty.clone(), i64ty.clone(), i64ty.clone()],
+        i64ty.clone(),
+        vec![
+            Op::Constant {
+                dst: 1,
+                value: Constant::Int(1),
+            },
+            Op::Call {
+                dst: 2,
+                function: 1,
+                args: vec![0, 1],
+            },
+            Op::Return { src: 2 },
+        ],
+    );
+    let top = function(
+        vec![i64ty.clone()],
+        vec![i64ty.clone(), i64ty.clone()],
+        i64ty.clone(),
+        vec![
+            Op::Call {
+                dst: 1,
+                function: 2,
+                args: vec![0],
+            },
+            Op::Return { src: 1 },
+        ],
+    );
+    let emission = emitter::emit(&module(vec![entry, leaf, middle, top])).unwrap();
+    assert_eq!(emission.functions, vec![0, 1, 2, 3]);
+    let leaf_body = kernel(&emission.ir, 1);
+    assert!(!leaf_body.contains("call i32 @yuz_kernel_"));
+    let middle_body = kernel(&emission.ir, 2);
+    assert!(middle_body.contains("%call_args_1 = alloca i64, i64 2, align 8"));
+    assert!(middle_body.contains("%call_out_1 = alloca i64, align 8"));
+    assert!(
+        middle_body.find("%call_out_1 = alloca").unwrap()
+            < middle_body.find("br label %bb0").unwrap(),
+        "per-callsite buffers are allocated in the entry prologue"
+    );
+    assert!(
+        middle_body
+            .contains("call i32 @yuz_kernel_1(ptr %call_args_1, ptr %call_out_1, ptr %steps)")
+    );
+    assert!(middle_body.contains("call_error1:\n  store i64 1, ptr %out, align 8\n  ret i32 2"));
+    assert!(middle_body.contains("call_ok1:"));
+    let top_body = kernel(&emission.ir, 3);
+    assert!(top_body.contains("%call_args_0 = alloca i64, i64 1, align 8"));
+    assert!(
+        top_body.contains("call i32 @yuz_kernel_2(ptr %call_args_0, ptr %call_out_0, ptr %steps)")
+    );
+}
+
+#[test]
+fn scalar_call_abi_preserves_narrow_int_bool_float_and_unit_bits() {
+    let bool_ty = ValueType::Bool;
+    let i8ty = int(8, true);
+    let i16ty = int(16, false);
+    let i32ty = int(32, true);
+    let i64ty = int(64, true);
+    let f32ty = ValueType::Float { bits: 32 };
+    let f64ty = ValueType::float();
+    let unit = ValueType::Unit;
+    let params = vec![
+        bool_ty,
+        i8ty,
+        i16ty,
+        i32ty,
+        i64ty.clone(),
+        f32ty,
+        f64ty.clone(),
+        unit,
+    ];
+    let entry = unit_function();
+    let mut callee_regs = params.clone();
+    callee_regs.push(f64ty.clone());
+    let callee = function(
+        params.clone(),
+        callee_regs.clone(),
+        f64ty.clone(),
+        vec![Op::Copy { dst: 8, src: 6 }, Op::Return { src: 8 }],
+    );
+    let caller = function(
+        params.clone(),
+        callee_regs,
+        f64ty.clone(),
+        vec![
+            Op::Call {
+                dst: 8,
+                function: 1,
+                args: vec![0, 1, 2, 3, 4, 5, 6, 7],
+            },
+            Op::Return { src: 8 },
+        ],
+    );
+    let unit_callee = function(
+        vec![i64ty.clone()],
+        vec![i64ty.clone(), ValueType::Unit],
+        ValueType::Unit,
+        vec![
+            Op::Constant {
+                dst: 1,
+                value: Constant::Unit,
+            },
+            Op::Return { src: 1 },
+        ],
+    );
+    let unit_caller = function(
+        vec![i64ty],
+        vec![int(64, true), ValueType::Unit],
+        ValueType::Unit,
+        vec![
+            Op::Call {
+                dst: 1,
+                function: 3,
+                args: vec![0],
+            },
+            Op::Return { src: 1 },
+        ],
+    );
+    let emission = emitter::emit(&module(vec![
+        entry,
+        callee,
+        caller,
+        unit_callee,
+        unit_caller,
+    ]))
+    .unwrap();
+    assert_eq!(emission.functions, vec![0, 1, 2, 3, 4]);
+    let body = kernel(&emission.ir, 2);
+    assert!(body.contains("call i32 @yuz_kernel_1(ptr %call_args_0, ptr %call_out_0, ptr %steps)"));
+    let call_site = body
+        .split("bb0:")
+        .nth(1)
+        .unwrap()
+        .split("call_error0:")
+        .next()
+        .unwrap();
+    for encoded in [
+        "zext i1 ",
+        "zext i8 ",
+        "zext i16 ",
+        "zext i32 ",
+        "bitcast float",
+        "bitcast double",
+        "load i64, ptr %r4",
+        "to i64",
+        "store i64 0, ptr",
+    ] {
+        assert!(call_site.contains(encoded), "missing {encoded}");
+    }
+    assert!(
+        call_site.matches("store i64").count() >= 8,
+        "all eight arguments use the u64 slot ABI"
+    );
+    let result = body
+        .split("call_ok0:")
+        .nth(1)
+        .unwrap()
+        .split("bb1:")
+        .next()
+        .unwrap();
+    assert!(result.contains("load i64, ptr %call_out_0, align 8"));
+    assert!(result.contains("bitcast i64") && result.contains(" to double"));
+    assert!(result.contains("store double ") && result.contains("ptr %r8"));
+    let unit_caller_body = kernel(&emission.ir, 4);
+    assert!(
+        unit_caller_body
+            .contains("call i32 @yuz_kernel_3(ptr %call_args_0, ptr %call_out_0, ptr %steps)")
+    );
+    let unit_result = unit_caller_body
+        .split("call_ok0:")
+        .nth(1)
+        .unwrap()
+        .split("bb1:")
+        .next()
+        .unwrap();
+    assert!(unit_result.contains("store i8 0, ptr %r1"));
+    assert!(!unit_result.contains("bitcast") && !unit_result.contains("trunc"));
+}
+
+#[test]
+fn recursive_and_mutual_scalar_call_graphs_stay_vm_ineligible() {
+    let i64ty = int(64, true);
+    let recursive = |callee: FunctionId| {
+        function(
+            vec![i64ty.clone()],
+            vec![i64ty.clone(), i64ty.clone()],
+            i64ty.clone(),
+            vec![
+                Op::Call {
+                    dst: 1,
+                    function: callee,
+                    args: vec![0],
+                },
+                Op::Return { src: 1 },
+            ],
+        )
+    };
+    let leaf = function(
+        vec![],
+        vec![i64ty.clone()],
+        i64ty.clone(),
+        vec![
+            Op::Constant {
+                dst: 0,
+                value: Constant::Int(1),
+            },
+            Op::Return { src: 0 },
+        ],
+    );
+    let calls_leaf = function(
+        vec![],
+        vec![i64ty.clone()],
+        i64ty.clone(),
+        vec![
+            Op::Call {
+                dst: 0,
+                function: 7,
+                args: vec![],
+            },
+            Op::Return { src: 0 },
+        ],
+    );
+    let m = module(vec![
+        unit_function(),
+        recursive(1), // direct recursion
+        recursive(3), // mutual recursion with function 3
+        recursive(2),
+        recursive(1), // calls direct recursion
+        recursive(2), // calls mutual recursion
+        recursive(4), // transitive caller of recursion
+        leaf,
+        calls_leaf,
+    ]);
+    assert_eq!(emitter::eligible_functions(&m).unwrap(), vec![0, 7, 8]);
+    let emission = emitter::emit(&m).unwrap();
+    assert_eq!(emission.functions, vec![0, 7, 8]);
+    assert_eq!(emission.ir.matches("define i32").count(), 3);
+    for id in 1..7 {
+        assert!(!emission.ir.contains(&format!("@yuz_kernel_{id}(")));
+    }
+    assert!(emission.ir.contains("@yuz_kernel_7("));
+    assert!(
+        emission
+            .ir
+            .contains("call i32 @yuz_kernel_7(ptr %call_args_0, ptr %call_out_0, ptr %steps)")
+    );
+}
+
+#[test]
+fn emit_functions_includes_transitive_callees_without_duplicates_or_unselected_kernels() {
+    let i64ty = int(64, true);
+    let leaf = function(
+        vec![],
+        vec![i64ty.clone()],
+        i64ty.clone(),
+        vec![
+            Op::Constant {
+                dst: 0,
+                value: Constant::Int(1),
+            },
+            Op::Return { src: 0 },
+        ],
+    );
+    let middle = function(
+        vec![],
+        vec![i64ty.clone()],
+        i64ty.clone(),
+        vec![
+            Op::Call {
+                dst: 0,
+                function: 0,
+                args: vec![],
+            },
+            Op::Return { src: 0 },
+        ],
+    );
+    let top = function(
+        vec![],
+        vec![i64ty.clone()],
+        i64ty.clone(),
+        vec![
+            Op::Call {
+                dst: 0,
+                function: 1,
+                args: vec![],
+            },
+            Op::Return { src: 0 },
+        ],
+    );
+    let unrelated = function(
+        vec![],
+        vec![i64ty.clone()],
+        i64ty.clone(),
+        vec![
+            Op::Constant {
+                dst: 0,
+                value: Constant::Int(3),
+            },
+            Op::Return { src: 0 },
+        ],
+    );
+    let heap = function(
+        vec![],
+        vec![ValueType::String],
+        ValueType::String,
+        vec![
+            Op::Constant {
+                dst: 0,
+                value: Constant::String("heap".into()),
+            },
+            Op::Return { src: 0 },
+        ],
+    );
+    let m = module(vec![leaf, middle, top, unrelated, heap]);
+    let all = emitter::emit_functions(&m, &[2]).unwrap();
+    assert_eq!(all.functions, vec![0, 1, 2]);
+    assert_eq!(all.ir.matches("define i32").count(), 3);
+    for id in 0..3 {
+        assert_eq!(
+            all.ir
+                .matches(&format!("define i32 @yuz_kernel_{id}("))
+                .count(),
+            1
+        );
+    }
+    assert!(!all.ir.contains("@yuz_kernel_3(") && !all.ir.contains("@yuz_kernel_4("));
+    assert!(
+        all.ir
+            .contains("call i32 @yuz_kernel_1(ptr %call_args_0, ptr %call_out_0, ptr %steps)")
+    );
+    assert!(
+        all.ir
+            .contains("call i32 @yuz_kernel_0(ptr %call_args_0, ptr %call_out_0, ptr %steps)")
+    );
+    let selected_only = emitter::emit_functions(&m, &[3]).unwrap();
+    assert_eq!(selected_only.functions, vec![3]);
+    assert_eq!(selected_only.ir.matches("define i32").count(), 1);
+    assert!(
+        !selected_only.ir.contains("@yuz_kernel_0(")
+            && !selected_only.ir.contains("@yuz_kernel_1(")
+            && !selected_only.ir.contains("@yuz_kernel_2(")
+    );
+    let duplicates = emitter::emit_functions(&m, &[1, 0, 1]).unwrap();
+    assert_eq!(duplicates.functions, vec![0, 1]);
+    assert_eq!(duplicates.ir.matches("define i32").count(), 2);
+    assert_eq!(duplicates.ir.matches("call i32 @yuz_kernel_0(").count(), 1);
+    let declined = emitter::emit_functions(&m, &[4]).unwrap();
+    assert_eq!(declined.functions, Vec::<FunctionId>::new());
+    assert!(declined.ir.is_empty());
+    let out_of_bounds = emitter::emit_functions(&m, &[99]).unwrap_err();
+    assert!(out_of_bounds.message.contains("out of bounds"));
 }

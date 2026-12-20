@@ -1,4 +1,7 @@
-//! Verified, bounded LLVM text for scalar leaf bytecode kernels.
+//! Verified, bounded LLVM text for scalar bytecode kernels.
+//! Eligible scalar functions may make direct native calls to other eligible
+//! scalar functions in an acyclic call graph. Heap, effect, managed,
+//! unsupported and recursive operations stay VM-executed.
 //! No execution, loader, dispatcher fallback, target selection or LLVM binding.
 use crate::{
     ast::{BinaryOp, Diagnostic, Span, UnaryOp},
@@ -54,7 +57,7 @@ fn scalar(ty: &ValueType) -> bool {
             | ValueType::Float { bits: 32 | 64 }
     )
 }
-fn eligible(f: &Function) -> bool {
+fn scalar_candidate(f: &Function) -> bool {
     scalar(&f.return_type)
         && f.params.iter().all(|p| scalar(&p.ty))
         && f.registers.iter().all(scalar)
@@ -82,6 +85,7 @@ fn eligible(f: &Function) -> bool {
                     | Op::Cast { .. }
                     | Op::Jump { .. }
                     | Op::Branch { .. }
+                    | Op::Call { .. }
                     | Op::Return { .. }
                     | Op::Builtin {
                         builtin: Builtin::Abs | Builtin::Sqrt,
@@ -103,23 +107,87 @@ fn ty(ty: &ValueType) -> String {
 
 /// Verify every function before eligibility selection. Skipped functions have
 /// no kernel symbol: the parent's dispatcher may decline them with None.
+/// A scalar function is eligible only when every transitive direct call target
+/// is also an eligible scalar function and the call graph is acyclic. Calls to
+/// non-scalar/unsupported targets and direct/indirect recursion decline the
+/// whole calling chain, keeping VM call-depth/stack safety intact.
 /// Kernel ABI: u64 argument/value bit slots, accumulated saturating u64 steps,
 /// i32 status (0 success, 2 division by zero). On error out contains the PC.
 pub fn eligible_functions(module: &Module) -> Result<Vec<FunctionId>, Diagnostic> {
     verify::verify(module)?;
-    Ok(module
+    let count = module.functions.len();
+    let base: Vec<bool> = module.functions.iter().map(scalar_candidate).collect();
+    let dependencies: Vec<Vec<FunctionId>> = module
         .functions
         .iter()
-        .enumerate()
-        .filter(|(_, f)| eligible(f))
-        .map(|(id, _)| id as FunctionId)
+        .map(|f| {
+            f.code
+                .iter()
+                .filter_map(|instruction| match &instruction.op {
+                    Op::Call { function, .. } => Some(*function),
+                    _ => None,
+                })
+                .collect()
+        })
+        .collect();
+    // 0 unseen, 1 on the DFS stack, 2 eligible, 3 ineligible.
+    let mut state = vec![0u8; count];
+    for start in 0..count {
+        if state[start] != 0 {
+            continue;
+        }
+        if !base[start] {
+            state[start] = 3;
+            continue;
+        }
+        state[start] = 1;
+        let mut stack = vec![(start, 0usize)];
+        while !stack.is_empty() {
+            let (id, next) = *stack.last().unwrap();
+            if next >= dependencies[id].len() {
+                stack.pop();
+                state[id] = 2;
+                continue;
+            }
+            stack.last_mut().unwrap().1 = next + 1;
+            let dependency = dependencies[id][next] as usize;
+            if dependency >= count || !base[dependency] {
+                if dependency < count {
+                    state[dependency] = 3;
+                }
+                for (node, _) in stack.drain(..) {
+                    state[node] = 3;
+                }
+                break;
+            }
+            match state[dependency] {
+                0 => {
+                    state[dependency] = 1;
+                    stack.push((dependency, 0));
+                }
+                1 | 3 => {
+                    // A back edge is a direct or mutual recursion cycle. Every
+                    // caller reaching an already declined callee is declined too.
+                    for (node, _) in stack.drain(..) {
+                        state[node] = 3;
+                    }
+                    break;
+                }
+                2 => {}
+                _ => unreachable!(),
+            }
+        }
+    }
+    Ok((0..count)
+        .filter(|id| state[*id] == 2)
+        .map(|id| id as FunctionId)
         .collect())
 }
 pub fn emit(module: &Module) -> Result<Emission, Diagnostic> {
     render(module, eligible_functions(module)?)
 }
 pub fn emit_functions(module: &Module, selected: &[FunctionId]) -> Result<Emission, Diagnostic> {
-    let eligible = eligible_functions(module)?;
+    let eligible: BTreeSet<FunctionId> = eligible_functions(module)?.into_iter().collect();
     let selected: BTreeSet<FunctionId> = selected.iter().copied().collect();
     if selected
         .iter()
@@ -127,13 +195,26 @@ pub fn emit_functions(module: &Module, selected: &[FunctionId]) -> Result<Emissi
     {
         return Err(error("function ID out of bounds", Span::default()));
     }
-    render(
-        module,
-        eligible
-            .into_iter()
-            .filter(|id| selected.contains(id))
-            .collect(),
-    )
+    // A selected hot function may call eligible helpers; emit their transitive
+    // callees into the same LLVM module so every direct kernel reference resolves.
+    let mut functions = BTreeSet::new();
+    let mut pending: Vec<FunctionId> = selected
+        .into_iter()
+        .filter(|id| eligible.contains(id))
+        .collect();
+    while let Some(id) = pending.pop() {
+        if !functions.insert(id) {
+            continue;
+        }
+        for instruction in &module.functions[id as usize].code {
+            if let Op::Call { function, .. } = &instruction.op
+                && eligible.contains(function)
+            {
+                pending.push(*function);
+            }
+        }
+    }
+    render(module, functions.into_iter().collect())
 }
 fn render(module: &Module, functions: Vec<FunctionId>) -> Result<Emission, Diagnostic> {
     let mut text = Text {
@@ -190,6 +271,18 @@ impl Kernel<'_> {
             self.text
                 .line(format_args!("  %r{r} = alloca {}", ty(register)))?;
         }
+        // Per-callsite argument/result scratch lives in the entry prologue so
+        // direct calls inside loops reuse fixed stack slots instead of growing it.
+        for (pc, instruction) in self.f.code.iter().enumerate() {
+            if let Op::Call { args, .. } = &instruction.op {
+                let count = args.len().max(1);
+                self.text.line(format_args!(
+                    "  %call_args_{pc} = alloca i64, i64 {count}, align 8"
+                ))?;
+                self.text
+                    .line(format_args!("  %call_out_{pc} = alloca i64, align 8"))?;
+            }
+        }
         for (r, parameter) in self.f.params.iter().enumerate() {
             let r = r as Register;
             let value = if parameter.ty == ValueType::Unit {
@@ -197,21 +290,7 @@ impl Kernel<'_> {
             } else {
                 let pointer = self.value(format_args!("getelementptr i64, ptr %args, i64 {r}"))?;
                 let raw = self.value(format_args!("load i64, ptr {pointer}, align 8"))?;
-                match parameter.ty {
-                    ValueType::Bool => self.value(format_args!("trunc i64 {raw} to i1"))?,
-                    ValueType::Int { bits: 64, .. } => raw,
-                    ValueType::Int { bits, .. } => {
-                        self.value(format_args!("trunc i64 {raw} to i{bits}"))?
-                    }
-                    ValueType::Float { bits: 32 } => {
-                        let low = self.value(format_args!("trunc i64 {raw} to i32"))?;
-                        self.value(format_args!("bitcast i32 {low} to float"))?
-                    }
-                    ValueType::Float { bits: 64 } => {
-                        self.value(format_args!("bitcast i64 {raw} to double"))?
-                    }
-                    _ => unreachable!(),
-                }
+                self.decode(&parameter.ty, &raw)?
             };
             self.store(r, &value)?;
         }
@@ -330,6 +409,36 @@ impl Kernel<'_> {
                     "  br i1 {value}, label %bb{if_true}, label %bb{if_false}"
                 ));
             }
+            Op::Call {
+                dst,
+                function,
+                args,
+            } => {
+                for (index, r) in args.iter().enumerate() {
+                    let source = self.f.registers[*r as usize].clone();
+                    let value = self.load(*r)?;
+                    let raw = self.encode(&source, &value)?;
+                    let pointer = self.value(format_args!(
+                        "getelementptr i64, ptr %call_args_{pc}, i64 {index}"
+                    ))?;
+                    self.text
+                        .line(format_args!("  store i64 {raw}, ptr {pointer}, align 8"))?;
+                }
+                let status = self.value(format_args!(
+                    "call i32 @yuz_kernel_{function}(ptr %call_args_{pc}, ptr %call_out_{pc}, ptr %steps)"
+                ))?;
+                let failed = self.value(format_args!("icmp ne i32 {status}, 0"))?;
+                self.text.line(format_args!(
+                    "  br i1 {failed}, label %call_error{pc}, label %call_ok{pc}"
+                ))?;
+                self.text.line(format_args!("call_error{pc}:"))?;
+                self.status(pc, 2)?;
+                self.text.line(format_args!("call_ok{pc}:"))?;
+                let raw = self.value(format_args!("load i64, ptr %call_out_{pc}, align 8"))?;
+                let target = self.f.registers[*dst as usize].clone();
+                let value = self.decode(&target, &raw)?;
+                self.store(*dst, &value)?;
+            }
             Op::Return { src } => {
                 let value = self.load(*src)?;
                 let source = self.f.registers[*src as usize].clone();
@@ -353,7 +462,7 @@ impl Kernel<'_> {
                 };
                 self.store(*dst, &value)?;
             }
-            _ => unreachable!("only eligible scalar leaf instructions are emitted"),
+            _ => unreachable!("only eligible scalar instructions are emitted"),
         }
         self.fallthrough(pc)
     }
@@ -371,6 +480,22 @@ impl Kernel<'_> {
                 self.value(format_args!("bitcast double {value} to i64"))
             }
             _ => unreachable!(),
+        }
+    }
+    fn decode(&mut self, target: &ValueType, raw: &str) -> Result<String, Diagnostic> {
+        match target {
+            ValueType::Unit => Ok("0".into()),
+            ValueType::Bool => self.value(format_args!("trunc i64 {raw} to i1")),
+            ValueType::Int { bits: 64, .. } => Ok(raw.into()),
+            ValueType::Int { bits, .. } => self.value(format_args!("trunc i64 {raw} to i{bits}")),
+            ValueType::Float { bits: 32 } => {
+                let low = self.value(format_args!("trunc i64 {raw} to i32"))?;
+                self.value(format_args!("bitcast i32 {low} to float"))
+            }
+            ValueType::Float { bits: 64 } => {
+                self.value(format_args!("bitcast i64 {raw} to double"))
+            }
+            _ => unreachable!("only verified scalar result types are decoded"),
         }
     }
     fn cast(

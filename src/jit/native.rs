@@ -232,6 +232,9 @@ impl<'m> Dispatcher<'m> {
             let thread_module = unsafe { (api.thread_module)(owner.module, owner.thread_context) };
             owner.module = ptr::null_mut();
             api.check(unsafe { (api.add)(jit, (api.dylib)(jit), thread_module) })?;
+            // Resolve every emitted kernel: full emission covers all eligible
+            // functions, while tiered emission includes the selected hot
+            // function plus any transitive eligible scalar callees it calls.
             for id in emitted.functions {
                 let symbol = CString::new(format!("yuz_kernel_{id}")).unwrap();
                 let mut address = 0;
@@ -333,6 +336,8 @@ impl NativeDispatcher for Dispatcher<'_> {
             self.arguments.push(encode(value)?);
         }
         let mut out = 0;
+        // Counts actual dispatcher-to-kernel invocations. Direct calls between
+        // eligible scalar kernels stay inside this single native invocation.
         self.native_calls = self.native_calls.saturating_add(1);
         let status = unsafe { kernel(self.arguments.as_ptr(), &mut out, executed_steps) };
         match status {
