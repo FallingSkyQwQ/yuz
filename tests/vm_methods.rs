@@ -202,13 +202,10 @@ fn method_abi_roundtrip_and_dead_malformed_calls_are_verified() {
     assert!(vm::verify::verify(&dead).is_err());
 }
 #[test]
-fn projected_receivers_and_nested_this_use_places_while_bound_methods_stay_explicit() {
-    let source = "struct Box{x int;func get()int{return this.x;}}func main(){const box=Box{x:1};const get=box.get;get();}";
-    let checked = yuz::compile_checked(source).unwrap();
-    assert!(matches!(
-        vm::lower::lower_checked(&checked, "main"),
-        Err(LowerError::Unsupported(_))
-    ));
+fn projected_receivers_nested_this_and_bound_methods_use_places_and_callables() {
+    parity(
+        "struct Box{x int;func get()int{return this.x;}}func main(){const box=Box{x:1};const get=box.get;assert_eq(get(),1);std.io.println(get());}",
+    );
     parity(
         "struct Box{x int;func get()int{return this.x;}}struct Outer{box Box;}func main(){const outer=Outer{box:Box{x:7}};assert_eq(outer.box.get(),7);std.io.println(outer.box.get());}",
     );

@@ -150,11 +150,11 @@ fn aggregate_fields_methods_and_enum_tags_have_declaration_identity() {
             owner: m.symbol("Choice").unwrap(),
             tag: 1
         })));
-    // This fixture verifies frontend semantics, not unfinished aggregate VM coverage.
-    assert!(matches!(
-        vm::lower::lower_checked(&checked, "main"),
-        Err(vm::ir::LowerError::Unsupported(_))
-    ));
+    // Method values now lower through the callable ABI; this fixture continues
+    // to verify checked frontend declaration identity and VM acceptance.
+    let module = vm::lower::lower_checked(&checked, "main").unwrap();
+    vm::verify::verify(&module).unwrap();
+    vm::execute::execute(&module).unwrap();
 }
 #[test]
 fn error_effects_ref_locations_and_cleanup_regions_are_preserved() {

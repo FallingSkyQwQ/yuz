@@ -84,6 +84,32 @@ impl OutputError {
     }
 }
 
+const REALTIME_SCRATCH_LIMIT: usize = 64 * 1024;
+
+fn write_limited(
+    text: &mut String,
+    remaining: &mut Option<usize>,
+    stream: OutputStream,
+    failure: &mut Option<OutputError>,
+    value: &str,
+) -> fmt::Result {
+    if let Some(limit) = *remaining
+        && value.len() > limit
+    {
+        *failure = Some(OutputError::Limit { stream });
+        return Err(fmt::Error);
+    }
+    if text.try_reserve(value.len()).is_err() {
+        *failure = Some(OutputError::Allocation { stream });
+        return Err(fmt::Error);
+    }
+    text.push_str(value);
+    if let Some(limit) = remaining {
+        *limit -= value.len();
+    }
+    Ok(())
+}
+
 struct LimitedBuffer {
     text: String,
     stream: OutputStream,
@@ -102,25 +128,31 @@ impl LimitedBuffer {
 }
 impl fmt::Write for LimitedBuffer {
     fn write_str(&mut self, text: &str) -> fmt::Result {
-        if let Some(remaining) = self.remaining
-            && text.len() > remaining
-        {
-            self.failure = Some(OutputError::Limit {
-                stream: self.stream,
-            });
-            return Err(fmt::Error);
-        }
-        if self.text.try_reserve(text.len()).is_err() {
-            self.failure = Some(OutputError::Allocation {
-                stream: self.stream,
-            });
-            return Err(fmt::Error);
-        }
-        self.text.push_str(text);
-        if let Some(remaining) = &mut self.remaining {
-            *remaining -= text.len();
-        }
-        Ok(())
+        write_limited(
+            &mut self.text,
+            &mut self.remaining,
+            self.stream,
+            &mut self.failure,
+            text,
+        )
+    }
+}
+
+struct DirectBuffer<'a> {
+    text: &'a mut String,
+    stream: OutputStream,
+    remaining: Option<usize>,
+    failure: Option<OutputError>,
+}
+impl fmt::Write for DirectBuffer<'_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        write_limited(
+            &mut *self.text,
+            &mut self.remaining,
+            self.stream,
+            &mut self.failure,
+            text,
+        )
     }
 }
 
@@ -130,6 +162,7 @@ pub(crate) struct OutputState {
     stderr: String,
     stdout_bytes: usize,
     stderr_bytes: usize,
+    scratch: String,
 }
 impl OutputState {
     pub(crate) fn new() -> Self {
@@ -147,8 +180,16 @@ impl OutputState {
             OutputStream::Stderr => self.stderr_bytes = bytes,
         }
     }
-    /// Formats one complete call into a temporary fallible buffer before
-    /// committing it, so a limit failure emits no prefix of that call.
+    fn recycle_scratch(&mut self, mut text: String) {
+        text.clear();
+        if text.capacity() <= REALTIME_SCRATCH_LIMIT {
+            self.scratch = text;
+        }
+    }
+    /// Formats one complete call with fallible writes before committing it, so
+    /// a limit failure emits no prefix of that call. Buffered output commits in
+    /// place and truncates on failure; realtime output uses a bounded reusable
+    /// scratch buffer because it cannot retract process bytes.
     pub(crate) fn write_display(
         &mut self,
         stream: OutputStream,
@@ -158,40 +199,92 @@ impl OutputState {
     ) -> Result<(), OutputError> {
         let used = self.used(stream);
         let remaining = limit.map(|limit| limit.saturating_sub(used));
-        let mut buffer = LimitedBuffer::new(stream, remaining);
-        if fmt::write(&mut buffer, format_args!("{value}")).is_err() {
-            return Err(buffer
-                .failure
-                .take()
-                .unwrap_or(OutputError::Format { stream }));
-        }
-        if newline && fmt::Write::write_str(&mut buffer, "\n").is_err() {
-            return Err(buffer
-                .failure
-                .take()
-                .unwrap_or(OutputError::Format { stream }));
-        }
-        let text = buffer.text;
-        let total = used
-            .checked_add(text.len())
-            .ok_or(OutputError::Limit { stream })?;
-        if limit.is_some_and(|limit| total > limit) {
-            return Err(OutputError::Limit { stream });
-        }
         if realtime_output_active() {
-            process_stream(stream, &text)?;
-        } else {
+            let mut buffer = LimitedBuffer::new(stream, remaining);
+            buffer.text = std::mem::take(&mut self.scratch);
+            if fmt::write(&mut buffer, format_args!("{value}")).is_err() {
+                let failure = buffer
+                    .failure
+                    .take()
+                    .unwrap_or(OutputError::Format { stream });
+                self.recycle_scratch(buffer.text);
+                return Err(failure);
+            }
+            if newline && fmt::Write::write_str(&mut buffer, "\n").is_err() {
+                let failure = buffer
+                    .failure
+                    .take()
+                    .unwrap_or(OutputError::Format { stream });
+                self.recycle_scratch(buffer.text);
+                return Err(failure);
+            }
+            let text = std::mem::take(&mut buffer.text);
+            let total = match used.checked_add(text.len()) {
+                Some(total) => total,
+                None => {
+                    self.recycle_scratch(text);
+                    return Err(OutputError::Limit { stream });
+                }
+            };
+            if limit.is_some_and(|limit| total > limit) {
+                self.recycle_scratch(text);
+                return Err(OutputError::Limit { stream });
+            }
+            if let Err(error) = process_stream(stream, &text) {
+                self.recycle_scratch(text);
+                return Err(error);
+            }
+            self.set_used(stream, total);
+            self.recycle_scratch(text);
+            return Ok(());
+        }
+        let original_len;
+        let added;
+        {
             let target = match stream {
                 OutputStream::Stdout => &mut self.stdout,
                 OutputStream::Stderr => &mut self.stderr,
             };
-            target
-                .try_reserve(text.len())
-                .map_err(|_| OutputError::Allocation { stream })?;
-            target.push_str(&text);
+            original_len = target.len();
+            let mut buffer = DirectBuffer {
+                text: target,
+                stream,
+                remaining,
+                failure: None,
+            };
+            let mut result = fmt::write(&mut buffer, format_args!("{value}"));
+            if result.is_ok() && newline {
+                result = fmt::Write::write_str(&mut buffer, "\n");
+            }
+            if result.is_err() {
+                let failure = buffer
+                    .failure
+                    .take()
+                    .unwrap_or(OutputError::Format { stream });
+                buffer.text.truncate(original_len);
+                return Err(failure);
+            }
+            added = buffer.text.len() - original_len;
+        }
+        let total = match used.checked_add(added) {
+            Some(total) => total,
+            None => {
+                self.truncate_stream(stream, original_len);
+                return Err(OutputError::Limit { stream });
+            }
+        };
+        if limit.is_some_and(|limit| total > limit) {
+            self.truncate_stream(stream, original_len);
+            return Err(OutputError::Limit { stream });
         }
         self.set_used(stream, total);
         Ok(())
+    }
+    fn truncate_stream(&mut self, stream: OutputStream, len: usize) {
+        match stream {
+            OutputStream::Stdout => self.stdout.truncate(len),
+            OutputStream::Stderr => self.stderr.truncate(len),
+        }
     }
     pub(crate) fn flush(&mut self) -> Result<(), OutputError> {
         if !realtime_output_active() {

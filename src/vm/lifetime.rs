@@ -92,7 +92,7 @@ fn optimize_function(
     if registers.is_empty() {
         return Ok(None);
     }
-    let flow = super::control::analyze(module, f)?;
+    let flow = super::control::analyze_edges(module, f)?;
     let count = f.code.len();
     let words = registers.len().div_ceil(64);
     let matrix = count
@@ -106,15 +106,29 @@ fn optimize_function(
     live.try_reserve_exact(matrix)
         .map_err(|_| error("liveness matrix allocation failed", f.span))?;
     live.resize(matrix, 0u64);
-    let mut predecessors = vec![Vec::new(); count];
+    let mut offsets = vec![0usize; count + 1];
     for pc in 0..count {
-        for next in flow.edges[pc].iter().map(|e| e.target) {
+        for next in flow[pc].iter().map(|e| e.target) {
             // Only unreachable falloff may exist in verified input.
             if next < count {
-                predecessors[next].push(pc);
+                offsets[next + 1] += 1;
             }
         }
     }
+    for index in 0..count {
+        offsets[index + 1] += offsets[index];
+    }
+    let mut cursor = offsets[..count].to_vec();
+    let mut predecessors = vec![0usize; offsets[count]];
+    for pc in 0..count {
+        for next in flow[pc].iter().map(|e| e.target) {
+            if next < count {
+                predecessors[cursor[next]] = pc;
+                cursor[next] += 1;
+            }
+        }
+    }
+    drop(cursor);
     // All instructions (including unreachable ones) participate. Starting at
     // bottom and unioning successors gives a monotone least fixed point.
     let mut queue: VecDeque<_> = (0..count).rev().collect();
@@ -138,7 +152,7 @@ fn optimize_function(
         let old = &mut live[pc * words..(pc + 1) * words];
         if old != bits.as_slice() {
             old.copy_from_slice(&bits);
-            for &previous in &predecessors[pc] {
+            for &previous in &predecessors[offsets[pc]..offsets[pc + 1]] {
                 charge(work, 1, f.span)?;
                 if !queued[previous] {
                     queued[previous] = true;
@@ -148,16 +162,14 @@ fn optimize_function(
         }
     }
 
-    let mut output = Vec::with_capacity(count);
-    let mut targets = Vec::with_capacity(count);
+    let mut output: Option<Vec<Instruction>> = None;
+    let mut targets: Vec<u32> = Vec::new();
     let mut candidates = vec![0u64; words];
     let mut added = 0usize;
     for (pc, instruction) in f.code.iter().enumerate() {
-        targets.push(output.len() as u32);
-        output.push(instruction.clone());
         // Never append releases after terminals (nor before their operands).
         // An existing Drop has no reads/destination and needs no optimization.
-        if matches!(
+        let skippable = matches!(
             instruction.op,
             Op::ScopeEnter { .. }
                 | Op::ScopeExit
@@ -173,52 +185,74 @@ fn optimize_function(
                 | Op::Return { .. }
                 | Op::Trap { .. }
                 | Op::Drop { .. }
-        ) {
-            continue;
+        );
+        let has_drops = if skippable {
+            false
+        } else {
+            live_out(f, &flow, pc, &live, &mut bits, work)?;
+            candidates.fill(0);
+            let mut operands = 0;
+            verify::reads(&instruction.op, |r| {
+                operands += 1;
+                set(&mut candidates, tracked[r as usize]);
+            });
+            if let Some(dst) = verify::destination(&instruction.op) {
+                set(&mut candidates, tracked[dst as usize]);
+            }
+            charge(work, operands + words, instruction.span)?;
+            for (candidate, live) in candidates.iter_mut().zip(&bits) {
+                *candidate &= !live;
+            }
+            // Each contiguous existing Drop run is inspected at most once, by its
+            // preceding non-Drop instruction. This also makes the pass idempotent.
+            for next in &f.code[pc + 1..] {
+                let Op::Drop { src } = next.op else { break };
+                clear(&mut candidates, tracked[src as usize]);
+                charge(work, 1, next.span)?;
+            }
+            candidates.iter().any(|&mask| mask != 0)
+        };
+        if has_drops && output.is_none() {
+            // Delay the rewrite copy until the first inserted Drop so no-op
+            // functions do not temporarily retain a second instruction stream.
+            let mut code = Vec::with_capacity(count);
+            code.extend(f.code[..pc].iter().cloned());
+            targets.reserve(count);
+            targets.extend(0..pc as u32);
+            output = Some(code);
         }
-        live_out(f, &flow, pc, &live, &mut bits, work)?;
-        candidates.fill(0);
-        let mut operands = 0;
-        verify::reads(&instruction.op, |r| {
-            operands += 1;
-            set(&mut candidates, tracked[r as usize]);
-        });
-        if let Some(dst) = verify::destination(&instruction.op) {
-            set(&mut candidates, tracked[dst as usize]);
+        if let Some(code) = &mut output {
+            targets.push(code.len() as u32);
+            code.push(instruction.clone());
         }
-        charge(work, operands + words, instruction.span)?;
-        for (candidate, live) in candidates.iter_mut().zip(&bits) {
-            *candidate &= !live;
-        }
-        // Each contiguous existing Drop run is inspected at most once, by its
-        // preceding non-Drop instruction. This also makes the pass idempotent.
-        for next in &f.code[pc + 1..] {
-            let Op::Drop { src } = next.op else { break };
-            clear(&mut candidates, tracked[src as usize]);
-            charge(work, 1, next.span)?;
-        }
-        for (word, &mask) in candidates.iter().enumerate() {
-            let mut mask = mask;
-            while mask != 0 {
-                let bit = mask.trailing_zeros() as usize;
-                mask &= mask - 1;
-                if count + added >= verify::MAX_CODE || *total_code >= verify::MAX_TOTAL {
-                    return Err(error(
-                        "inserted Drops exceed bytecode size limit",
-                        instruction.span,
-                    ));
+        if has_drops {
+            let code = output.as_mut().expect("rewrite buffer initialized");
+            for (word, &mask) in candidates.iter().enumerate() {
+                let mut mask = mask;
+                while mask != 0 {
+                    let bit = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    if count + added >= verify::MAX_CODE || *total_code >= verify::MAX_TOTAL {
+                        return Err(error(
+                            "inserted Drops exceed bytecode size limit",
+                            instruction.span,
+                        ));
+                    }
+                    code.push(Instruction {
+                        op: Op::Drop {
+                            src: registers[word * 64 + bit],
+                        },
+                        span: instruction.span,
+                    });
+                    *total_code += 1;
+                    added += 1;
                 }
-                output.push(Instruction {
-                    op: Op::Drop {
-                        src: registers[word * 64 + bit],
-                    },
-                    span: instruction.span,
-                });
-                *total_code += 1;
-                added += 1;
             }
         }
     }
+    let Some(mut output) = output else {
+        return Ok(None);
+    };
     if output.len() == count {
         return Ok(None);
     }
@@ -244,7 +278,7 @@ fn optimize_function(
 
 fn live_out(
     f: &Function,
-    flow: &super::control::Flow,
+    edges: &[Vec<super::control::Edge>],
     pc: usize,
     live: &[u64],
     bits: &mut [u64],
@@ -253,7 +287,7 @@ fn live_out(
     bits.fill(0);
     let words = bits.len();
     charge(work, words, f.code[pc].span)?;
-    for next in flow.edges[pc].iter().map(|e| e.target) {
+    for next in edges[pc].iter().map(|e| e.target) {
         if next < f.code.len() {
             charge(work, words, f.code[pc].span)?;
             for (out, input) in bits.iter_mut().zip(&live[next * words..(next + 1) * words]) {

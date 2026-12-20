@@ -7,11 +7,16 @@ use std::{
     fmt,
     mem::size_of,
     ops::Deref,
-    rc::Rc,
+    rc::{Rc, Weak},
 };
 
 type Storage = Rc<HeapStorage>;
 const RC_HEADER_BYTES: usize = 2 * size_of::<usize>();
+// Recycled activation buffers avoid per-call allocation churn, while a bounded
+// slot capacity keeps one unusually wide frame from remaining resident.
+const FRAME_POOL_LIMIT: usize = 64;
+const FRAME_POOL_MAX_REGISTERS: usize = 256;
+const ARGUMENT_RETAIN: usize = 64;
 
 /// A shared counter only, not an allocation registry. Receipts keep it alive
 /// after execution, including while a returned Value or inspection alias lives.
@@ -204,7 +209,7 @@ impl PlaceValue {
 
 /// Cloning a public value clones handles. Bytecode Copy/arguments/returns/index
 /// use a separate, bounded value-copy operation for arrays (slices alias).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum Value {
     Unit,
     Null,
@@ -227,8 +232,35 @@ pub enum Value {
     List(Rc<HeapList>),
     Array(ArrayValue),
     Slice(SliceValue),
+    /// Non-owning reference to a List header or View backing range.
+    Weak(WeakValue),
+    /// Named function, bound method or closure value.
+    Function(Rc<CallableValue>),
     /// Compiler-internal storage location handle, never a language value.
     Place(PlaceValue),
+}
+#[derive(Clone, Debug)]
+struct BoundReceiver {
+    snapshot: Value,
+    place: Option<PlaceValue>,
+}
+#[derive(Clone, Debug)]
+enum CallableKind {
+    Named {
+        function: FunctionId,
+        name: String,
+        receiver: Option<BoundReceiver>,
+    },
+    Closure {
+        function: FunctionId,
+        captures: Vec<Value>,
+    },
+}
+#[derive(Debug)]
+pub struct CallableValue {
+    kind: CallableKind,
+    signature: CallableType,
+    _receipt: Receipt,
 }
 #[derive(Debug)]
 struct StructLayout {
@@ -261,6 +293,77 @@ pub struct SliceValue {
     storage: Storage,
     start: usize,
     len: usize,
+}
+/// A non-owning managed reference. View references preserve their backing
+/// storage and exact range; List references follow their shared header.
+/// The metadata lives behind one shared handle so Value slots stay compact.
+#[derive(Clone, Debug)]
+pub struct WeakValue(Rc<WeakInner>);
+#[derive(Debug)]
+struct WeakInner {
+    target: WeakTarget,
+    target_type: ValueType,
+}
+#[derive(Clone, Debug)]
+enum WeakTarget {
+    List(Weak<HeapList>),
+    View {
+        storage: Weak<HeapStorage>,
+        start: usize,
+        len: usize,
+    },
+    Closure(Weak<CallableValue>),
+}
+impl WeakValue {
+    fn new(target: WeakTarget, target_type: ValueType) -> Self {
+        Self(Rc::new(WeakInner {
+            target,
+            target_type,
+        }))
+    }
+    #[inline]
+    fn target_type(&self) -> &ValueType {
+        &self.0.target_type
+    }
+    pub fn get(&self) -> Value {
+        match &self.0.target {
+            WeakTarget::List(list) => list.upgrade().map(Value::List),
+            WeakTarget::View {
+                storage,
+                start,
+                len,
+            } => storage.upgrade().map(|storage| {
+                Value::Slice(SliceValue {
+                    storage,
+                    start: *start,
+                    len: *len,
+                })
+            }),
+            WeakTarget::Closure(closure) => closure.upgrade().map(Value::Function),
+        }
+        .unwrap_or(Value::Null)
+    }
+}
+impl PartialEq for WeakValue {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0.target, &other.0.target) {
+            (WeakTarget::List(a), WeakTarget::List(b)) => Weak::ptr_eq(a, b),
+            (
+                WeakTarget::View {
+                    storage: a,
+                    start: x,
+                    len: n,
+                },
+                WeakTarget::View {
+                    storage: b,
+                    start: y,
+                    len: m,
+                },
+            ) => Weak::ptr_eq(a, b) && x == y && n == m,
+            (WeakTarget::Closure(a), WeakTarget::Closure(b)) => Weak::ptr_eq(a, b),
+            _ => false,
+        }
+    }
 }
 impl Value {
     pub fn as_int(&self) -> Option<i64> {
@@ -383,9 +486,38 @@ impl PartialEq for Value {
                     _ => false,
                 }
             }
+            (Self::Weak(a), Self::Weak(b)) => a == b,
+            (Self::Function(a), Self::Function(b)) => match (&a.kind, &b.kind) {
+                (CallableKind::Closure { .. }, CallableKind::Closure { .. }) => Rc::ptr_eq(a, b),
+                (
+                    CallableKind::Named {
+                        function: fa,
+                        receiver: ra,
+                        ..
+                    },
+                    CallableKind::Named {
+                        function: fb,
+                        receiver: rb,
+                        ..
+                    },
+                ) => {
+                    fa == fb
+                        && match (ra, rb) {
+                            (None, None) => true,
+                            (Some(a), Some(b)) => a.snapshot == b.snapshot,
+                            _ => false,
+                        }
+                }
+                _ => false,
+            },
             (Self::Place(a), Self::Place(b)) => a.same(b),
             _ => false,
         }
+    }
+}
+impl fmt::Debug for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
     }
 }
 impl fmt::Display for Value {
@@ -452,6 +584,11 @@ impl fmt::Display for Value {
                 f.write_str(" }")
             }
             Self::Place(_) => f.write_str("<place>"),
+            Self::Weak(_) => f.write_str("<weak>"),
+            Self::Function(value) => match &value.kind {
+                CallableKind::Closure { .. } => f.write_str("<closure>"),
+                CallableKind::Named { name, .. } => write!(f, "<fn {name}>"),
+            },
             Self::List(_) | Self::Array(_) | Self::Slice(_) => {
                 let (storage, start, len) = collection(self).ok_or(fmt::Error)?;
                 let data = storage.try_borrow().map_err(|_| fmt::Error)?;
@@ -1173,6 +1310,42 @@ impl Budget {
             span,
         )
     }
+    fn callable_receipt(&mut self, extra_bytes: usize, span: Span) -> Result<Receipt, Diagnostic> {
+        let bytes = size_of::<CallableValue>()
+            .checked_add(extra_bytes)
+            .and_then(|n| n.checked_add(RC_HEADER_BYTES))
+            .ok_or_else(|| error("callable allocation overflow", span))?;
+        Receipt::reserve(&self.stats, bytes, self.limits.heap_bytes, span)
+    }
+    /// Shallow value snapshot matching the reference evaluator's receiver
+    /// read: nested structs are copied while collection backing is shared.
+    fn shallow_copy(&mut self, value: &Value, span: Span) -> Result<Value, Diagnostic> {
+        if let Value::Struct(value) = value {
+            let data = value
+                .storage
+                .try_borrow()
+                .map_err(|_| error("struct backing is borrowed", span))?;
+            let (mut fields, receipt) = self.field_values(data.len(), span)?;
+            for field in data.iter() {
+                fields.push(self.shallow_copy(field, span)?);
+            }
+            drop(data);
+            return self.structure(&value.layout.ty, fields, receipt, span);
+        }
+        if let Value::Enum(value) = value {
+            let data = value
+                .storage
+                .try_borrow()
+                .map_err(|_| error("enum backing is borrowed", span))?;
+            let (mut fields, receipt) = self.field_values(data.len(), span)?;
+            for field in data.iter() {
+                fields.push(self.shallow_copy(field, span)?);
+            }
+            drop(data);
+            return self.enumeration(&value.layout, value.tag, fields, receipt, span);
+        }
+        Ok(value.clone())
+    }
     #[inline]
     fn copy(&mut self, value: &Value, span: Span) -> Result<Value, Diagnostic> {
         // A location handle copies as a shallow alias; the referenced value is
@@ -1469,7 +1642,7 @@ fn unwind(
         // bounded so deep recursion does not retain unbounded capacities.
         let mut registers = popped.registers;
         registers.clear();
-        if frame_pool.len() < 64 {
+        if frame_pool.len() < FRAME_POOL_LIMIT && registers.capacity() <= FRAME_POOL_MAX_REGISTERS {
             frame_pool.push(registers);
         }
         match pending.take().unwrap() {
@@ -1657,6 +1830,153 @@ impl fmt::Write for Output<'_> {
     }
 }
 
+fn function_display_name(name: &str) -> String {
+    // Context specialization appends "${...}" (a debug-printed type map).
+    // Module flattening uses "$yuz$..." names which must remain intact.
+    match name.rfind("${") {
+        Some(index) => name[..index].to_owned(),
+        None => name.to_owned(),
+    }
+}
+fn callable_parameter_matches(param: &super::ir::Parameter, expected: &CallableParameter) -> bool {
+    if expected.mutable {
+        param.mutable && param.ty == ValueType::Place(Box::new(expected.ty.clone()))
+    } else {
+        !param.mutable && param.ty == expected.ty
+    }
+}
+#[allow(clippy::too_many_arguments)]
+fn enter_callable_frame(
+    module: &Module,
+    frames: &mut Vec<Frame>,
+    frame_pool: &mut Vec<Vec<Option<Value>>>,
+    budget: &mut Budget,
+    options: &Options,
+    live_slots: &mut usize,
+    dst: Register,
+    callee_register: Register,
+    args: &[Register],
+    span: Span,
+) -> Result<FunctionId, Diagnostic> {
+    let callable = {
+        let caller = frames.last().ok_or_else(|| error("missing caller", span))?;
+        match caller.get(callee_register, span)? {
+            Value::Function(value) => Rc::clone(value),
+            _ => return Err(error("attempted to call a non-function value", span)),
+        }
+    };
+    let caller_function = &module.functions[frames.last().expect("caller frame").function];
+    let expected = match &caller_function.registers[callee_register as usize] {
+        ValueType::Function(signature) => signature.clone(),
+        _ => return Err(error("indirect call source is not callable", span)),
+    };
+    if !super::ir::callable_compatible(&callable.signature, &expected) {
+        return Err(error("callable signature mismatch", span));
+    }
+    let explicit = expected.params.len();
+    if args.len() != explicit {
+        return Err(error("callable argument count mismatch", span));
+    }
+    let (id, receiver, captures): (FunctionId, Option<&BoundReceiver>, Option<&Vec<Value>>) =
+        match &callable.kind {
+            CallableKind::Named {
+                function, receiver, ..
+            } => (*function, receiver.as_ref(), None),
+            CallableKind::Closure { function, captures } => (*function, None, Some(captures)),
+        };
+    let callee = module
+        .functions
+        .get(id as usize)
+        .ok_or_else(|| error("callable function ID out of bounds", span))?;
+    let offset = usize::from(receiver.is_some());
+    let capture_count = captures.map_or(0, |values| values.len());
+    if callee.params.len() != offset + explicit + capture_count {
+        return Err(error("callable parameter ABI mismatch", span));
+    }
+    for (index, parameter) in expected.params.iter().enumerate() {
+        if !callable_parameter_matches(&callee.params[offset + index], parameter) {
+            return Err(error("callable parameter ABI mismatch", span));
+        }
+    }
+    let next_slots = live_slots
+        .checked_add(callee.registers.len())
+        .ok_or_else(|| error("live register count overflow", span))?;
+    check_limit(
+        frames
+            .len()
+            .checked_add(1)
+            .ok_or_else(|| error("call depth overflow", span))?,
+        options.call_depth_limit,
+        "call depth",
+        span,
+    )?;
+    check_limit(
+        next_slots,
+        options.limits.live_slots,
+        "live register count",
+        span,
+    )?;
+    let mut registers = frame_pool.pop().unwrap_or_default();
+    registers.clear();
+    if registers.capacity() < callee.registers.len() {
+        registers
+            .try_reserve_exact(callee.registers.len())
+            .map_err(|_| error("register allocation failed", span))?;
+    }
+    let caller = frames.last().ok_or_else(|| error("missing caller", span))?;
+    if let Some(receiver) = receiver {
+        let value = match &receiver.place {
+            Some(place) => Value::Place(place.clone()),
+            None => {
+                let copied = budget.copy(&receiver.snapshot, span)?;
+                Value::Place(PlaceValue::root(copied))
+            }
+        };
+        registers.push(Some(value));
+    }
+    for (index, argument) in args.iter().enumerate() {
+        let value = budget.copy(caller.get(*argument, span)?, span)?;
+        let parameter = &callee.params[offset + index];
+        match (&parameter.ty, &value) {
+            (ValueType::Place(_), Value::Place(_)) => {}
+            (ValueType::Place(_), _) => {
+                return Err(error(
+                    "mutable callable argument requires a location handle",
+                    span,
+                ));
+            }
+            (_, Value::Place(_)) => {
+                return Err(error("callable value argument is a location handle", span));
+            }
+            _ => {}
+        }
+        registers.push(Some(value));
+    }
+    if let Some(captures) = captures {
+        for capture in captures {
+            let value = budget.copy(capture, span)?;
+            if !matches!(&value, Value::Place(_)) {
+                return Err(error("closure capture is not a location", span));
+            }
+            registers.push(Some(value));
+        }
+    }
+    registers.resize_with(callee.registers.len(), || None);
+    let next = Frame {
+        function: id as usize,
+        pc: 0,
+        registers,
+        return_dst: Some(dst),
+        controls: Vec::new(),
+    };
+    frames
+        .try_reserve(1)
+        .map_err(|_| error("call frame allocation failed", span))?;
+    frames.push(next);
+    *live_slots = next_slots;
+    Ok(id)
+}
+
 pub fn execute(module: &Module) -> Result<Execution, Diagnostic> {
     execute_with_options(module, &Options::default())
 }
@@ -1747,7 +2067,11 @@ pub fn execute_with_resources_and_memory_stats(
 }
 fn contains_aggregate(ty: &ValueType) -> bool {
     match ty {
-        ValueType::Struct { .. } | ValueType::Enum { .. } | ValueType::Place(_) => true,
+        ValueType::Struct { .. }
+        | ValueType::Enum { .. }
+        | ValueType::Weak { .. }
+        | ValueType::Function(_)
+        | ValueType::Place(_) => true,
         ValueType::Nullable(t)
         | ValueType::Array { element: t, .. }
         | ValueType::List { element: t }
@@ -1763,16 +2087,26 @@ fn execute_inner(
     resources: &std::collections::BTreeMap<String, Vec<u8>>,
 ) -> Result<Execution, Diagnostic> {
     verify::verify(module)?;
-    // Retain only target depths, not full verifier CFG/context matrices.
-    let depths = module
+    // Retain only compact target depths, not full verifier CFG/context matrices.
+    // Functions without outward transfers never consult the table.
+    let depths: Vec<Vec<u8>> = module
         .functions
         .iter()
-        .map(|f| {
-            Ok(super::control::analyze(module, f)?
+        .map(|f| -> Result<Vec<u8>, Diagnostic> {
+            if !f
+                .code
+                .iter()
+                .any(|instruction| matches!(instruction.op, Op::Transfer { .. }))
+            {
+                return Ok(Vec::new());
+            }
+            super::control::analyze(module, f)?
                 .contexts
                 .iter()
-                .map(Vec::len)
-                .collect::<Vec<_>>())
+                .map(|context| {
+                    u8::try_from(context.len()).map_err(|_| error("control depth overflow", f.span))
+                })
+                .collect()
         })
         .collect::<Result<Vec<_>, Diagnostic>>()?;
     let managed = module
@@ -1805,6 +2139,14 @@ fn execute_inner(
                             | Op::StorePlace { .. }
                             | Op::PlaceField { .. }
                             | Op::PlaceIndex { .. }
+                            | Op::WeakNew { .. }
+                            | Op::WeakGet { .. }
+                            | Op::Closure { .. }
+                            | Op::MakeFunction { .. }
+                            | Op::BindMethod { .. }
+                            | Op::MakeClosure { .. }
+                            | Op::CoerceCallable { .. }
+                            | Op::CallValue { .. }
                     )
                 })
         })
@@ -1843,6 +2185,7 @@ fn execute_inner(
     let mut pending = None;
     let mut control_units = 0usize;
     let mut host_arguments: Vec<Value> = Vec::new();
+    let mut native_arguments: Vec<Value> = Vec::new();
     let mut frame_pool: Vec<Vec<Option<Value>>> = Vec::new();
     loop {
         if pending.is_some() {
@@ -1989,7 +2332,179 @@ fn execute_inner(
                         .clone();
                     frame.set(*dst, value, span)?;
                 }
-                Op::Throws | Op::Method => {}
+                Op::Throws | Op::Method | Op::Closure { .. } => {}
+                Op::MakeFunction { dst, function: id } => {
+                    let ValueType::Function(signature) = function.registers[*dst as usize].clone()
+                    else {
+                        return Err(error("function value destination is not callable", span));
+                    };
+                    let target = module
+                        .functions
+                        .get(*id as usize)
+                        .ok_or_else(|| error("function value ID out of bounds", span))?;
+                    let receipt = budget.callable_receipt(0, span)?;
+                    let callable = Rc::new(CallableValue {
+                        kind: CallableKind::Named {
+                            function: *id,
+                            name: function_display_name(&target.name),
+                            receiver: None,
+                        },
+                        signature,
+                        _receipt: receipt,
+                    });
+                    frame.set(*dst, Value::Function(callable), span)?;
+                }
+                Op::BindMethod {
+                    dst,
+                    function: id,
+                    receiver,
+                    place,
+                } => {
+                    let ValueType::Function(signature) = function.registers[*dst as usize].clone()
+                    else {
+                        return Err(error("bound method destination is not callable", span));
+                    };
+                    let target = module
+                        .functions
+                        .get(*id as usize)
+                        .ok_or_else(|| error("bound method ID out of bounds", span))?;
+                    let receiver_value = if *place {
+                        let handle =
+                            place_handle(frame.get(*receiver, span)?, "method binding", span)?;
+                        let value = resolve_place(&handle, span)?;
+                        let snapshot = budget.shallow_copy(&value, span)?;
+                        BoundReceiver {
+                            snapshot,
+                            place: Some(handle),
+                        }
+                    } else {
+                        BoundReceiver {
+                            snapshot: frame.get(*receiver, span)?.clone(),
+                            place: None,
+                        }
+                    };
+                    let receipt = budget.callable_receipt(0, span)?;
+                    let callable = Rc::new(CallableValue {
+                        kind: CallableKind::Named {
+                            function: *id,
+                            name: function_display_name(&target.name),
+                            receiver: Some(receiver_value),
+                        },
+                        signature,
+                        _receipt: receipt,
+                    });
+                    frame.set(*dst, Value::Function(callable), span)?;
+                }
+                Op::MakeClosure {
+                    dst,
+                    function: id,
+                    captures,
+                    kinds,
+                } => {
+                    let ValueType::Function(signature) = function.registers[*dst as usize].clone()
+                    else {
+                        return Err(error("closure destination is not callable", span));
+                    };
+                    let target = module
+                        .functions
+                        .get(*id as usize)
+                        .ok_or_else(|| error("closure function ID out of bounds", span))?;
+                    if target.params.len() != signature.params.len() + captures.len() {
+                        return Err(error("closure capture count mismatch", span));
+                    }
+                    if kinds
+                        .iter()
+                        .any(|kind| matches!(kind, &CaptureKind::Borrowed))
+                    {
+                        return Err(error(
+                            "closures capturing ref parameter views are not implemented (views must not escape)",
+                            span,
+                        ));
+                    }
+                    let mut values = Vec::new();
+                    values
+                        .try_reserve_exact(captures.len())
+                        .map_err(|_| error("closure capture allocation failed", span))?;
+                    for (source, kind) in captures.iter().zip(kinds) {
+                        let value = match *kind {
+                            CaptureKind::Copy => {
+                                let copied = budget.copy(frame.get(*source, span)?, span)?;
+                                Value::Place(PlaceValue::root(copied))
+                            }
+                            CaptureKind::SharedCell => match frame.get(*source, span)? {
+                                Value::Place(place) => Value::Place(place.clone()),
+                                _ => {
+                                    return Err(error(
+                                        "shared closure capture requires a location",
+                                        span,
+                                    ));
+                                }
+                            },
+                            CaptureKind::Borrowed => unreachable!("rejected above"),
+                        };
+                        values.push(value);
+                    }
+                    let capture_bytes = values
+                        .capacity()
+                        .checked_mul(size_of::<Value>())
+                        .ok_or_else(|| error("closure capture allocation overflow", span))?;
+                    let receipt = budget.callable_receipt(capture_bytes, span)?;
+                    let callable = Rc::new(CallableValue {
+                        kind: CallableKind::Closure {
+                            function: *id,
+                            captures: values,
+                        },
+                        signature,
+                        _receipt: receipt,
+                    });
+                    frame.set(*dst, Value::Function(callable), span)?;
+                }
+                Op::CoerceCallable { dst, src } => {
+                    let ValueType::Function(signature) = function.registers[*dst as usize].clone()
+                    else {
+                        return Err(error("callable coercion destination is not callable", span));
+                    };
+                    let Value::Function(value) = frame.get(*src, span)?.clone() else {
+                        return Err(error("callable coercion requires a function value", span));
+                    };
+                    // Reference closure identity survives a throws-only
+                    // widening; parameter/return widening creates a new value.
+                    let reuse = matches!(&value.kind, CallableKind::Closure { .. })
+                        && value.signature.params == signature.params
+                        && value.signature.return_type == signature.return_type;
+                    let value = if reuse || value.signature == signature {
+                        value
+                    } else {
+                        let receipt = budget.callable_receipt(0, span)?;
+                        Rc::new(CallableValue {
+                            kind: value.kind.clone(),
+                            signature,
+                            _receipt: receipt,
+                        })
+                    };
+                    frame.set(*dst, Value::Function(value), span)?;
+                }
+                Op::CallValue {
+                    dst,
+                    callee: target,
+                    args,
+                } => {
+                    let entered = enter_callable_frame(
+                        module,
+                        &mut frames,
+                        &mut frame_pool,
+                        &mut budget,
+                        options,
+                        &mut live_slots,
+                        *dst,
+                        *target,
+                        args,
+                        span,
+                    )?;
+                    if let Some(native) = dispatcher.as_deref_mut() {
+                        native.on_vm_entry(module, entered);
+                    }
+                }
                 Op::Panic { src } => {
                     let mut message = String::from("panic: ");
                     fmt::write(
@@ -2049,6 +2564,9 @@ fn execute_inner(
                         &mut output,
                     );
                     host_arguments.clear();
+                    if host_arguments.capacity() > ARGUMENT_RETAIN {
+                        host_arguments = Vec::new();
+                    }
                     match outcome? {
                         host::HostOutcome::Value(value) => frame.set(*dst, value, span)?,
                         host::HostOutcome::Throw(value) => {
@@ -2115,7 +2633,7 @@ fn execute_inner(
                 Op::Transfer { target } => {
                     pending = Some(Pending::Jump {
                         target: *target as usize,
-                        depth: depths[frame.function][*target as usize],
+                        depth: usize::from(depths[frame.function][*target as usize]),
                     })
                 }
                 Op::Trap { message } => return Err(Diagnostic::new(message.clone(), span)),
@@ -2336,14 +2854,18 @@ fn execute_inner(
                         return Err(error("callee parameter ABI mismatch", span));
                     }
                     // Native kernels only expose scalar ABI values; build their
-                    // argument vector lazily. Ordinary VM calls fill the callee
-                    // register array directly, avoiding one allocation per call.
+                    // argument vector lazily and reuse a bounded per-execution
+                    // scratch buffer. Ordinary VM calls fill the callee register
+                    // array directly, avoiding one allocation per call.
                     let mut native_values: Option<Vec<Value>> = None;
                     if !managed[id] && dispatcher.is_some() {
-                        let mut values = Vec::new();
-                        values
-                            .try_reserve_exact(count)
-                            .map_err(|_| error("call argument allocation failed", span))?;
+                        let mut values = std::mem::take(&mut native_arguments);
+                        values.clear();
+                        if values.capacity() < count {
+                            values
+                                .try_reserve_exact(count)
+                                .map_err(|_| error("call argument allocation failed", span))?;
+                        }
                         let caller = frames.last().ok_or_else(|| error("missing caller", span))?;
                         if let Some(receiver) = receiver {
                             values.push(caller.get(receiver, span)?.clone());
@@ -2371,6 +2893,10 @@ fn execute_inner(
                                     .last_mut()
                                     .ok_or_else(|| error("missing caller", span))?
                                     .set(*dst, value, span)?;
+                                values.clear();
+                                if values.capacity() <= ARGUMENT_RETAIN {
+                                    native_arguments = values;
+                                }
                                 return Ok(());
                             }
                             check_limit(
@@ -2398,8 +2924,11 @@ fn execute_inner(
                             .try_reserve_exact(callee.registers.len())
                             .map_err(|_| error("register allocation failed", span))?;
                     }
-                    if let Some(values) = native_values {
-                        registers.extend(values.into_iter().map(Some));
+                    if let Some(mut values) = native_values {
+                        registers.extend(values.drain(..).map(Some));
+                        if values.capacity() <= ARGUMENT_RETAIN {
+                            native_arguments = values;
+                        }
                     } else {
                         let caller = frames.last().ok_or_else(|| error("missing caller", span))?;
                         if let Some(receiver) = receiver {
@@ -2468,6 +2997,45 @@ fn execute_inner(
                 }
                 Op::Clone { dst, src } => {
                     let value = budget.snapshot(frame.get(*src, span)?, true, 0, span)?;
+                    frame.set(*dst, value, span)?;
+                }
+                Op::WeakNew { dst, src } => {
+                    let target = match frame.get(*src, span)? {
+                        Value::List(list) => WeakTarget::List(Rc::downgrade(list)),
+                        Value::Slice(slice) => WeakTarget::View {
+                            storage: Rc::downgrade(&slice.storage),
+                            start: slice.start,
+                            len: slice.len,
+                        },
+                        Value::Function(callable)
+                            if matches!(&callable.kind, CallableKind::Closure { .. }) =>
+                        {
+                            WeakTarget::Closure(Rc::downgrade(callable))
+                        }
+                        Value::Function(_) => {
+                            return Err(error(
+                                "weak requires a managed List, View, or Closure; function is not supported",
+                                span,
+                            ));
+                        }
+                        _ => {
+                            return Err(error(
+                                "weak requires a managed List, View, or Closure target",
+                                span,
+                            ));
+                        }
+                    };
+                    let ValueType::Weak { target: ty } = &function.registers[*dst as usize] else {
+                        return Err(error("weak destination is not Weak", span));
+                    };
+                    let target_type = (**ty).clone();
+                    frame.set(*dst, Value::Weak(WeakValue::new(target, target_type)), span)?;
+                }
+                Op::WeakGet { dst, src } => {
+                    let Value::Weak(weak) = frame.get(*src, span)? else {
+                        return Err(error("get requires a Weak value", span));
+                    };
+                    let value = weak.get();
                     frame.set(*dst, value, span)?;
                 }
                 Op::Snapshot { dst, src } => {
@@ -2680,6 +3248,11 @@ fn value_matches_type(value: &Value, ty: &ValueType) -> bool {
         (Value::Float32(_), ValueType::Float { bits: 32 })
         | (Value::Float64(_), ValueType::Float { bits: 64 }) => true,
         (Value::String(_), ValueType::String) | (Value::Error(_), ValueType::Error) => true,
+        (Value::Function(value), ValueType::Function(callable)) => {
+            &value.signature == callable
+                || super::ir::callable_compatible(&value.signature, callable)
+        }
+        (Value::Weak(weak), ValueType::Weak { target }) => target.as_ref() == weak.target_type(),
         (Value::Enum(value), ty @ ValueType::Enum { variants, .. }) => {
             if value.layout.as_ref() != ty {
                 return false;

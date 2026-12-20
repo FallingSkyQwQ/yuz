@@ -495,8 +495,11 @@ fn deferred_closure_capture_analysis_also_uses_registration_binding_order() {
     let source = "func main(){const value=7;const f=func(){defer{std.io.println(value);}const value=\"later\";};f();}";
     let p = yuz::compile(source).unwrap();
     assert_eq!(yuz::runtime::execute(&p).unwrap().stdout, "7\n");
-    assert!(matches!(
-        lower::lower(&p, "main"),
-        Err(LowerError::Unsupported(_))
-    ));
+    let module = lower::lower(&p, "main").unwrap();
+    verify::verify(&module).unwrap();
+    let stats = execute::MemoryStats::default();
+    let actual = execute::execute_with_memory_stats(&module, &Options::default(), &stats).unwrap();
+    assert_eq!(actual.stdout, "7\n");
+    drop(actual);
+    assert_eq!((stats.live_bytes(), stats.live_allocations()), (0, 0));
 }

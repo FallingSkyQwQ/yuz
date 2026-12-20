@@ -20,20 +20,19 @@ pub(super) fn validate(call: HostCall, args: &[T], result: &T) -> Result<(), &'s
             P::Bool => *actual == T::Bool,
             P::String => *actual == T::String,
             P::StringView => {
-                *actual
-                    == T::Slice {
-                        element: Box::new(T::String),
-                    }
+                matches!(actual, T::Slice { element } if matches!(element.as_ref(), T::String))
             }
-            P::ByteView => {
-                *actual
-                    == T::Slice {
-                        element: Box::new(T::Int {
+            P::ByteView => matches!(
+                actual,
+                T::Slice { element }
+                    if matches!(
+                        element.as_ref(),
+                        T::Int {
                             bits: 8,
-                            signed: false,
-                        }),
-                    }
-            }
+                            signed: false
+                        }
+                    )
+            ),
             _ => return Err("invalid direct host parameter contract"),
         };
         if !valid {

@@ -30,6 +30,9 @@ fn charge(f: &Function, work: &mut usize, amount: usize) -> Result<(), Diagnosti
     }
     Ok(())
 }
+pub(crate) fn analyze_edges(module: &Module, f: &Function) -> Result<Vec<Vec<Edge>>, Diagnostic> {
+    analyze(module, f).map(|flow| flow.edges)
+}
 pub(crate) fn analyze(module: &Module, f: &Function) -> Result<Flow, Diagnostic> {
     let n = f.code.len();
     let mut contexts = Vec::with_capacity(n);
@@ -51,10 +54,14 @@ pub(crate) fn analyze(module: &Module, f: &Function) -> Result<Flow, Diagnostic>
         }
         contexts.push(stack.clone());
         match &i.op {
-            Op::Method
+            Op::Method | Op::Closure { .. }
                 if pc != usize::from(matches!(f.code.first().map(|i| &i.op), Some(Op::Throws))) =>
             {
-                return Err(err(f, pc, "Method must be at function entry after Throws"));
+                return Err(err(
+                    f,
+                    pc,
+                    "Method/Closure must be at function entry after Throws",
+                ));
             }
             Op::Throws if pc != 0 => {
                 return Err(err(f, pc, "Throws must be the first instruction"));
@@ -129,18 +136,25 @@ pub(crate) fn analyze(module: &Module, f: &Function) -> Result<Flow, Diagnostic>
     // Infer the structural definition region for every temporary as well as
     // named owners. A forged capture list cannot hide an outer unowned register
     // from lifetime or must-init by just omitting it from preserve metadata.
-    let mut origins: Vec<Option<Vec<usize>>> = vec![None; f.registers.len()];
+    // Store a prefix of the first defining context instead of cloning that
+    // context per register.
+    let mut origins: Vec<Option<(usize, usize)>> = vec![None; f.registers.len()];
     for origin in origins.iter_mut().take(f.params.len()) {
-        *origin = Some(vec![]);
+        *origin = Some((0, 0));
     }
     for (pc, i) in f.code.iter().enumerate() {
         if let Some(r) = verify::destination(&i.op) {
             let ctx = &contexts[pc];
-            match &mut origins[r as usize] {
-                None => origins[r as usize] = Some(ctx.clone()),
-                Some(origin) => {
-                    let common = origin.iter().zip(ctx).take_while(|(a, b)| a == b).count();
-                    origin.truncate(common);
+            match origins[r as usize] {
+                None => origins[r as usize] = Some((pc, ctx.len())),
+                Some((first_pc, len)) => {
+                    let limit = len.min(ctx.len());
+                    let common = contexts[first_pc][..limit]
+                        .iter()
+                        .zip(ctx)
+                        .take_while(|(a, b)| a == b)
+                        .count();
+                    origins[r as usize] = Some((first_pc, common));
                 }
             }
             charge(f, &mut work, ctx.len() + 1)?;
@@ -149,6 +163,7 @@ pub(crate) fn analyze(module: &Module, f: &Function) -> Result<Flow, Diagnostic>
     let structured = f.code.iter().any(|i| matches!(i.op, Op::ScopeEnter { .. }));
     let fallible = matches!(f.code.first().map(|i| &i.op), Some(Op::Throws));
     let mut edges = vec![Vec::new(); n];
+    let mut operands = Vec::new();
     for (pc, i) in f.code.iter().enumerate() {
         let ctx = &contexts[pc];
         if let Op::Drop { src } = i.op {
@@ -166,7 +181,7 @@ pub(crate) fn analyze(module: &Module, f: &Function) -> Result<Flow, Diagnostic>
         }
         // Every read/write of an outer binding in a cleanup must appear in its
         // capture contract, including write-only mutations and nested bodies.
-        let mut operands = Vec::new();
+        operands.clear();
         verify::reads(&i.op, |r| operands.push(r));
         if let Some(r) = verify::destination(&i.op) {
             operands.push(r);
@@ -184,9 +199,9 @@ pub(crate) fn analyze(module: &Module, f: &Function) -> Result<Flow, Diagnostic>
                     charge(f, &mut work, 1)?;
                     let outer = (r as usize) < f.params.len()
                         || owners[r as usize].is_some_and(|owner| owner < start)
-                        || origins[r as usize]
-                            .as_ref()
-                            .is_some_and(|origin| !origin.contains(&start));
+                        || origins[r as usize].is_some_and(|(origin_pc, origin_len)| {
+                            origin_len == 0 || !contexts[origin_pc][..origin_len].contains(&start)
+                        });
                     if outer && captures.binary_search(&r).is_err() {
                         return Err(err(f, pc, "cleanup uses an undeclared captured binding"));
                     }
@@ -288,12 +303,18 @@ pub(crate) fn analyze(module: &Module, f: &Function) -> Result<Flow, Diagnostic>
         let throws = matches!(i.op, Op::Throw { .. } | Op::ReadText { .. })
             || matches!(&i.op, Op::HostCall { call, .. } if call.contract().throws())
             || match i.op {
-                Op::Call { function, .. } | Op::MethodCall { function, .. } => matches!(
-                    module.functions[function as usize]
-                        .code
-                        .first()
-                        .map(|i| &i.op),
-                    Some(Op::Throws)
+                Op::Call { function, .. } | Op::MethodCall { function, .. } => {
+                    matches!(
+                        module.functions[function as usize]
+                            .code
+                            .first()
+                            .map(|i| &i.op),
+                        Some(Op::Throws)
+                    )
+                }
+                Op::CallValue { callee, .. } => matches!(
+                    f.registers.get(callee as usize),
+                    Some(ValueType::Function(signature)) if signature.throws
                 ),
                 _ => false,
             };

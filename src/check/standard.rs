@@ -168,17 +168,17 @@ pub(super) fn prepare(program: &mut Program) -> Result<()> {
         shadowed: declared,
     };
     for item in &mut program.items {
-        let saved = canonicalizer.shadowed.clone();
+        let mut added = Vec::new();
         match item {
             Item::Function(f) => canonicalizer.function(f),
             Item::Struct(s) => {
-                canonicalizer.generics(&mut s.generics);
+                canonicalizer.generics(&mut s.generics, &mut added);
                 for field in &mut s.fields {
                     canonicalizer.ty(&mut field.ty);
                 }
             }
             Item::Enum(e) => {
-                canonicalizer.generics(&mut e.generics);
+                canonicalizer.generics(&mut e.generics, &mut added);
                 for variant in &mut e.variants {
                     for t in &mut variant.payload {
                         canonicalizer.ty(t);
@@ -186,7 +186,7 @@ pub(super) fn prepare(program: &mut Program) -> Result<()> {
                 }
             }
             Item::Impl(i) => {
-                canonicalizer.generics(&mut i.generics);
+                canonicalizer.generics(&mut i.generics, &mut added);
                 canonicalizer.ty(&mut i.target);
                 if let Some(t) = &mut i.interface {
                     canonicalizer.ty(t);
@@ -196,14 +196,14 @@ pub(super) fn prepare(program: &mut Program) -> Result<()> {
                 }
             }
             Item::Interface(i) => {
-                canonicalizer.generics(&mut i.generics);
+                canonicalizer.generics(&mut i.generics, &mut added);
                 for f in &mut i.methods {
                     canonicalizer.function(f);
                 }
             }
             Item::Use(_) => {}
         }
-        canonicalizer.shadowed = saved;
+        canonicalizer.remove_added(&added);
     }
     for record in crate::stdlib::RECORDS {
         let definition = record.definition(Span::default());
@@ -239,29 +239,34 @@ struct Records {
 }
 impl Records {
     fn canonical(&self, name: &str) -> Option<&'static str> {
+        let root = name.find("::").map_or(name, |index| &name[..index]);
+        if self.shadowed.contains(root) {
+            return None;
+        }
+        if !self.aliases.contains_key(root) {
+            return crate::stdlib::record_contract(name).map(|r| r.name);
+        }
         let mut name = name.to_owned();
         let mut seen = BTreeSet::new();
         for _ in 0..32 {
-            let first = name.split("::").next()?.to_owned();
+            let split = name.find("::");
+            let first = split.map_or(name.as_str(), |index| &name[..index]);
             // User types and generic names in the type namespace win over imports,
             // including when they name the root of a qualified path.
-            if self.shadowed.contains(&first) {
+            if self.shadowed.contains(first) {
                 return None;
             }
-            let Some(alias) = self.aliases.get(&first) else {
+            let Some(alias) = self.aliases.get(first) else {
                 break;
             };
-            if !seen.insert(first.clone()) {
+            if !seen.insert(first.to_owned()) {
                 return None;
             }
-            let rest = name
-                .split("::")
-                .skip(1)
-                .map(str::to_owned)
-                .collect::<Vec<_>>();
-            let mut expanded = alias.split("::").map(str::to_owned).collect::<Vec<_>>();
-            expanded.extend(rest);
-            name = expanded.join("::");
+            let rest = split.map_or("", |index| &name[index..]);
+            let mut expanded = String::with_capacity(alias.len() + rest.len());
+            expanded.push_str(alias);
+            expanded.push_str(rest);
+            name = expanded;
         }
         crate::stdlib::record_contract(&name).map(|r| r.name)
     }
@@ -285,9 +290,11 @@ impl Records {
             _ => {}
         }
     }
-    fn generics(&mut self, generics: &mut [GenericParam]) {
+    fn generics(&mut self, generics: &mut [GenericParam], added: &mut Vec<String>) {
         for g in generics.iter() {
-            self.shadowed.insert(g.name.clone());
+            if self.shadowed.insert(g.name.clone()) {
+                added.push(g.name.clone());
+            }
         }
         for g in generics {
             for bound in &mut g.bounds {
@@ -295,15 +302,20 @@ impl Records {
             }
         }
     }
+    fn remove_added(&mut self, added: &[String]) {
+        for name in added {
+            self.shadowed.remove(name);
+        }
+    }
     fn function(&mut self, f: &mut Function) {
-        let saved = self.shadowed.clone();
-        self.generics(&mut f.generics);
+        let mut added = Vec::new();
+        self.generics(&mut f.generics, &mut added);
         for p in &mut f.params {
             self.ty(&mut p.ty);
         }
         self.ty(&mut f.return_type);
         self.body(&mut f.body);
-        self.shadowed = saved;
+        self.remove_added(&added);
     }
     fn body(&self, statements: &mut [Stmt]) {
         for s in statements {

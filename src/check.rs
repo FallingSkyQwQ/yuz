@@ -83,42 +83,60 @@ fn name(ty: &Type) -> &str {
         Type::Function(_) => "function",
     }
 }
-fn norm(ty: &Type) -> Type {
+fn norm_name(name: &str) -> &str {
+    match name {
+        "int" | "int64" => "i64",
+        "int8" => "i8",
+        "int16" => "i16",
+        "int32" => "i32",
+        "uint8" => "u8",
+        "uint16" => "u16",
+        "uint32" => "u32",
+        "uint64" => "u64",
+        "float32" => "f32",
+        "float64" | "float" => "f64",
+        _ => name,
+    }
+}
+fn normalized_name(ty: &Type) -> &str {
     match ty {
-        Type::Named(n, args) => Type::Named(
-            match n.as_str() {
-                "int" | "int64" => "i64",
-                "int8" => "i8",
-                "int16" => "i16",
-                "int32" => "i32",
-                "uint8" => "u8",
-                "uint16" => "u16",
-                "uint32" => "u32",
-                "uint64" => "u64",
-                "float32" => "f32",
-                "float64" => "f64",
-                "float" => "f64",
-                _ => n,
-            }
-            .to_string(),
-            args.iter().map(norm).collect(),
-        ),
-        Type::Slice(t) => Type::Slice(Box::new(norm(t))),
-        Type::Array(t, n) => Type::Array(Box::new(norm(t)), *n),
-        Type::Nullable(t) => Type::Nullable(Box::new(norm(t))),
-        Type::Function(f) => Type::Function(f.map_types(norm)),
-        t => t.clone(),
+        Type::Named(name, _) => norm_name(name),
+        _ => name(ty),
+    }
+}
+fn norm_eq(a: &Type, b: &Type) -> bool {
+    match (a, b) {
+        (Type::Named(an, aa), Type::Named(bn, ba)) => {
+            norm_name(an) == norm_name(bn)
+                && aa.len() == ba.len()
+                && aa.iter().zip(ba).all(|(a, b)| norm_eq(a, b))
+        }
+        (Type::Slice(a), Type::Slice(b)) | (Type::Nullable(a), Type::Nullable(b)) => norm_eq(a, b),
+        (Type::Array(a, n), Type::Array(b, m)) => n == m && norm_eq(a, b),
+        (Type::Function(a), Type::Function(b)) => {
+            a.throws == b.throws
+                && a.params.len() == b.params.len()
+                && a.params
+                    .iter()
+                    .zip(&b.params)
+                    .all(|(a, b)| a.mutable == b.mutable && norm_eq(&a.ty, &b.ty))
+                && norm_eq(&a.return_type, &b.return_type)
+        }
+        (Type::Unit, Type::Unit) | (Type::Infer, Type::Infer) => true,
+        (Type::Dyn(a), Type::Dyn(b)) => a == b,
+        _ => false,
     }
 }
 fn compatible(a: &Type, b: &Type) -> bool {
-    let (a, b) = (norm(a), norm(b));
-    match (&a, &b) {
+    match (a, b) {
         (Type::Infer, _) | (_, Type::Infer) => true,
-        (Type::Nullable(_), Type::Named(n, _)) if n == "__null" => true,
+        (Type::Nullable(_), Type::Named(n, _)) if norm_name(n) == "__null" => true,
         (Type::Nullable(e), Type::Nullable(a)) => compatible(e, a),
         (Type::Nullable(e), a) => compatible(e, a),
         (Type::Named(an, aa), Type::Named(bn, ba)) => {
-            an == bn && aa.len() == ba.len() && aa.iter().zip(ba).all(|(a, b)| norm(a) == norm(b))
+            norm_name(an) == norm_name(bn)
+                && aa.len() == ba.len()
+                && aa.iter().zip(ba).all(|(a, b)| norm_eq(a, b))
         }
         (Type::Function(expected), Type::Function(actual)) => {
             expected.params.len() == actual.params.len()
@@ -126,27 +144,27 @@ fn compatible(a: &Type, b: &Type) -> bool {
                     .params
                     .iter()
                     .zip(&actual.params)
-                    .all(|(e, a)| e.mutable == a.mutable && norm(&e.ty) == norm(&a.ty))
+                    .all(|(e, a)| e.mutable == a.mutable && norm_eq(&e.ty, &a.ty))
                 && compatible(&expected.return_type, &actual.return_type)
                 && (expected.throws || !actual.throws)
         }
         (Type::Slice(a), Type::Slice(b)) => same_storage(a, b),
         (Type::Array(a, n), Type::Array(b, m)) => n == m && same_storage(a, b),
         (Type::Slice(a), Type::Array(b, _)) => same_storage(a, b),
-        (Type::Slice(a), Type::Named(n, args)) if n == "List" && args.len() == 1 => {
+        (Type::Slice(a), Type::Named(n, args)) if norm_name(n) == "List" && args.len() == 1 => {
             same_storage(a, &args[0])
         }
-        _ => a == b,
+        _ => norm_eq(a, b),
     }
 }
 fn integer(t: &Type) -> bool {
     matches!(
-        name(&norm(t)),
+        normalized_name(t),
         "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64"
     )
 }
 fn numeric(t: &Type) -> bool {
-    integer(t) || matches!(name(&norm(t)), "f32" | "f64")
+    integer(t) || matches!(normalized_name(t), "f32" | "f64")
 }
 // Nullable annotations give literals a concrete value type, not nullable operands.
 fn non_nullable(mut ty: &Type) -> &Type {
@@ -212,7 +230,7 @@ fn inference_known(ty: &Type) -> bool {
     }
 }
 fn same_storage(a: &Type, b: &Type) -> bool {
-    inference_known(a) && inference_known(b) && norm(a) == norm(b)
+    inference_known(a) && inference_known(b) && norm_eq(a, b)
 }
 fn match_instance(
     pattern: &Type,
@@ -220,21 +238,21 @@ fn match_instance(
     names: &BTreeSet<String>,
     bindings: &mut BTreeMap<String, Type>,
 ) -> bool {
-    let (pattern, actual) = (norm(pattern), norm(actual));
-    match (&pattern, &actual) {
-        (Type::Named(n, args), actual) if args.is_empty() && names.contains(n) => {
+    match (pattern, actual) {
+        (Type::Named(n, args), actual) if args.is_empty() && names.contains(norm_name(n)) => {
             if !inference_known(actual) {
                 return false;
             }
-            if let Some(bound) = bindings.get(n) {
+            let name = norm_name(n);
+            if let Some(bound) = bindings.get(name) {
                 same_storage(bound, actual)
             } else {
-                bindings.insert(n.clone(), actual.clone());
+                bindings.insert(name.to_owned(), norm_type(actual));
                 true
             }
         }
         (Type::Named(n, a), Type::Named(m, b)) => {
-            n == m
+            norm_name(n) == norm_name(m)
                 && a.len() == b.len()
                 && a.iter()
                     .zip(b)
@@ -252,7 +270,20 @@ fn match_instance(
                 })
                 && match_instance(&a.return_type, &b.return_type, names, bindings)
         }
-        _ => same_storage(&pattern, &actual),
+        _ => same_storage(pattern, actual),
+    }
+}
+fn norm_type(ty: &Type) -> Type {
+    match ty {
+        Type::Named(name, args) => Type::Named(
+            norm_name(name).to_string(),
+            args.iter().map(norm_type).collect(),
+        ),
+        Type::Slice(inner) => Type::Slice(Box::new(norm_type(inner))),
+        Type::Array(inner, len) => Type::Array(Box::new(norm_type(inner)), *len),
+        Type::Nullable(inner) => Type::Nullable(Box::new(norm_type(inner))),
+        Type::Function(function) => Type::Function(function.map_types(norm_type)),
+        other => other.clone(),
     }
 }
 fn specialize(function: &Function, bindings: &BTreeMap<String, Type>) -> Function {
@@ -383,11 +414,11 @@ fn check_identified(program: &Program) -> Result<SemanticModel> {
             }
             if let Some(interface) = &i.interface {
                 if c.implementations.iter().any(|existing| {
-                    norm(&existing.target) == norm(&i.target)
+                    norm_eq(&existing.target, &i.target)
                         && existing
                             .interface
                             .as_ref()
-                            .is_some_and(|t| norm(t) == norm(interface))
+                            .is_some_and(|t| norm_eq(t, interface))
                 }) {
                     return Err(err("duplicate interface implementation", i.span));
                 }
@@ -692,11 +723,31 @@ impl Checker<'_> {
         generics: &[GenericParam],
         bindings: &BTreeMap<String, Type>,
     ) -> Type {
-        let mut bindings = bindings.clone();
-        for generic in generics {
-            bindings.entry(generic.name.clone()).or_insert(Type::Infer);
+        fn fill(ty: &Type, generics: &[GenericParam], bindings: &BTreeMap<String, Type>) -> Type {
+            match ty {
+                Type::Named(name, args) if args.is_empty() => {
+                    if let Some(bound) = bindings.get(name) {
+                        bound.clone()
+                    } else if generics.iter().any(|generic| &generic.name == name) {
+                        Type::Infer
+                    } else {
+                        ty.clone()
+                    }
+                }
+                Type::Named(name, args) => Type::Named(
+                    name.clone(),
+                    args.iter().map(|ty| fill(ty, generics, bindings)).collect(),
+                ),
+                Type::Slice(ty) => Type::Slice(Box::new(fill(ty, generics, bindings))),
+                Type::Array(ty, len) => Type::Array(Box::new(fill(ty, generics, bindings)), *len),
+                Type::Nullable(ty) => Type::Nullable(Box::new(fill(ty, generics, bindings))),
+                Type::Function(function) => {
+                    Type::Function(function.map_types(|ty| fill(&ty, generics, bindings)))
+                }
+                _ => ty.clone(),
+            }
         }
-        subst(pattern, &bindings)
+        fill(pattern, generics, bindings)
     }
     fn valid_type_arguments(
         &self,
@@ -797,7 +848,7 @@ impl Checker<'_> {
         if depth > 32 || !inference_known(actual) || !inference_known(interface) {
             return false;
         }
-        if norm(actual) == norm(interface) {
+        if norm_eq(actual, interface) {
             return true;
         }
         if let Type::Named(n, args) = actual
@@ -805,7 +856,7 @@ impl Checker<'_> {
             && self
                 .generic_bounds
                 .get(n)
-                .is_some_and(|bounds| bounds.iter().any(|b| norm(b) == norm(interface)))
+                .is_some_and(|bounds| bounds.iter().any(|b| norm_eq(b, interface)))
         {
             return true;
         }
@@ -820,7 +871,7 @@ impl Checker<'_> {
                 return false;
             }
             let implemented = subst(implementation.interface.as_ref().unwrap(), &bindings);
-            norm(&implemented) == norm(interface)
+            norm_eq(&implemented, interface)
                 && implementation.generics.iter().all(|g| {
                     bindings.get(&g.name).is_some_and(|t| {
                         g.bounds
@@ -839,7 +890,7 @@ impl Checker<'_> {
             && args.is_empty()
         {
             for bound in self.generic_bounds.get(n).into_iter().flatten() {
-                if !instances.iter().any(|t| norm(t) == norm(bound)) {
+                if !instances.iter().any(|t| norm_eq(t, bound)) {
                     instances.push(bound.clone());
                 }
             }
@@ -854,7 +905,7 @@ impl Checker<'_> {
             if match_instance(&implementation.target, actual, &names, &mut bindings) {
                 let interface = subst(implementation.interface.as_ref().unwrap(), &bindings);
                 if self.satisfies(actual, &interface)
-                    && !instances.iter().any(|t| norm(t) == norm(&interface))
+                    && !instances.iter().any(|t| norm_eq(t, &interface))
                 {
                     instances.push(interface);
                 }
@@ -879,7 +930,7 @@ impl Checker<'_> {
             {
                 let mut inferred = bindings.clone();
                 unify(pattern, &instance, names, &mut inferred, span)?;
-                if norm(&subst(pattern, &inferred)) == norm(&instance) {
+                if norm_eq(&subst(pattern, &inferred), &instance) {
                     candidates.push(inferred);
                 }
             }
@@ -964,16 +1015,18 @@ impl Checker<'_> {
                         let a: Vec<_> = a
                             .bounds
                             .iter()
-                            .map(|t| norm(&subst(t, &actual_bindings)))
+                            .map(|t| subst(t, &actual_bindings))
                             .collect();
                         let b: Vec<_> = b
                             .bounds
                             .iter()
-                            .map(|t| norm(&subst(t, &required_bindings)))
+                            .map(|t| subst(t, &required_bindings))
                             .collect();
                         a.len() != b.len()
-                            || a.iter().any(|bound| !b.contains(bound))
-                            || b.iter().any(|bound| !a.contains(bound))
+                            || a.iter()
+                                .any(|bound| !b.iter().any(|other| norm_eq(bound, other)))
+                            || b.iter()
+                                .any(|bound| !a.iter().any(|other| norm_eq(bound, other)))
                     })
             {
                 return Err(err(
@@ -2009,10 +2062,14 @@ impl Checker<'_> {
         let base = self.semantics.expressions.get(&base.id)?;
         let mut place = base.place.clone()?;
         // A nullable proof narrows a read, never the underlying cell layout.
-        while let Type::Nullable(inner) = place.storage_type.clone() {
+        while matches!(place.storage_type, Type::Nullable(_)) {
             if matches!(base.ty, Type::Nullable(_)) {
                 return None;
             }
+            let Type::Nullable(inner) = std::mem::replace(&mut place.storage_type, Type::Unit)
+            else {
+                unreachable!("nullable storage type");
+            };
             place.projections.push(hir::Projection::NullablePayload);
             place.storage_type = *inner;
         }
@@ -2216,7 +2273,7 @@ impl Checker<'_> {
             }
             ExprKind::UInt(_) => {
                 if let Some(t) = expected.map(non_nullable)
-                    && name(&norm(t)) == "u64"
+                    && normalized_name(t) == "u64"
                 {
                     t.clone()
                 } else {
@@ -2228,7 +2285,7 @@ impl Checker<'_> {
             }
             ExprKind::Float(_) => expected
                 .map(non_nullable)
-                .filter(|t| matches!(name(&norm(t)), "f32" | "f64"))
+                .filter(|t| matches!(normalized_name(t), "f32" | "f64"))
                 .cloned()
                 .unwrap_or_else(|| Type::named("float")),
             ExprKind::Bool(_) => Type::named("bool"),
@@ -2667,32 +2724,33 @@ impl Checker<'_> {
         let mut name = path.join("::");
         let mut seen = BTreeSet::new();
         for _ in 0..32 {
-            let Some(first) = name.split("::").next().map(str::to_owned) else {
-                break;
-            };
-            if self.structs.contains_key(&first)
-                || self.enums.contains_key(&first)
-                || self.interfaces.contains_key(&first)
-                || self.generics.contains(&first)
+            let split = name.find("::");
+            let first = split.map_or(name.as_str(), |index| &name[..index]);
+            if self.structs.contains_key(first)
+                || self.enums.contains_key(first)
+                || self.interfaces.contains_key(first)
+                || self.generics.contains(first)
             {
                 break;
             }
-            let Some(alias) = self.aliases.get(&first) else {
+            let Some(alias) = self.aliases.get(first) else {
                 break;
             };
-            if !seen.insert(first) {
+            if !seen.insert(first.to_owned()) {
                 break;
             }
-            let rest = name
-                .split("::")
-                .skip(1)
-                .map(str::to_owned)
-                .collect::<Vec<_>>();
-            let mut expanded: Vec<String> = alias.split("::").map(str::to_owned).collect();
-            expanded.extend(rest);
-            name = expanded.join("::");
+            let rest = split.map_or("", |index| &name[index..]);
+            let mut expanded = String::with_capacity(alias.len() + rest.len());
+            expanded.push_str(alias);
+            expanded.push_str(rest);
+            name = expanded;
         }
-        name.trim_start_matches("std::").replace('.', "::")
+        let name = name.trim_start_matches("std::");
+        if name.contains('.') {
+            name.replace('.', "::")
+        } else {
+            name.to_owned()
+        }
     }
     fn call(
         &mut self,
@@ -2992,6 +3050,16 @@ impl Checker<'_> {
         if let Some(host) = crate::stdlib::HostCall::from_name(&canonical) {
             return self.host_call(host, args, span);
         }
+        if canonical == "clone" {
+            if !type_args.is_empty() {
+                return Err(err("builtin does not accept generic arguments", span));
+            }
+            if args.iter().any(|arg| arg.mutable) {
+                return Err(err("builtin does not accept ref arguments", span));
+            }
+            arity(args, 1, span)?;
+            return self.expr(&args[0].value, None);
+        }
         match canonical.as_str() {
             "weak" => {
                 arity(args, 1, span)?;
@@ -3134,7 +3202,7 @@ impl Checker<'_> {
                     return Err(err("math function requires numeric input", span));
                 }
                 for arg in &args[1..] {
-                    let literal = match name(&norm(&first)) {
+                    let literal = match normalized_name(&first) {
                         "f32" if signature != S::Same => {
                             crate::stdlib::float_literal(&arg.value, 32)
                         }
@@ -3146,7 +3214,7 @@ impl Checker<'_> {
                     let actual = self.expr(literal.as_ref().unwrap_or(&arg.value), Some(&first))?;
                     if signature == S::Same {
                         self.require(&first, &actual, span)?;
-                    } else if norm(&first) != norm(&actual) {
+                    } else if !norm_eq(&first, &actual) {
                         return Err(err(
                             "math operands must have exactly the same numeric type",
                             arg.value.span,
@@ -3390,7 +3458,7 @@ fn contains_control(body: &[Stmt]) -> bool {
 }
 
 fn literal_fits(value: i64, ty: &Type) -> bool {
-    match name(&norm(ty)) {
+    match normalized_name(ty) {
         "i8" => i8::try_from(value).is_ok(),
         "i16" => i16::try_from(value).is_ok(),
         "i32" => i32::try_from(value).is_ok(),

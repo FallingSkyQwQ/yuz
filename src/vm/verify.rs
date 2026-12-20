@@ -17,6 +17,23 @@ pub(crate) fn is_method(f: &Function) -> bool {
         || matches!(f.code.first().map(|i| &i.op), Some(Op::Throws))
             && matches!(f.code.get(1).map(|i| &i.op), Some(Op::Method))
 }
+fn is_fallible(f: &Function) -> bool {
+    matches!(f.code.first().map(|i| &i.op), Some(Op::Throws))
+}
+fn closure_captures(f: &Function) -> Option<u32> {
+    let index = usize::from(is_fallible(f));
+    match f.code.get(index).map(|i| &i.op) {
+        Some(Op::Closure { captures }) => Some(*captures),
+        _ => None,
+    }
+}
+fn parameter_type(param: &CallableParameter) -> ValueType {
+    if param.mutable {
+        ValueType::Place(Box::new(param.ty.clone()))
+    } else {
+        param.ty.clone()
+    }
+}
 fn err(message: impl Into<String>, span: Span) -> Diagnostic {
     Diagnostic::new(format!("bytecode verification: {}", message.into()), span)
 }
@@ -88,6 +105,21 @@ fn validate_type(
             ValueType::Nullable(element)
             | ValueType::Slice { element }
             | ValueType::List { element } => todo.push((element, depth + 1, product, false)),
+            ValueType::Function(callable) => {
+                for parameter in &callable.params {
+                    todo.push((&parameter.ty, depth + 1, 1, false));
+                }
+                todo.push((callable.return_type.as_ref(), depth + 1, 1, false));
+            }
+            ValueType::Weak { target } => {
+                if !matches!(
+                    target.as_ref(),
+                    ValueType::List { .. } | ValueType::Slice { .. } | ValueType::Function(_)
+                ) {
+                    return Err(err("Weak target must be List, View or Function", span));
+                }
+                todo.push((target, depth + 1, product, false));
+            }
             ValueType::Enum {
                 name,
                 arguments,
@@ -298,7 +330,14 @@ pub fn verify(module: &Module) -> Result<(), Diagnostic> {
                 | ValueType::Array { element: t, .. }
                 | ValueType::List { element: t }
                 | ValueType::Slice { element: t }
+                | ValueType::Weak { target: t }
                 | ValueType::Place(t) => todo.push(t),
+                ValueType::Function(callable) => {
+                    for parameter in &callable.params {
+                        todo.push(&parameter.ty);
+                    }
+                    todo.push(callable.return_type.as_ref());
+                }
                 _ => {}
             }
         }
@@ -311,6 +350,8 @@ pub fn verify(module: &Module) -> Result<(), Diagnostic> {
             }
             match &instruction.op {
                 Op::Call { args, .. }
+                | Op::CallValue { args, .. }
+                | Op::MakeClosure { captures: args, .. }
                 | Op::MethodCall { args, .. }
                 | Op::Builtin { args, .. }
                 | Op::HostCall { args, .. } => bound(
@@ -355,7 +396,7 @@ pub fn verify(module: &Module) -> Result<(), Diagnostic> {
             }
             validate_instruction(module, f, instruction)?;
         }
-        let flow = super::control::analyze(module, f)?;
+        let flow = super::control::analyze_edges(module, f)?;
         initialization(f, &flow, &mut cfg_work)?;
     }
     Ok(())
@@ -402,6 +443,165 @@ fn validate_instruction(module: &Module, f: &Function, i: &Instruction) -> Resul
             }),
             "Method requires a concrete mutable receiver parameter",
         ),
+        Op::Closure { captures } => {
+            require(
+                closure_captures(f) == Some(*captures),
+                "Closure marker must appear at function entry after Throws",
+            )?;
+            let count = *captures as usize;
+            require(
+                count <= f.params.len(),
+                "closure capture count exceeds parameters",
+            )?;
+            for param in &f.params[f.params.len() - count..] {
+                require(
+                    param.mutable && matches!(&param.ty, T::Place(_)),
+                    "closure capture parameter must be a mutable place",
+                )?;
+            }
+            Ok(())
+        }
+        Op::MakeFunction { dst, function } => {
+            let T::Function(signature) = ty(*dst)? else {
+                return Err(err("function value destination must be callable", span));
+            };
+            let callee = module
+                .functions
+                .get(*function as usize)
+                .ok_or_else(|| err("function value function ID out of bounds", span))?;
+            require(
+                closure_captures(callee).is_none(),
+                "function value cannot reference a closure body",
+            )?;
+            require(
+                callee.params.len() == signature.params.len(),
+                "function value parameter count mismatch",
+            )?;
+            for (param, expected) in callee.params.iter().zip(&signature.params) {
+                same(&param.ty, &parameter_type(expected))?;
+            }
+            same(&callee.return_type, signature.return_type.as_ref())?;
+            require(
+                is_fallible(callee) == signature.throws,
+                "function value throws effect mismatch",
+            )
+        }
+        Op::BindMethod {
+            dst,
+            function,
+            receiver,
+            place,
+        } => {
+            let T::Function(signature) = ty(*dst)? else {
+                return Err(err("bound method destination must be callable", span));
+            };
+            let callee = module
+                .functions
+                .get(*function as usize)
+                .ok_or_else(|| err("bound method function ID out of bounds", span))?;
+            require(is_method(callee), "bound method requires receiver ABI")?;
+            require(
+                closure_captures(callee).is_none(),
+                "bound method cannot reference a closure body",
+            )?;
+            let T::Place(inner) = &callee.params[0].ty else {
+                return Err(err("bound method receiver must be a place", span));
+            };
+            require(
+                matches!(inner.as_ref(), T::Struct { .. }),
+                "bound method receiver must reference a struct",
+            )?;
+            require(
+                callee.params.len().checked_sub(1) == Some(signature.params.len()),
+                "bound method parameter count mismatch",
+            )?;
+            for (param, expected) in callee.params[1..].iter().zip(&signature.params) {
+                same(&param.ty, &parameter_type(expected))?;
+            }
+            same(&callee.return_type, signature.return_type.as_ref())?;
+            require(
+                is_fallible(callee) == signature.throws,
+                "bound method throws effect mismatch",
+            )?;
+            if *place {
+                same(ty(*receiver)?, &callee.params[0].ty)
+            } else {
+                same(ty(*receiver)?, inner.as_ref())
+            }
+        }
+        Op::MakeClosure {
+            dst,
+            function,
+            captures,
+            kinds,
+        } => {
+            let T::Function(signature) = ty(*dst)? else {
+                return Err(err("closure destination must be callable", span));
+            };
+            let callee = module
+                .functions
+                .get(*function as usize)
+                .ok_or_else(|| err("closure function ID out of bounds", span))?;
+            let marker = closure_captures(callee)
+                .ok_or_else(|| err("closure target must start with Closure marker", span))?
+                as usize;
+            require(
+                captures.len() == marker && kinds.len() == marker,
+                "closure capture count mismatch",
+            )?;
+            require(
+                callee.params.len() == signature.params.len() + marker,
+                "closure function parameter count mismatch",
+            )?;
+            for (param, expected) in callee
+                .params
+                .iter()
+                .take(signature.params.len())
+                .zip(&signature.params)
+            {
+                same(&param.ty, &parameter_type(expected))?;
+            }
+            same(&callee.return_type, signature.return_type.as_ref())?;
+            require(
+                is_fallible(callee) == signature.throws,
+                "closure throws effect mismatch",
+            )?;
+            for (index, (&source, kind)) in captures.iter().zip(kinds).enumerate() {
+                let param = &callee.params[signature.params.len() + index];
+                let T::Place(inner) = &param.ty else {
+                    return Err(err("closure capture parameter must be a place", span));
+                };
+                match *kind {
+                    CaptureKind::Copy => same(ty(source)?, inner.as_ref())?,
+                    CaptureKind::SharedCell | CaptureKind::Borrowed => {
+                        same(ty(source)?, &param.ty)?
+                    }
+                }
+            }
+            Ok(())
+        }
+        Op::CoerceCallable { dst, src } => {
+            let (T::Function(target), T::Function(source)) = (ty(*dst)?, ty(*src)?) else {
+                return Err(err("callable coercion requires callable values", span));
+            };
+            require(
+                super::ir::callable_compatible(source, target),
+                "callable coercion signature mismatch",
+            )
+        }
+        Op::CallValue { dst, callee, args } => {
+            let T::Function(signature) = ty(*callee)? else {
+                return Err(err("indirect call source must be callable", span));
+            };
+            require(
+                args.len() == signature.params.len(),
+                "callable argument count mismatch",
+            )?;
+            for (source, expected) in args.iter().zip(&signature.params) {
+                same(ty(*source)?, &parameter_type(expected))?;
+            }
+            same(ty(*dst)?, signature.return_type.as_ref())
+        }
         Op::MethodCall {
             dst,
             function,
@@ -604,6 +804,10 @@ fn validate_instruction(module: &Module, f: &Function, i: &Instruction) -> Resul
                 "ordinary call cannot copy a method receiver",
             )?;
             require(
+                closure_captures(callee).is_none(),
+                "ordinary call cannot target a closure body",
+            )?;
+            require(
                 args.len() == callee.params.len(),
                 "call argument count mismatch",
             )?;
@@ -781,6 +985,24 @@ fn validate_instruction(module: &Module, f: &Function, i: &Instruction) -> Resul
             require(ty(*src)?.element().is_some(), "clone requires a collection")?;
             same(ty(*dst)?, ty(*src)?)
         }
+        Op::WeakNew { dst, src } => {
+            let source = ty(*src)?;
+            require(
+                matches!(source, T::List { .. } | T::Slice { .. } | T::Function(_)),
+                "weak source must be List, View or callable",
+            )?;
+            let T::Weak { target } = ty(*dst)? else {
+                return Err(err("weak destination must be Weak", span));
+            };
+            require(target.as_ref() == source, "weak target type mismatch")?;
+            Ok(())
+        }
+        Op::WeakGet { dst, src } => {
+            let T::Weak { target } = ty(*src)? else {
+                return Err(err("weak get source must be Weak", span));
+            };
+            same(ty(*dst)?, &T::Nullable(Box::new((**target).clone())))
+        }
         Op::Snapshot { dst, src } => {
             let element = ty(*src)?
                 .element()
@@ -883,6 +1105,11 @@ pub(crate) fn destination(op: &Op) -> Option<Register> {
         | Op::ErrorMessage { dst, .. }
         | Op::ReadText { dst, .. }
         | Op::HostCall { dst, .. }
+        | Op::MakeFunction { dst, .. }
+        | Op::BindMethod { dst, .. }
+        | Op::MakeClosure { dst, .. }
+        | Op::CoerceCallable { dst, .. }
+        | Op::CallValue { dst, .. }
         | Op::Constant { dst, .. }
         | Op::Copy { dst, .. }
         | Op::Alias { dst, .. }
@@ -912,6 +1139,8 @@ pub(crate) fn destination(op: &Op) -> Option<Register> {
         | Op::List { dst, .. }
         | Op::Push { dst, .. }
         | Op::Clone { dst, .. }
+        | Op::WeakNew { dst, .. }
+        | Op::WeakGet { dst, .. }
         | Op::Snapshot { dst, .. }
         | Op::Index { dst, .. }
         | Op::Slice { dst, .. }
@@ -929,6 +1158,7 @@ pub(crate) fn reads(op: &Op, mut visit: impl FnMut(Register)) {
         | Op::ReadText { key: src, .. }
         | Op::Throw { src }
         | Op::Panic { src }
+        | Op::CoerceCallable { src, .. }
         | Op::Copy { src, .. }
         | Op::Alias { src, .. }
         | Op::Wrap { src, .. }
@@ -939,7 +1169,10 @@ pub(crate) fn reads(op: &Op, mut visit: impl FnMut(Register)) {
         | Op::Cast { src, .. }
         | Op::Return { src }
         | Op::Clone { src, .. }
+        | Op::WeakNew { src, .. }
+        | Op::WeakGet { src, .. }
         | Op::Snapshot { src, .. } => visit(*src),
+        Op::BindMethod { receiver, .. } => visit(*receiver),
         Op::Binary { left, right, .. } => {
             visit(*left);
             visit(*right);
@@ -951,7 +1184,14 @@ pub(crate) fn reads(op: &Op, mut visit: impl FnMut(Register)) {
                 visit(*src);
             }
         }
-        Op::Defer { captures: args, .. }
+        Op::CallValue { callee, args, .. } => {
+            visit(*callee);
+            for src in args {
+                visit(*src);
+            }
+        }
+        Op::MakeClosure { captures: args, .. }
+        | Op::Defer { captures: args, .. }
         | Op::Call { args, .. }
         | Op::Builtin { args, .. }
         | Op::HostCall { args, .. } => {
@@ -1012,7 +1252,7 @@ pub(crate) fn reads(op: &Op, mut visit: impl FnMut(Register)) {
 }
 fn initialization(
     f: &Function,
-    flow: &super::control::Flow,
+    flow: &[Vec<super::control::Edge>],
     work: &mut usize,
 ) -> Result<(), Diagnostic> {
     if f.code.is_empty() {
@@ -1057,7 +1297,7 @@ fn initialization(
         if let Op::Drop { src } = f.code[pc].op {
             output[src as usize / 64] &= !(1u64 << (src % 64));
         }
-        for edge in &flow.edges[pc] {
+        for edge in &flow[pc] {
             let successor = edge.target;
             let mut output = if edge.error.is_some() {
                 state.clone()
@@ -1081,20 +1321,19 @@ fn initialization(
                     f.code[pc].span,
                 ));
             }
-            let changed = match &mut input[successor] {
-                None => {
-                    input[successor] = Some(output.clone());
-                    true
+            let slot = &mut input[successor];
+            let changed = if slot.is_none() {
+                *slot = Some(output);
+                true
+            } else {
+                let old = slot.as_mut().expect("initialized CFG state");
+                let mut changed = false;
+                for (a, b) in old.iter_mut().zip(&output) {
+                    let next = *a & *b;
+                    changed |= next != *a;
+                    *a = next;
                 }
-                Some(old) => {
-                    let mut changed = false;
-                    for (a, b) in old.iter_mut().zip(&output) {
-                        let next = *a & *b;
-                        changed |= next != *a;
-                        *a = next;
-                    }
-                    changed
-                }
+                changed
             };
             if changed && !queued[successor] {
                 queued[successor] = true;

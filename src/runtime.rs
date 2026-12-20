@@ -95,14 +95,17 @@ pub struct ClosureValue {
     return_type: Type,
     throws: bool,
     types: BTreeMap<String, Type>,
-    body: Vec<Stmt>,
+    body: Rc<[Stmt]>,
     environment: Rc<Environment>,
 }
 
 /// A non-owning managed reference. View references preserve their original
 /// backing and range; List references follow the shared header through growth.
+/// Its metadata is shared so cloning a Value on a register/binding read stays
+/// shallow without changing identity or type-refinement isolation.
 #[derive(Clone)]
-pub struct WeakValue {
+pub struct WeakValue(Rc<WeakInner>);
+struct WeakInner {
     target: WeakTarget,
     target_type: Type,
 }
@@ -117,9 +120,30 @@ enum WeakTarget {
     Closure(Weak<ClosureValue>),
 }
 impl WeakValue {
+    fn new(target: WeakTarget, target_type: Type) -> Self {
+        Self(Rc::new(WeakInner {
+            target,
+            target_type,
+        }))
+    }
+    #[inline]
+    fn target_type(&self) -> &Type {
+        &self.0.target_type
+    }
+    /// Refine the static target type without mutating aliases of this handle.
+    fn with_target_type(self, target_type: Type) -> Self {
+        if self.0.target_type == target_type {
+            self
+        } else {
+            Self(Rc::new(WeakInner {
+                target: self.0.target.clone(),
+                target_type,
+            }))
+        }
+    }
     /// Upgrade without retaining the target in the weak reference itself.
     pub fn get(&self) -> Value {
-        match &self.target {
+        match &self.0.target {
             WeakTarget::List(inner) => inner
                 .upgrade()
                 .map(|inner| Value::Vec(VectorValue { inner })),
@@ -141,7 +165,7 @@ impl WeakValue {
 }
 impl PartialEq for WeakValue {
     fn eq(&self, other: &Self) -> bool {
-        match (&self.target, &other.target) {
+        match (&self.0.target, &other.0.target) {
             (WeakTarget::List(a), WeakTarget::List(b)) => Weak::ptr_eq(a, b),
             (
                 WeakTarget::View {
@@ -694,11 +718,11 @@ struct Place {
     projections: Vec<Projection>,
     binding_depth: usize,
     writable: bool,
-    ty: Option<Type>,
+    ty: Option<Rc<Type>>,
 }
 #[derive(Clone)]
 enum Projection {
-    Field(String),
+    Field(Rc<str>),
     Index(usize),
 }
 #[derive(Clone)]
@@ -722,6 +746,22 @@ impl Environment {
         loop {
             if let Some(v) = env.bindings.borrow().get(name) {
                 return Some(v.clone());
+            }
+            match env.parent.as_deref() {
+                Some(parent) => env = parent,
+                None => return None,
+            }
+        }
+    }
+    /// Borrow one binding through the lexical chain without cloning its Place.
+    fn with_binding<R>(self: &Rc<Self>, name: &str, f: impl FnOnce(&Binding) -> R) -> Option<R> {
+        let mut env: &Self = &**self;
+        loop {
+            {
+                let bindings = env.bindings.borrow();
+                if let Some(binding) = bindings.get(name) {
+                    return Some(f(binding));
+                }
             }
             match env.parent.as_deref() {
                 Some(parent) => env = parent,
@@ -762,7 +802,7 @@ enum CaptureWork<'a> {
     Exit,
     Bind(&'a str),
 }
-fn closure_free_variables(params: &[Parameter], body: &[Stmt]) -> BTreeSet<String> {
+fn closure_free_variables<'a>(params: &'a [Parameter], body: &'a [Stmt]) -> BTreeSet<&'a str> {
     let mut scopes: Vec<BTreeSet<&str>> = vec![params.iter().map(|p| p.name.as_str()).collect()];
     let mut free = BTreeSet::new();
     let mut work = vec![CaptureWork::Block(body, vec![])];
@@ -788,7 +828,7 @@ fn closure_free_variables(params: &[Parameter], body: &[Stmt]) -> BTreeSet<Strin
                     Path(path) if path.len() == 1 => {
                         let name = path[0].as_str();
                         if !scopes.iter().rev().any(|scope| scope.contains(name)) {
-                            free.insert(name.to_owned());
+                            free.insert(name);
                         }
                     }
                     Array(values) | Vec(values) => {
@@ -946,8 +986,19 @@ impl From<Diagnostic> for Signal {
 struct Frame {
     name: String,
     span: Span,
-    return_type: Type,
+    return_type: Rc<Type>,
     types: BTreeMap<String, Type>,
+}
+/// Borrowed view of a callable body for invocation without rebuilding an AST
+/// Function or cloning a closure body on every call.
+#[derive(Clone, Copy)]
+struct CallableRef<'a> {
+    name: &'a str,
+    params: &'a [Parameter],
+    return_type: &'a Type,
+    generics: &'a [GenericParam],
+    body: &'a [Stmt],
+    span: Span,
 }
 /// Top-level functions borrow the checked program instead of cloning its AST.
 /// Methods need an owned copy only when owner and method generics are combined.
@@ -1254,7 +1305,7 @@ impl<'a> Runtime<'a> {
                     projections: vec![],
                     binding_depth: 0,
                     writable: mutable,
-                    ty,
+                    ty: ty.map(Rc::new),
                 },
                 borrowed: false,
             },
@@ -1271,7 +1322,7 @@ impl<'a> Runtime<'a> {
             v = match projection {
                 Projection::Field(n) => match &v {
                     Value::Struct { fields, .. } => fields
-                        .get(n)
+                        .get(&**n)
                         .map(Value::shallow)
                         .ok_or_else(|| self.error(format!("unknown field `{n}`"), span))?,
                     _ => return Err(self.error("field access requires a struct", span)),
@@ -1319,7 +1370,7 @@ impl<'a> Runtime<'a> {
     fn resolve_place_inner(&mut self, e: &Expr, env: &Rc<Environment>) -> Eval<Place> {
         match &e.kind {
             ExprKind::Path(p) if p.len() == 1 => {
-                env.lookup(&p[0]).map(|b| b.place).ok_or_else(|| {
+                env.with_binding(&p[0], |b| b.place.clone()).ok_or_else(|| {
                     self.error(
                         format!("`{}` is not a local storage location", p[0]),
                         e.span,
@@ -1328,8 +1379,11 @@ impl<'a> Runtime<'a> {
             }
             ExprKind::Field { base, name } => {
                 let mut p = self.resolve_place(base, env)?;
-                p.ty = self.field_type(&self.read_place(&p, e.span, false)?, name, p.ty.as_ref());
-                p.projections.push(Projection::Field(name.clone()));
+                p.ty = self
+                    .field_type(&self.read_place(&p, e.span, false)?, name, p.ty.as_deref())
+                    .map(Rc::new);
+                p.projections
+                    .push(Projection::Field(Rc::from(name.as_str())));
                 self.read_place(&p, e.span, false)?;
                 Ok(p)
             }
@@ -1337,7 +1391,9 @@ impl<'a> Runtime<'a> {
                 let mut p = self.resolve_place(base, env)?;
                 let v = self.eval(index, env)?;
                 let i = self.integer_index(&v, index.span)?;
-                p.ty = self.element_type(p.ty.as_ref(), &self.read_place(&p, e.span, false)?);
+                p.ty = self
+                    .element_type(p.ty.as_deref(), &self.read_place(&p, e.span, false)?)
+                    .map(Rc::new);
                 p.projections.push(Projection::Index(i));
                 self.read_place(&p, e.span, false)?;
                 Ok(p)
@@ -1386,10 +1442,10 @@ impl<'a> Runtime<'a> {
                 }
                 let i = self.integer_index(&idx, index.span)?;
                 let element_ty =
-                    self.element_type(place.as_ref().and_then(|p| p.ty.as_ref()), &value);
+                    self.element_type(place.as_ref().and_then(|p| p.ty.as_deref()), &value);
                 let value = self.index(&value, i, e.span, false)?;
                 let place = place.map(|mut p| {
-                    p.ty = element_ty;
+                    p.ty = element_ty.map(Rc::new);
                     p.projections.push(Projection::Index(i));
                     p
                 });
@@ -1398,7 +1454,7 @@ impl<'a> Runtime<'a> {
             ExprKind::Field { base, name } if Self::rooted_local(base, env) => {
                 let (value, place) = self.receiver(base, env)?;
                 let field_ty =
-                    self.field_type(&value, name, place.as_ref().and_then(|p| p.ty.as_ref()));
+                    self.field_type(&value, name, place.as_ref().and_then(|p| p.ty.as_deref()));
                 let Value::Struct { fields, .. } = value else {
                     return Err(self.error("field access requires a struct", e.span));
                 };
@@ -1407,8 +1463,9 @@ impl<'a> Runtime<'a> {
                     .map(Value::shallow)
                     .ok_or_else(|| self.error(format!("unknown field `{name}`"), e.span))?;
                 let place = place.map(|mut p| {
-                    p.ty = field_ty;
-                    p.projections.push(Projection::Field(name.clone()));
+                    p.ty = field_ty.map(Rc::new);
+                    p.projections
+                        .push(Projection::Field(Rc::from(name.as_str())));
                     p
                 });
                 Ok((value, place))
@@ -1432,8 +1489,14 @@ impl<'a> Runtime<'a> {
             return None;
         };
         if let Some(def) = self.structs.get(struct_name) {
-            let mut types = self.current_types();
-            if !def.generics.is_empty() {
+            if def.generics.is_empty() {
+                if let Some(field) = def.fields.iter().find(|f| f.name == name) {
+                    let empty = BTreeMap::new();
+                    let types = self.frames.last().map(|f| &f.types).unwrap_or(&empty);
+                    return Some(Self::substitute(&field.ty, types, 0));
+                }
+            } else {
+                let mut types = self.current_types();
                 for generic in &def.generics {
                     types.remove(&generic.name);
                 }
@@ -1453,9 +1516,9 @@ impl<'a> Runtime<'a> {
                 for generic in &def.generics {
                     types.entry(generic.name.clone()).or_insert(Type::Infer);
                 }
-            }
-            if let Some(field) = def.fields.iter().find(|f| f.name == name) {
-                return Some(Self::substitute(&field.ty, &types, 0));
+                if let Some(field) = def.fields.iter().find(|f| f.name == name) {
+                    return Some(Self::substitute(&field.ty, &types, 0));
+                }
             }
         }
         fields.get(name).map(|v| self.value_type(v))
@@ -1503,7 +1566,7 @@ impl<'a> Runtime<'a> {
                     .map(|v| self.value_type_at(v, depth + 1))
                     .unwrap_or(Type::Infer),
             )),
-            Value::Weak(weak) => Type::Named("Weak".into(), vec![weak.target_type.clone()]),
+            Value::Weak(weak) => Type::Named("Weak".into(), vec![weak.target_type().clone()]),
             Value::Function(name) => {
                 if let Some(function) = self.functions.get(name) {
                     let unknown = function
@@ -1743,11 +1806,11 @@ impl<'a> Runtime<'a> {
     fn capture_environment(
         &self,
         env: &Rc<Environment>,
-        names: &BTreeSet<String>,
+        names: &BTreeSet<&str>,
         span: Span,
     ) -> Eval<Rc<Environment>> {
         let captured = Environment::new(None);
-        for name in names {
+        for &name in names {
             // Globals/functions/imports are resolved by Runtime, not captured.
             let Some(binding) = env.lookup(name) else {
                 continue;
@@ -1772,7 +1835,10 @@ impl<'a> Runtime<'a> {
                     borrowed: false,
                 }
             };
-            captured.bindings.borrow_mut().insert(name.clone(), binding);
+            captured
+                .bindings
+                .borrow_mut()
+                .insert(name.to_owned(), binding);
         }
         Ok(captured)
     }
@@ -1834,7 +1900,7 @@ impl<'a> Runtime<'a> {
     }
     fn write_place(&self, p: &Place, v: Value, span: Span) -> Eval<()> {
         self.writable(p, span)?;
-        let v = if let Some(ty) = &p.ty {
+        let v = if let Some(ty) = p.ty.as_deref() {
             self.coerce(v, ty, span)?
         } else {
             v
@@ -1873,7 +1939,7 @@ impl<'a> Runtime<'a> {
                     return Err(self.error("field assignment requires a struct", span));
                 };
                 let field = fields
-                    .get_mut(name)
+                    .get_mut(&**name)
                     .ok_or_else(|| self.error(format!("unknown field `{name}`"), span))?;
                 self.write_nested(field, tail, value, span)
             }
@@ -1939,16 +2005,15 @@ impl<'a> Runtime<'a> {
         match &e.kind {
             ExprKind::Int(_) => Some(Type::named("int64")),
             ExprKind::Float(_) => Some(Type::named("float64")),
-            ExprKind::Path(path) if path.len() == 1 => {
-                let binding = env.lookup(&path[0])?;
+            ExprKind::Path(path) if path.len() == 1 => env.with_binding(&path[0], |binding| {
                 binding
                     .place
                     .ty
-                    .as_ref()
+                    .as_deref()
                     .map(|ty| self.resolve_type(ty))
                     .filter(|ty| self.concrete_type(ty))
                     .or_else(|| Some(self.value_type(&binding.place.root.borrow())))
-            }
+            })?,
             ExprKind::Cast { ty, .. } => Some(self.resolve_type(ty)),
             ExprKind::Unary { expr, .. } => self.operand_hint(expr, env),
             ExprKind::Binary { left, right, .. } => {
@@ -2373,7 +2438,7 @@ impl<'a> Runtime<'a> {
                     }
                     let receiver_type = place
                         .as_ref()
-                        .and_then(|p| p.ty.clone())
+                        .and_then(|p| p.ty.as_deref().cloned())
                         .unwrap_or_else(|| self.value_type(&value));
                     let names = function.generics.iter().map(|g| g.name.clone()).collect();
                     let mut types = BTreeMap::new();
@@ -2469,7 +2534,7 @@ impl<'a> Runtime<'a> {
                     return_type: return_type.clone(),
                     throws: *throws,
                     types: self.current_types(),
-                    body: body.clone(),
+                    body: Rc::from(body.as_slice()),
                     environment: self.capture_environment(env, &names, e.span)?,
                 })))
             }
@@ -2564,9 +2629,10 @@ impl<'a> Runtime<'a> {
     }
     fn path(&self, path: &[String], env: &Rc<Environment>, span: Span) -> Eval<Value> {
         if path.len() == 1
-            && let Some(b) = env.lookup(&path[0])
+            && let Some(value) =
+                env.with_binding(&path[0], |b| self.read_place(&b.place, span, true))
         {
-            return self.read_place(&b.place, span, true);
+            return value;
         }
         let name = self.canonical(path);
         if self.functions.contains_key(&name) || Self::is_builtin(&name) {
@@ -2728,7 +2794,7 @@ impl<'a> Runtime<'a> {
                     && let Some(param) = params.get(index)
                 {
                     let actual =
-                        p.ty.as_ref()
+                        p.ty.as_deref()
                             .map(|ty| self.resolve_type(ty))
                             .unwrap_or_else(|| self.value_type(&value));
                     Self::infer_types(&param.ty, &actual, names, &mut types);
@@ -2841,7 +2907,7 @@ impl<'a> Runtime<'a> {
                         let (value, place) = self.receiver(&arg.value, env)?;
                         let declared = place
                             .as_ref()
-                            .and_then(|place| place.ty.clone())
+                            .and_then(|place| place.ty.as_deref().cloned())
                             .or_else(|| self.operand_hint(&arg.value, env));
                         // An untyped View's first element is not an exact T:
                         // it may be null, or hide nulls later in its range.
@@ -3018,18 +3084,17 @@ impl<'a> Runtime<'a> {
                 )
             }
             Value::Closure(c) => {
-                let f = Function {
-                    name: "<closure>".into(),
-                    public: false,
-                    generics: vec![],
-                    params: c.params.clone(),
-                    return_type: c.return_type.clone(),
-                    throws: c.throws,
-                    body: c.body.clone(),
+                let body: &[Stmt] = &c.body;
+                let view = CallableRef {
+                    name: "<closure>",
+                    params: c.params.as_slice(),
+                    return_type: &c.return_type,
+                    generics: &[],
+                    body,
                     span,
                 };
-                self.invoke_typed(
-                    &f,
+                self.invoke_typed_view(
+                    &view,
                     args,
                     Some(c.environment.clone()),
                     type_args,
@@ -3055,6 +3120,26 @@ impl<'a> Runtime<'a> {
         args: Vec<CallArg>,
         capture: Option<Rc<Environment>>,
         type_args: &[Type],
+        types: BTreeMap<String, Type>,
+        span: Span,
+    ) -> Eval<Value> {
+        let body: &[Stmt] = &f.body;
+        let view = CallableRef {
+            name: &f.name,
+            params: &f.params,
+            return_type: &f.return_type,
+            generics: &f.generics,
+            body,
+            span: f.span,
+        };
+        self.invoke_typed_view(&view, args, capture, type_args, types, span)
+    }
+    fn invoke_typed_view(
+        &mut self,
+        f: &CallableRef<'_>,
+        args: Vec<CallArg>,
+        capture: Option<Rc<Environment>>,
+        type_args: &[Type],
         mut types: BTreeMap<String, Type>,
         span: Span,
     ) -> Eval<Value> {
@@ -3064,11 +3149,7 @@ impl<'a> Runtime<'a> {
         }
         self.arity(&args, f.params.len(), span)?;
         if !type_args.is_empty() {
-            let owner_count = self
-                .method_owner_generics
-                .get(&f.name)
-                .copied()
-                .unwrap_or(0);
+            let owner_count = self.method_owner_generics.get(f.name).copied().unwrap_or(0);
             let skip = if type_args.len() == f.generics.len() {
                 0
             } else if type_args.len() == f.generics.len().saturating_sub(owner_count) {
@@ -3094,14 +3175,14 @@ impl<'a> Runtime<'a> {
             let actual_type = if arg.mutable && !is_this {
                 arg.place
                     .as_ref()
-                    .and_then(|p| p.ty.as_ref())
+                    .and_then(|p| p.ty.as_deref())
                     .map(|ty| self.resolve_type(ty))
                     .filter(|ty| !matches!(ty, Type::Infer))
                     .unwrap_or_else(|| self.value_type(&arg.value))
             } else if is_this {
                 arg.place
                     .as_ref()
-                    .and_then(|p| p.ty.as_ref())
+                    .and_then(|p| p.ty.as_deref())
                     .map(|ty| self.resolve_type(ty))
                     .filter(
                         |ty| matches!(ty, Type::Named(name, _) if name == arg.value.type_name()),
@@ -3116,13 +3197,13 @@ impl<'a> Runtime<'a> {
             self.infer_interface_arguments(&param.ty, &actual_type, &names, &mut types, span)?;
             Self::infer_types(&param.ty, &actual_type, &names, &mut types);
         }
-        for generic in &f.generics {
+        for generic in f.generics {
             types.entry(generic.name.clone()).or_insert(Type::Infer);
         }
         self.frames.push(Frame {
-            name: f.name.clone(),
+            name: f.name.to_owned(),
             span,
-            return_type: f.return_type.clone(),
+            return_type: Rc::new(f.return_type.clone()),
             types,
         });
         let result = self.invoke_frame(f, args, capture, span);
@@ -3131,7 +3212,7 @@ impl<'a> Runtime<'a> {
     }
     fn invoke_frame(
         &mut self,
-        f: &Function,
+        f: &CallableRef<'_>,
         args: Vec<CallArg>,
         capture: Option<Rc<Environment>>,
         span: Span,
@@ -3146,7 +3227,7 @@ impl<'a> Runtime<'a> {
                 if let Some(mut place) = a.place {
                     place.writable = false;
                     place.binding_depth = place.projections.len();
-                    place.ty = Some(ty);
+                    place.ty = Some(Rc::new(ty));
                     env.bindings.borrow_mut().insert(
                         p.name.clone(),
                         Binding {
@@ -3180,7 +3261,7 @@ impl<'a> Runtime<'a> {
                 self.writable(&place, span)?;
                 let actual_type = place
                     .ty
-                    .as_ref()
+                    .as_deref()
                     .map(|t| self.resolve_type(t))
                     .filter(|t| !matches!(t, Type::Infer))
                     .unwrap_or_else(|| self.value_type(&a.value));
@@ -3190,7 +3271,7 @@ impl<'a> Runtime<'a> {
                 // Validate the value only after the invariant storage type
                 // check, so a rejected alias never coerces shared backing.
                 self.coerce_resolved(a.value, &ty, p.span)?;
-                place.ty = Some(ty);
+                place.ty = Some(Rc::new(ty));
                 if env
                     .bindings
                     .borrow_mut()
@@ -3210,8 +3291,8 @@ impl<'a> Runtime<'a> {
                 self.bind(&env, &p.name, value, true, Some(ty), p.span)?;
             }
         }
-        match self.block(&f.body, &env) {
-            Err(Signal::Return(v)) => self.coerce(v, &f.return_type, f.span),
+        match self.block(f.body, &env) {
+            Err(Signal::Return(v)) => self.coerce(v, f.return_type, f.span),
             Ok(()) if matches!(f.return_type, Type::Unit | Type::Infer) => Ok(Value::Unit),
             Ok(()) => Err(self.error(
                 format!("function `{}` ended without an explicit return", f.name),
@@ -3268,8 +3349,8 @@ impl<'a> Runtime<'a> {
                 {
                     let mut bindings = captured.bindings.borrow_mut();
                     for name in closure_free_variables(&[], body) {
-                        if let Some(binding) = env.lookup(&name) {
-                            bindings.insert(name, binding);
+                        if let Some(binding) = env.lookup(name) {
+                            bindings.insert(name.to_owned(), binding);
                         }
                     }
                 }
@@ -3295,9 +3376,9 @@ impl<'a> Runtime<'a> {
         use StmtKind::*;
         match &s.kind {
             Let {name,mutable,ty,value}=>{let v=self.eval_expected(value,ty.as_ref(),env)?;let v=if let Some(ty)=ty {self.coerce(v,ty,s.span)?}else{v};self.bind(env,name,v,*mutable,ty.clone(),s.span)},
-            Assign {target,op,value}=>{let p=self.resolve_place(target,env)?;self.writable(&p,target.span)?;let old=if op.is_some() {Some(self.read_place(&p,target.span,true)?)}else{None};let v=self.eval_expected(value,p.ty.as_ref(),env)?;let v=if let (Some(op),Some(old))=(op,old) {self.binary(*op,old,v,s.span)?}else{v};
+            Assign {target,op,value}=>{let p=self.resolve_place(target,env)?;self.writable(&p,target.span)?;let old=if op.is_some() {Some(self.read_place(&p,target.span,true)?)}else{None};let v=self.eval_expected(value,p.ty.as_deref(),env)?;let v=if let (Some(op),Some(old))=(op,old) {self.binary(*op,old,v,s.span)?}else{v};
                 self.write_place(&p,v,s.span)},
-            Expr(e)=>{self.eval(e,env)?;Ok(())},Return(e)=>{let value=if let Some(e)=e {let ty=self.frames.last().map(|f| f.return_type.clone());self.eval_expected(e,ty.as_ref(),env)?}else{Value::Unit};Err(Signal::Return(value))},
+            Expr(e)=>{self.eval(e,env)?;Ok(())},Return(e)=>{let value=if let Some(e)=e {let ty=self.frames.last().map(|f| Rc::clone(&f.return_type));self.eval_expected(e,ty.as_deref(),env)?}else{Value::Unit};Err(Signal::Return(value))},
             Throw(e) => { let value = self.eval(e, env)?; let value = self.coerce(value, &Type::named("Error"), e.span)?; Err(Signal::Throw(value, e.span)) },
             TryCatch { body, error, catch_body } => {
                 match self.block(body, env) {
@@ -3801,7 +3882,7 @@ impl<'a> Runtime<'a> {
                     return_type: ret,
                     throws: closure.throws,
                     types: closure.types.clone(),
-                    body: closure.body.clone(),
+                    body: Rc::clone(&closure.body),
                     environment: closure.environment.clone(),
                 })))
             }
@@ -3972,14 +4053,14 @@ impl<'a> Runtime<'a> {
                     if args.len() != 1 {
                         return Err(self.error("Weak requires exactly one type argument", span));
                     }
-                    let Value::Weak(mut weak) = value else {
+                    let Value::Weak(weak) = value else {
                         return Err(self.error("expected Weak managed reference", span));
                     };
-                    if !Self::weak_type_compatible(&weak.target_type, &args[0]) {
+                    if !Self::weak_type_compatible(weak.target_type(), &args[0]) {
                         return Err(self.error("Weak target type mismatch", span));
                     }
-                    weak.target_type = Self::refine_weak_type(&weak.target_type, &args[0]);
-                    Ok(Value::Weak(weak))
+                    let target_type = Self::refine_weak_type(weak.target_type(), &args[0]);
+                    Ok(Value::Weak(weak.with_target_type(target_type)))
                 }
                 "Error" | "std::Error" => {
                     if matches!(&value, Value::Struct { name, fields } if (name == "Error" && matches!(fields.get("message"), Some(Value::String(_)))) || self.error_types.contains(name))
@@ -4129,10 +4210,7 @@ impl<'a> Runtime<'a> {
             Value::Closure(v) => WeakTarget::Closure(Rc::downgrade(v)),
             _ => unreachable!("validated managed weak target"),
         };
-        Ok(Value::Weak(WeakValue {
-            target,
-            target_type: self.value_type(value),
-        }))
+        Ok(Value::Weak(WeakValue::new(target, self.value_type(value))))
     }
     fn weak_type_compatible(actual: &Type, expected: &Type) -> bool {
         match (actual, expected) {
@@ -4943,7 +5021,7 @@ impl<'a> Runtime<'a> {
                     .elements()
                     .ok_or_else(|| self.error("map/filter require a List, Array, or View", span))?;
                 if let Some(element) =
-                    self.element_type(place.as_ref().and_then(|p| p.ty.as_ref()), &v)
+                    self.element_type(place.as_ref().and_then(|p| p.ty.as_deref()), &v)
                 {
                     callback = self.coerce_callable(
                         callback,
@@ -4997,7 +5075,7 @@ impl<'a> Runtime<'a> {
                 }
                 let vector = VectorValue::new(result);
                 vector.inner.borrow_mut().element_type = if name == "filter" {
-                    self.element_type(place.as_ref().and_then(|p| p.ty.as_ref()), &v)
+                    self.element_type(place.as_ref().and_then(|p| p.ty.as_deref()), &v)
                 } else {
                     let (storage, len) = vector.backing();
                     if len == 0 {
@@ -5035,7 +5113,7 @@ impl<'a> Runtime<'a> {
                     .ok_or_else(|| self.error("missing push argument", span))?
                     .value;
                 let element_ty = s.inner.borrow().element_type.clone().or_else(|| {
-                    match place.as_ref().and_then(|p| p.ty.as_ref()) {
+                    match place.as_ref().and_then(|p| p.ty.as_deref()) {
                         Some(Type::Named(n, args)) if n == "List" => args.first().cloned(),
                         _ => None,
                     }

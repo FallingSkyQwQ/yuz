@@ -776,8 +776,8 @@ pub fn locate_module_file(source_root: &Path, parts: &[String]) -> Option<PathBu
 // Analyser
 // ---------------------------------------------------------------------------
 
-struct Analyzer<'a> {
-    checked_types: BTreeMap<NodeId, Type>,
+struct Analyzer<'a, 'c> {
+    checked: Option<&'c crate::hir::SemanticModel>,
     text: &'a str,
     tokens: Vec<RawToken<'a>>,
     ctx: &'a ProjectContext,
@@ -798,10 +798,10 @@ struct Analyzer<'a> {
     closure_hint: Vec<Option<TypeInfo>>,
 }
 
-impl<'a> Analyzer<'a> {
+impl<'a, 'c> Analyzer<'a, 'c> {
     fn new(text: &'a str, ctx: &'a ProjectContext) -> Self {
         Self {
-            checked_types: BTreeMap::new(),
+            checked: None,
             text,
             tokens: tokenize(text),
             ctx,
@@ -2252,7 +2252,10 @@ impl<'a> Analyzer<'a> {
     }
 
     fn walk_expr(&mut self, expr: &Expr, expected: Option<&TypeInfo>) -> TypeInfo {
-        let checked = self.checked_types.get(&expr.id).map(type_from_ast);
+        let checked = self
+            .checked
+            .and_then(|semantics| semantics.expressions.get(&expr.id))
+            .map(|checked| type_from_ast(&checked.ty));
         let inferred = self.walk_expr_inner(expr, expected.or(checked.as_ref()));
         checked.unwrap_or(inferred)
     }
@@ -3286,35 +3289,21 @@ fn find_decl_name(tokens: &[RawToken<'_>], span: Span, name: &str) -> Option<(us
         .map(|t| (t.start, t.end))
 }
 
-pub fn analyze(text: &str, path: &Path, uri: &str) -> DocumentModel {
-    let project = ProjectContext::discover(path);
-    let ctx = &project;
-    let mut analyzer = Analyzer::new(text, ctx);
-    let mut ast = None;
-    match parser::parse(text) {
-        Ok(program) => {
-            let program = if let Ok(checked) = crate::check::checked(program.clone()) {
-                analyzer.checked_types = checked
-                    .semantics()
-                    .expressions
-                    .iter()
-                    .map(|(&id, e)| (id, e.ty.clone()))
-                    .collect();
-                checked.into_program()
-            } else {
-                program
-            };
-            analyzer.run(&program);
-            ast = Some(program);
-        }
-        Err(_) => {}
-    }
-    let outline = ast
-        .as_ref()
-        .map(|program| build_outline(text, program, &analyzer))
-        .unwrap_or_default();
-    DocumentModel {
-        ast,
+struct AnalysisParts {
+    outline: Vec<OutlineNode>,
+    symbols: Vec<SymbolInfo>,
+    occurrences: Vec<Occurrence>,
+    scopes: Vec<ScopeInfo>,
+    top: HashMap<String, usize>,
+    struct_members: HashMap<String, Vec<usize>>,
+    interface_members: HashMap<String, Vec<usize>>,
+    enum_variants: HashMap<String, Vec<usize>>,
+    imports: HashMap<String, usize>,
+    import_targets: HashMap<String, ImportTarget>,
+}
+fn analysis_parts(analyzer: Analyzer<'_, '_>, outline: Vec<OutlineNode>) -> AnalysisParts {
+    AnalysisParts {
+        outline,
         symbols: analyzer.symbols,
         occurrences: analyzer.occurrences,
         scopes: analyzer.scopes,
@@ -3324,7 +3313,56 @@ pub fn analyze(text: &str, path: &Path, uri: &str) -> DocumentModel {
         enum_variants: analyzer.enum_variants,
         imports: analyzer.imports,
         import_targets: analyzer.import_targets,
-        outline,
+    }
+}
+
+pub fn analyze(text: &str, path: &Path, uri: &str) -> DocumentModel {
+    let project = ProjectContext::discover(path);
+    let mut checked_program: Option<crate::hir::CheckedProgram> = None;
+    let mut raw_program: Option<Program> = None;
+    match parser::parse(text) {
+        Ok(program) => match crate::check::checked(program) {
+            Ok(checked) => checked_program = Some(checked),
+            Err(_) => {
+                if let Ok(program) = parser::parse(text) {
+                    raw_program = Some(program);
+                }
+            }
+        },
+        Err(_) => {}
+    }
+    let parts = if let Some(checked) = checked_program.as_ref() {
+        let mut analyzer = Analyzer::new(text, &project);
+        analyzer.checked = Some(checked.semantics());
+        analyzer.run(checked.program());
+        let outline = build_outline(text, checked.program(), &analyzer);
+        analysis_parts(analyzer, outline)
+    } else if let Some(program) = raw_program.as_ref() {
+        let mut analyzer = Analyzer::new(text, &project);
+        analyzer.run(program);
+        let outline = build_outline(text, program, &analyzer);
+        analysis_parts(analyzer, outline)
+    } else {
+        let analyzer = Analyzer::new(text, &project);
+        analysis_parts(analyzer, Vec::new())
+    };
+    let ast = if let Some(checked) = checked_program {
+        Some(checked.into_program())
+    } else {
+        raw_program
+    };
+    DocumentModel {
+        ast,
+        symbols: parts.symbols,
+        occurrences: parts.occurrences,
+        scopes: parts.scopes,
+        top: parts.top,
+        struct_members: parts.struct_members,
+        interface_members: parts.interface_members,
+        enum_variants: parts.enum_variants,
+        imports: parts.imports,
+        import_targets: parts.import_targets,
+        outline: parts.outline,
         project,
         text: text.to_string(),
         path: path.to_path_buf(),
@@ -3332,7 +3370,7 @@ pub fn analyze(text: &str, path: &Path, uri: &str) -> DocumentModel {
     }
 }
 
-fn build_outline(text: &str, program: &Program, analyzer: &Analyzer<'_>) -> Vec<OutlineNode> {
+fn build_outline(text: &str, program: &Program, analyzer: &Analyzer<'_, '_>) -> Vec<OutlineNode> {
     let index = LineIndex::new(text);
     let _ = index;
     let tokens = &analyzer.tokens;
@@ -3600,8 +3638,8 @@ pub fn diagnostics(text: &str, path: &Path, uri: &str) -> Vec<FileDiagnostic> {
         _ => false,
     });
     if !has_own_import {
-        return match crate::check::check(&program) {
-            Ok(()) => vec![],
+        return match crate::check::checked(program) {
+            Ok(_) => vec![],
             Err(error) => vec![diagnostic_from_span(uri, text, &index, &error)],
         };
     }
@@ -3635,8 +3673,8 @@ pub fn diagnostics(text: &str, path: &Path, uri: &str) -> Vec<FileDiagnostic> {
                     text,
                 )];
             }
-            match crate::check::check(&loaded.program) {
-                Ok(()) => vec![],
+            match crate::check::checked(loaded.program) {
+                Ok(_) => vec![],
                 Err(error) => vec![rendered_source_diag(
                     &loaded.sources,
                     &error,

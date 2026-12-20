@@ -65,17 +65,17 @@ fn checker_effect_and_builtin_argument_rules_remain_strict() {
     }
 }
 #[test]
-fn custom_error_layout_and_closures_stay_unsupported() {
-    for source in [
-        "struct Failure impl Error {reason string;func message() string{return this.reason;}}func main() throws{throw Failure{reason:\"custom\"};}",
-        "func main(){const f=func(){return 1;};f();}",
-    ] {
-        let p = yuz::compile(source).unwrap();
-        assert!(matches!(
-            lower::lower(&p, "main"),
-            Err(LowerError::Unsupported(_))
-        ));
-    }
+fn custom_error_layout_stays_unsupported_while_closures_use_vm() {
+    let source = "struct Failure impl Error {reason string;func message() string{return this.reason;}}func main() throws{throw Failure{reason:\"custom\"};}";
+    let p = yuz::compile(source).unwrap();
+    assert!(matches!(
+        lower::lower(&p, "main"),
+        Err(LowerError::Unsupported(_))
+    ));
+    let p = yuz::compile("func main(){const f=func(){return 1;};f();}").unwrap();
+    let module = lower::lower(&p, "main").unwrap();
+    verify::verify(&module).unwrap();
+    execute::execute(&module).unwrap();
 }
 #[test]
 fn uncaught_throw_message_and_span_match_reference() {

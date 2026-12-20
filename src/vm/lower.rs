@@ -2,8 +2,10 @@
 //! Unsupported is safe for fallback; Invalid identifies malformed compiler state.
 use super::ir::{self, Builtin, Constant, Instruction, LowerError, Op, Register, ValueType};
 use crate::ast::{self, BinaryOp, Expr, ExprKind, Span, Stmt, StmtKind, Type, UnaryOp};
-use crate::hir::{BindingId, BindingMode, Resolution, SymbolId};
+use crate::hir::{BindingId, BindingMode, CaptureMode, Resolution, SymbolId};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Deref;
+use std::rc::Rc;
 type Result<T> = std::result::Result<T, LowerError>;
 
 pub fn lower(program: &ast::Program, entry: &str) -> Result<ir::Module> {
@@ -24,12 +26,23 @@ pub fn lower_unchecked(program: &ast::Program, entry: &str) -> Result<ir::Module
         crate::hir::SemanticModel::declarations(&program).map_err(LowerError::Invalid)?;
     lower_inner(&program, &semantics, false, entry)
 }
-fn lower_inner(
-    program: &ast::Program,
-    semantics: &crate::hir::SemanticModel,
+fn lower_inner<'a>(
+    program: &'a ast::Program,
+    semantics: &'a crate::hir::SemanticModel,
     checked: bool,
     entry: &str,
 ) -> Result<ir::Module> {
+    let mut captured_place_bindings = BTreeSet::new();
+    for closure in semantics.closures.values() {
+        for capture in &closure.captures {
+            if matches!(
+                capture.mode,
+                CaptureMode::SharedCell | CaptureMode::Borrowed
+            ) {
+                captured_place_bindings.insert(capture.binding);
+            }
+        }
+    }
     let mut cx = Context {
         semantics,
         checked,
@@ -43,11 +56,18 @@ fn lower_inner(
         ids: BTreeMap::new(),
         pending: Vec::new(),
         signatures: Vec::new(),
+        instance_closures: Vec::new(),
+        closure_ids: BTreeMap::new(),
+        captured_place_bindings,
     };
     for item in &program.items {
         match item {
             ast::Item::Function(f) => {
-                if cx.declarations.insert(f.name.clone(), f.clone()).is_some() {
+                if cx
+                    .declarations
+                    .insert(f.name.clone(), Declaration::Borrowed(f))
+                    .is_some()
+                {
                     return Err(LowerError::invalid(
                         format!("duplicate function `{}`", f.name),
                         f.span,
@@ -87,26 +107,34 @@ fn lower_inner(
                     if method.params.first().is_some_and(|p| p.name == "this") {
                         method.params[0].ty = owner.target.clone();
                     }
-                    cx.declarations.insert(method.name.clone(), method);
+                    cx.declarations
+                        .insert(method.name.clone(), Declaration::Owned(Rc::new(method)));
                 }
             }
         }
     }
     let entry_id = cx.function(entry, Span::default())?;
     if !cx.signatures[entry_id as usize].params.is_empty() {
+        let span = cx.pending[entry_id as usize]
+            .as_ref()
+            .map(|f| f.span)
+            .unwrap_or_default();
         return Err(LowerError::invalid(
             "bytecode entry must have no parameters",
-            cx.pending[entry_id as usize].span,
+            span,
         ));
     }
     let mut functions = Vec::new();
     while functions.len() < cx.pending.len() {
         let id = functions.len();
-        let source = cx.pending[id].clone();
+        let source = cx.pending[id]
+            .take()
+            .ok_or_else(|| LowerError::invalid("missing pending function", Span::default()))?;
         let signature = cx.signatures[id].clone();
-        cx.active_bindings = cx.instance_bindings[id].clone();
-        cx.active_symbol = Some(cx.instance_symbols[id]);
-        functions.push(Builder::new(&mut cx, &source, signature)?.build(&source)?);
+        let closure = cx.instance_closures[id].take();
+        cx.active_bindings = std::mem::take(&mut cx.instance_bindings[id]);
+        cx.active_symbol = cx.instance_symbols[id];
+        functions.push(Builder::new(&mut cx, &source, signature, closure)?.build(&source)?);
     }
     let mut module = ir::Module {
         version: ir::FORMAT_VERSION,
@@ -122,19 +150,60 @@ struct Signature {
     params: Vec<ValueType>,
     ret: ValueType,
 }
+#[derive(Clone)]
+struct ClosureCaptureInfo {
+    binding: BindingId,
+    payload: ValueType,
+    mutable: bool,
+}
+#[derive(Clone)]
+struct ClosureInfo {
+    params: Vec<BindingId>,
+    captures: Vec<ClosureCaptureInfo>,
+}
+#[derive(Clone)]
+enum Declaration<'a> {
+    Borrowed(&'a ast::Function),
+    Owned(Rc<ast::Function>),
+}
+impl Deref for Declaration<'_> {
+    type Target = ast::Function;
+    fn deref(&self) -> &ast::Function {
+        match self {
+            Self::Borrowed(function) => *function,
+            Self::Owned(function) => &**function,
+        }
+    }
+}
+enum PendingFunction<'a> {
+    Borrowed(&'a ast::Function),
+    Owned(ast::Function),
+}
+impl Deref for PendingFunction<'_> {
+    type Target = ast::Function;
+    fn deref(&self) -> &ast::Function {
+        match self {
+            Self::Borrowed(function) => *function,
+            Self::Owned(function) => function,
+        }
+    }
+}
 struct Context<'a> {
     checked: bool,
     active_symbol: Option<SymbolId>,
-    instance_symbols: Vec<SymbolId>,
+    instance_symbols: Vec<Option<SymbolId>>,
     semantics: &'a crate::hir::SemanticModel,
     active_bindings: BTreeMap<String, Type>,
     instance_bindings: Vec<BTreeMap<String, Type>>,
-    declarations: BTreeMap<String, ast::Function>,
+    declarations: BTreeMap<String, Declaration<'a>>,
     unsupported_names: BTreeSet<String>,
     aliases: BTreeMap<String, Vec<String>>,
     ids: BTreeMap<(crate::hir::SymbolId, Vec<Type>), ir::FunctionId>,
-    pending: Vec<ast::Function>,
+    pending: Vec<Option<PendingFunction<'a>>>,
     signatures: Vec<Signature>,
+    instance_closures: Vec<Option<ClosureInfo>>,
+    closure_ids: BTreeMap<(u32, Vec<(String, Type)>), ir::FunctionId>,
+    captured_place_bindings: BTreeSet<BindingId>,
 }
 impl<'a> Context<'a> {
     fn function(&mut self, name: &str, span: Span) -> Result<ir::FunctionId> {
@@ -154,7 +223,6 @@ impl<'a> Context<'a> {
         let declaration = self
             .declarations
             .get(name)
-            .cloned()
             .ok_or_else(|| LowerError::invalid(format!("unknown function `{name}`"), span))?;
         if declaration
             .generics
@@ -190,10 +258,31 @@ impl<'a> Context<'a> {
                 super::specialize::ty(&method.target, bindings),
             );
         }
-        let mut f = super::specialize::function(&declaration, &specialized);
-        f.name = key.clone();
+        // Non-generic free functions need no rewrite; borrow the checked AST
+        // straight through instead of cloning the whole body per instance.
+        let borrowed =
+            if bindings.is_empty() && method.is_none() && declaration.name.as_str() == name {
+                match declaration {
+                    Declaration::Borrowed(function) => Some(*function),
+                    Declaration::Owned(_) => None,
+                }
+            } else {
+                None
+            };
+        let mut owned = if borrowed.is_some() {
+            None
+        } else {
+            let mut function = super::specialize::function(declaration, &specialized);
+            function.name = key.clone();
+            Some(function)
+        };
+        let function = borrowed
+            .as_ref()
+            .copied()
+            .or_else(|| owned.as_ref())
+            .expect("pending function source");
         let mut params = Vec::new();
-        for (index, p) in f.params.iter().enumerate() {
+        for (index, p) in function.params.iter().enumerate() {
             let ty = self.value_type(&p.ty, p.span)?;
             if (receiver && index == 0) || p.mutable {
                 params.push(ValueType::Place(Box::new(ty)));
@@ -201,18 +290,104 @@ impl<'a> Context<'a> {
                 params.push(ty);
             }
         }
-        let ret = self.value_type(&f.return_type, f.span)?;
+        let ret = self.value_type(&function.return_type, function.span)?;
         let id = ir::FunctionId::try_from(self.pending.len())
             .map_err(|_| LowerError::invalid("function ID overflow", span))?;
+        let source = match borrowed {
+            Some(function) => PendingFunction::Borrowed(function),
+            None => PendingFunction::Owned(owned.take().expect("owned pending function")),
+        };
         self.ids.insert(identity, id);
-        self.instance_symbols.push(symbol);
+        self.instance_symbols.push(Some(symbol));
         self.instance_bindings.push(specialized);
-        self.pending.push(f);
+        self.pending.push(Some(source));
         self.signatures.push(Signature {
             receiver,
             params,
             ret,
         });
+        self.instance_closures.push(None);
+        Ok(id)
+    }
+    fn closure_instance(
+        &mut self,
+        node: ast::NodeId,
+        params: Vec<ast::Parameter>,
+        body: Vec<ast::Stmt>,
+        span: Span,
+        callable: &ir::CallableType,
+        closure_params: Vec<BindingId>,
+        captures: Vec<ClosureCaptureInfo>,
+    ) -> Result<ir::FunctionId> {
+        let key = (
+            node.0,
+            self.active_bindings
+                .iter()
+                .map(|(name, ty)| (name.clone(), ty.clone()))
+                .collect::<Vec<_>>(),
+        );
+        if let Some(id) = self.closure_ids.get(&key) {
+            return Ok(*id);
+        }
+        let id = ir::FunctionId::try_from(self.pending.len())
+            .map_err(|_| LowerError::invalid("function ID overflow", span))?;
+        if params.len() != callable.params.len() {
+            return Err(LowerError::invalid(
+                "closure parameter count mismatch",
+                span,
+            ));
+        }
+        let mut synthetic_params = Vec::with_capacity(params.len());
+        for (parameter, signature) in params.into_iter().zip(&callable.params) {
+            if parameter.mutable != signature.mutable {
+                return Err(LowerError::invalid(
+                    "closure parameter ref mode mismatch",
+                    parameter.span,
+                ));
+            }
+            synthetic_params.push(ast::Parameter {
+                name: parameter.name,
+                ty: source_type(&signature.ty),
+                mutable: parameter.mutable,
+                span: parameter.span,
+            });
+        }
+        let mut signature_params = Vec::new();
+        for parameter in &callable.params {
+            signature_params.push(if parameter.mutable {
+                ValueType::Place(Box::new(parameter.ty.clone()))
+            } else {
+                parameter.ty.clone()
+            });
+        }
+        for capture in &captures {
+            signature_params.push(ValueType::Place(Box::new(capture.payload.clone())));
+        }
+        let name = format!("<closure@{}:{}>", node.0, id);
+        let synthetic = ast::Function {
+            name,
+            public: false,
+            generics: Vec::new(),
+            params: synthetic_params,
+            return_type: source_type(callable.return_type.as_ref()),
+            throws: callable.throws,
+            body,
+            span,
+        };
+        let ret = callable.return_type.as_ref().clone();
+        self.pending.push(Some(PendingFunction::Owned(synthetic)));
+        self.signatures.push(Signature {
+            receiver: false,
+            params: signature_params,
+            ret,
+        });
+        self.instance_closures.push(Some(ClosureInfo {
+            params: closure_params,
+            captures,
+        }));
+        self.instance_bindings.push(self.active_bindings.clone());
+        self.instance_symbols.push(None);
+        self.closure_ids.insert(key, id);
         Ok(id)
     }
     fn value_type(&self, ty: &Type, span: Span) -> Result<ValueType> {
@@ -236,6 +411,25 @@ impl<'a> Context<'a> {
             Type::Nullable(t) => {
                 ValueType::Nullable(Box::new(self.convert_type(t, span, depth + 1, path)?))
             }
+            Type::Function(function) => ValueType::Function(ir::CallableType {
+                params: function
+                    .params
+                    .iter()
+                    .map(|parameter| {
+                        Ok(ir::CallableParameter {
+                            ty: self.convert_type(&parameter.ty, span, depth + 1, path)?,
+                            mutable: parameter.mutable,
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+                return_type: Box::new(self.convert_type(
+                    &function.return_type,
+                    span,
+                    depth + 1,
+                    path,
+                )?),
+                throws: function.throws,
+            }),
             Type::Slice(t) => ValueType::Slice {
                 element: Box::new(self.convert_type(t, span, depth + 1, path)?),
             },
@@ -246,6 +440,30 @@ impl<'a> Context<'a> {
             Type::Named(n, args) if n == "List" && args.len() == 1 => ValueType::List {
                 element: Box::new(self.convert_type(&args[0], span, depth + 1, path)?),
             },
+            Type::Named(n, args) if n == "Weak" => {
+                if args.len() != 1 {
+                    return Err(LowerError::invalid(
+                        "Weak requires exactly one type argument",
+                        span,
+                    ));
+                }
+                let target = match &args[0] {
+                    Type::Function(_) => self.convert_type(&args[0], span, depth + 1, path)?,
+                    Type::Slice(_) => self.convert_type(&args[0], span, depth + 1, path)?,
+                    Type::Named(name, _) if name == "List" => {
+                        self.convert_type(&args[0], span, depth + 1, path)?
+                    }
+                    _ => {
+                        return Err(LowerError::unsupported(
+                            "Weak target requires List, View or Closure in bytecode",
+                            span,
+                        ));
+                    }
+                };
+                ValueType::Weak {
+                    target: Box::new(target),
+                }
+            }
             Type::Named(n, args) if value_type(ty, span).is_err() => {
                 let symbol = self
                     .semantics
@@ -372,6 +590,19 @@ fn source_type(ty: &ValueType) -> Type {
         ValueType::List { element } => Type::Named("List".into(), vec![source_type(element)]),
         ValueType::Array { element, len } => Type::Array(Box::new(source_type(element)), *len),
         ValueType::Slice { element } => Type::Slice(Box::new(source_type(element))),
+        ValueType::Weak { target } => Type::Named("Weak".into(), vec![source_type(target)]),
+        ValueType::Function(function) => Type::Function(ast::FunctionType {
+            params: function
+                .params
+                .iter()
+                .map(|parameter| ast::FunctionParameter {
+                    ty: source_type(&parameter.ty),
+                    mutable: parameter.mutable,
+                })
+                .collect(),
+            return_type: Box::new(source_type(&function.return_type)),
+            throws: function.throws,
+        }),
         ValueType::Struct {
             name, arguments, ..
         }
@@ -410,6 +641,11 @@ fn infer_instance(
         {
             infer_instance(&args[0], element, names, bindings, span)?
         }
+        (Type::Named(name, args), ValueType::Weak { target })
+            if name == "Weak" && args.len() == 1 =>
+        {
+            infer_instance(&args[0], target, names, bindings, span)?
+        }
         (Type::Array(t, n), ValueType::Array { element, len }) if n == len => {
             infer_instance(t, element, names, bindings, span)?
         }
@@ -419,6 +655,20 @@ fn infer_instance(
             | ValueType::Array { element, .. }
             | ValueType::List { element },
         ) => infer_instance(t, element, names, bindings, span)?,
+        (Type::Function(pattern), ValueType::Function(actual))
+            if pattern.params.len() == actual.params.len() =>
+        {
+            for (parameter, actual) in pattern.params.iter().zip(&actual.params) {
+                infer_instance(&parameter.ty, &actual.ty, names, bindings, span)?;
+            }
+            infer_instance(
+                &pattern.return_type,
+                &actual.return_type,
+                names,
+                bindings,
+                span,
+            )?;
+        }
         _ => {}
     }
     Ok(())
@@ -436,6 +686,20 @@ fn value_type(ty: &Type, span: Span) -> Result<ValueType> {
     Ok(match ty {
         Type::Unit => ValueType::Unit,
         Type::Nullable(inner) => ValueType::Nullable(Box::new(value_type(inner, span)?)),
+        Type::Function(function) => ValueType::Function(ir::CallableType {
+            params: function
+                .params
+                .iter()
+                .map(|parameter| {
+                    Ok(ir::CallableParameter {
+                        ty: value_type(&parameter.ty, span)?,
+                        mutable: parameter.mutable,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?,
+            return_type: Box::new(value_type(&function.return_type, span)?),
+            throws: function.throws,
+        }),
         Type::Slice(t) => ValueType::Slice {
             element: Box::new(value_type(t, span)?),
         },
@@ -446,6 +710,27 @@ fn value_type(ty: &Type, span: Span) -> Result<ValueType> {
         Type::Named(n, args) if n == "List" && args.len() == 1 => ValueType::List {
             element: Box::new(value_type(&args[0], span)?),
         },
+        Type::Named(n, args) if n == "Weak" => {
+            if args.len() != 1 {
+                return Err(LowerError::invalid(
+                    "Weak requires exactly one type argument",
+                    span,
+                ));
+            }
+            let target = value_type(&args[0], span)?;
+            if !matches!(
+                target,
+                ValueType::List { .. } | ValueType::Slice { .. } | ValueType::Function(_)
+            ) {
+                return Err(LowerError::unsupported(
+                    "Weak target requires List, View or Closure in bytecode",
+                    span,
+                ));
+            }
+            ValueType::Weak {
+                target: Box::new(target),
+            }
+        }
         Type::Named(n, args) if args.is_empty() => match n.as_str() {
             "int" | "int64" => ValueType::int(),
             "int8" => ValueType::Int {
@@ -527,6 +812,8 @@ struct Loop {
 struct Builder<'a, 'b> {
     structured: bool,
     receiver: bool,
+    closure_captures: Option<u32>,
+    fixed_params: usize,
     cx: &'b mut Context<'a>,
     registers: Vec<ValueType>,
     code: Vec<Instruction>,
@@ -611,6 +898,18 @@ fn scan_place_expr(
             scan_place_expr(callee, semantics, checked, ids, names);
         }
         ExprKind::Field { base, .. } | ExprKind::SafeField { base, .. } => {
+            if checked
+                && matches!(&e.kind, ExprKind::Field { .. })
+                && let Some(checked_expr) = semantics.expressions.get(&e.id)
+                && let Some(Resolution::Symbol(symbol)) = &checked_expr.resolution
+                && semantics
+                    .symbols
+                    .get(symbol.0 as usize)
+                    .is_some_and(|symbol| symbol.kind == crate::hir::SymbolKind::Method)
+                && semantics.expressions.contains_key(&base.id)
+            {
+                record_place_root(base.as_ref(), semantics, checked, ids, names);
+            }
             scan_place_expr(base, semantics, checked, ids, names);
         }
         ExprKind::Index { base, index } => {
@@ -786,10 +1085,17 @@ fn analyze_place_targets(
     (ids, names)
 }
 impl<'a, 'b> Builder<'a, 'b> {
-    fn new(cx: &'b mut Context<'a>, f: &ast::Function, sig: Signature) -> Result<Self> {
+    fn new(
+        cx: &'b mut Context<'a>,
+        f: &ast::Function,
+        sig: Signature,
+        closure: Option<ClosureInfo>,
+    ) -> Result<Self> {
         let mut scope = BTreeMap::new();
         let mut by_id = BTreeMap::new();
-        let checked_params: Option<Vec<BindingId>> = if cx.checked {
+        let checked_params: Option<Vec<BindingId>> = if let Some(info) = &closure {
+            Some(info.params.clone())
+        } else if cx.checked {
             let symbol = cx
                 .active_symbol
                 .ok_or_else(|| LowerError::invalid("missing active function symbol", f.span))?;
@@ -822,6 +1128,19 @@ impl<'a, 'b> Builder<'a, 'b> {
             sig.receiver,
             checked_params.as_deref(),
         );
+        let fixed_params = sig.params.len();
+        let closure_count = if let Some(info) = &closure {
+            if sig.params.len() != f.params.len() + info.captures.len() {
+                return Err(LowerError::invalid(
+                    "closure signature/capture count mismatch",
+                    f.span,
+                ));
+            }
+            u32::try_from(info.captures.len())
+                .map_err(|_| LowerError::invalid("closure capture count overflow", f.span))?
+        } else {
+            0
+        };
         let mut param_place = Vec::with_capacity(f.params.len());
         for (i, p) in f.params.iter().enumerate() {
             let reg = i as Register;
@@ -853,9 +1172,46 @@ impl<'a, 'b> Builder<'a, 'b> {
                 return Err(LowerError::invalid("duplicate parameter", p.span));
             }
         }
+        if let Some(info) = &closure {
+            for (index, capture) in info.captures.iter().enumerate() {
+                let reg = (f.params.len() + index) as Register;
+                if reg as usize >= fixed_params {
+                    return Err(LowerError::invalid(
+                        "closure capture register out of bounds",
+                        f.span,
+                    ));
+                }
+                scope.insert(
+                    format!("$capture{index}"),
+                    Local {
+                        reg,
+                        mutable: capture.mutable,
+                        place: true,
+                    },
+                );
+                if by_id
+                    .insert(
+                        capture.binding,
+                        Local {
+                            reg,
+                            mutable: capture.mutable,
+                            place: true,
+                        },
+                    )
+                    .is_some()
+                {
+                    return Err(LowerError::invalid(
+                        "duplicate closure capture binding",
+                        f.span,
+                    ));
+                }
+            }
+        }
         let mut builder = Self {
             structured: f.throws || control_body(&f.body),
             receiver: sig.receiver,
+            closure_captures: closure.as_ref().map(|_| closure_count),
+            fixed_params,
             cx,
             registers: sig.params,
             code: Vec::new(),
@@ -868,7 +1224,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             loops: Vec::new(),
             ret: sig.ret,
             refinements: Vec::new(),
-            preserve: (0..f.params.len() as Register).collect(),
+            preserve: (0..fixed_params as Register).collect(),
             entry_wraps: Vec::new(),
             place_bindings,
             place_names,
@@ -914,6 +1270,9 @@ impl<'a, 'b> Builder<'a, 'b> {
         if self.receiver {
             self.emit(Op::Method, f.span);
         }
+        if let Some(captures) = self.closure_captures {
+            self.emit(Op::Closure { captures }, f.span);
+        }
         for (dst, src, span) in std::mem::take(&mut self.entry_wraps) {
             self.emit(Op::PlaceNew { dst, src }, span);
         }
@@ -939,7 +1298,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         }
         Ok(ir::Function {
             name: f.name.clone(),
-            params: self.registers[..f.params.len()]
+            params: self.registers[..self.fixed_params]
                 .iter()
                 .cloned()
                 .map(|ty| {
@@ -1080,7 +1439,9 @@ impl<'a, 'b> Builder<'a, 'b> {
     }
     fn addressed(&self, identity: Option<BindingId>, name: &str) -> bool {
         if self.cx.checked {
-            identity.is_some_and(|id| self.place_bindings.contains(&id))
+            identity.is_some_and(|id| {
+                self.place_bindings.contains(&id) || self.cx.captured_place_bindings.contains(&id)
+            })
         } else {
             self.place_names.contains(name)
         }
@@ -1217,6 +1578,21 @@ impl<'a, 'b> Builder<'a, 'b> {
         if matches!(self.ty(src), ValueType::Struct { .. }) && *expected == ValueType::Error {
             return Err(LowerError::unsupported(
                 "custom Error dispatch requires the managed Error ABI",
+                span,
+            ));
+        }
+        if let (ValueType::Function(source), ValueType::Function(target)) = (self.ty(src), expected)
+        {
+            if ir::callable_compatible(source, target) {
+                let dst = self.alloc(expected.clone(), span)?;
+                self.emit(Op::CoerceCallable { dst, src }, span);
+                return Ok(dst);
+            }
+            return Err(LowerError::invalid(
+                format!(
+                    "type mismatch: expected {expected:?}, found {:?}",
+                    self.ty(src)
+                ),
                 span,
             ));
         }
@@ -1466,6 +1842,12 @@ impl<'a, 'b> Builder<'a, 'b> {
                         "push" => return Some(ValueType::Unit),
                         "pop" | "get" => {
                             let ty = ty?;
+                            if let ValueType::Weak { target } = ty {
+                                if name == "get" {
+                                    return Some(ValueType::Nullable(target));
+                                }
+                                return None;
+                            }
                             let element = if ty == ValueType::String {
                                 ValueType::Char
                             } else {
@@ -1478,6 +1860,18 @@ impl<'a, 'b> Builder<'a, 'b> {
                 }
                 let path = self.call_path(callee).ok()??;
                 let canonical = self.cx.canonical(&path);
+                if canonical == "weak" && args.len() == 1 {
+                    let target = self.operand_hint(&args[0].value)?;
+                    if matches!(
+                        target,
+                        ValueType::List { .. } | ValueType::Slice { .. } | ValueType::Function(_)
+                    ) {
+                        return Some(ValueType::Weak {
+                            target: Box::new(target),
+                        });
+                    }
+                    return None;
+                }
                 if canonical == "Error" {
                     return Some(ValueType::Error);
                 }
@@ -1522,6 +1916,573 @@ impl<'a, 'b> Builder<'a, 'b> {
             }
             _ => None,
         }
+    }
+    fn lookup_binding_local(&self, id: BindingId) -> Option<Local> {
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.by_id.get(&id))
+            .cloned()
+    }
+    fn specialized_checked_type(&self, e: &Expr) -> Result<Type> {
+        let checked = self.cx.semantics.expressions.get(&e.id).ok_or_else(|| {
+            LowerError::unsupported("checked expression type is unavailable", e.span)
+        })?;
+        Ok(super::specialize::ty(&checked.ty, &self.cx.active_bindings))
+    }
+    fn canonical_actual_type(&self, actual: &Type, span: Span) -> Result<Type> {
+        match self.cx.value_type(actual, span) {
+            Ok(ty) => Ok(source_type(&ty)),
+            Err(_) => Err(LowerError::unsupported(
+                "generic function value needs a concrete function type context",
+                span,
+            )),
+        }
+    }
+    fn infer_type_pattern(
+        &self,
+        pattern: &Type,
+        actual: &Type,
+        names: &BTreeSet<String>,
+        bindings: &mut BTreeMap<String, Type>,
+        span: Span,
+    ) -> Result<()> {
+        match (pattern, actual) {
+            (Type::Named(name, args), actual) if args.is_empty() && names.contains(name) => {
+                if matches!(actual, Type::Infer) {
+                    return Err(LowerError::unsupported(
+                        "generic function value needs a concrete function type context",
+                        span,
+                    ));
+                }
+                let actual = self.canonical_actual_type(actual, span)?;
+                if let Some(existing) = bindings.get(name) {
+                    let existing = self.canonical_actual_type(existing, span)?;
+                    if existing != actual {
+                        return Err(LowerError::invalid(
+                            "conflicting generic instance types",
+                            span,
+                        ));
+                    }
+                } else {
+                    bindings.insert(name.clone(), actual);
+                }
+            }
+            (Type::Named(pattern_name, pattern_args), Type::Named(actual_name, actual_args))
+                if pattern_name == actual_name && pattern_args.len() == actual_args.len() =>
+            {
+                for (pattern, actual) in pattern_args.iter().zip(actual_args) {
+                    self.infer_type_pattern(pattern, actual, names, bindings, span)?;
+                }
+            }
+            (Type::Function(pattern), Type::Function(actual))
+                if pattern.params.len() == actual.params.len() =>
+            {
+                for (pattern, actual) in pattern.params.iter().zip(&actual.params) {
+                    self.infer_type_pattern(&pattern.ty, &actual.ty, names, bindings, span)?;
+                }
+                self.infer_type_pattern(
+                    &pattern.return_type,
+                    &actual.return_type,
+                    names,
+                    bindings,
+                    span,
+                )?;
+            }
+            (Type::Nullable(pattern), Type::Nullable(actual)) => {
+                self.infer_type_pattern(pattern.as_ref(), actual.as_ref(), names, bindings, span)?
+            }
+            (Type::Nullable(pattern), actual) if !matches!(actual, Type::Infer) => {
+                self.infer_type_pattern(pattern.as_ref(), actual, names, bindings, span)?
+            }
+            (Type::Slice(pattern), Type::Slice(actual) | Type::Array(actual, _))
+            | (Type::Array(pattern, _), Type::Array(actual, _)) => {
+                self.infer_type_pattern(pattern.as_ref(), actual.as_ref(), names, bindings, span)?
+            }
+            (Type::Slice(pattern), Type::Named(name, args))
+                if name == "List" && args.len() == 1 =>
+            {
+                self.infer_type_pattern(pattern.as_ref(), &args[0], names, bindings, span)?
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    fn infer_declaration_bindings(
+        &self,
+        declaration: &ast::Function,
+        signature: &ast::FunctionType,
+        receiver: Option<&Type>,
+        bound: bool,
+        span: Span,
+    ) -> Result<BTreeMap<String, Type>> {
+        let mut names: BTreeSet<String> = declaration
+            .generics
+            .iter()
+            .map(|generic| generic.name.clone())
+            .collect();
+        names.insert("Self".into());
+        let mut bindings = BTreeMap::new();
+        if bound {
+            let receiver = receiver.ok_or_else(|| {
+                LowerError::invalid("bound method value has no receiver type", span)
+            })?;
+            if !declaration
+                .params
+                .first()
+                .is_some_and(|parameter| parameter.name == "this")
+            {
+                return Err(LowerError::unsupported(
+                    "receiverless static method values are not supported by bytecode",
+                    span,
+                ));
+            }
+            self.infer_type_pattern(
+                &declaration.params[0].ty,
+                receiver,
+                &names,
+                &mut bindings,
+                span,
+            )?;
+            if declaration.params.len() - 1 != signature.params.len() {
+                return Err(LowerError::invalid(
+                    "bound method value parameter count mismatch",
+                    span,
+                ));
+            }
+            for (parameter, actual) in declaration.params[1..].iter().zip(&signature.params) {
+                self.infer_type_pattern(&parameter.ty, &actual.ty, &names, &mut bindings, span)?;
+            }
+        } else {
+            if declaration.params.len() != signature.params.len() {
+                return Err(LowerError::invalid(
+                    "function value parameter count mismatch",
+                    span,
+                ));
+            }
+            for (parameter, actual) in declaration.params.iter().zip(&signature.params) {
+                self.infer_type_pattern(&parameter.ty, &actual.ty, &names, &mut bindings, span)?;
+            }
+        }
+        self.infer_type_pattern(
+            &declaration.return_type,
+            signature.return_type.as_ref(),
+            &names,
+            &mut bindings,
+            span,
+        )?;
+        for generic in &declaration.generics {
+            if !bindings.contains_key(&generic.name) {
+                return Err(LowerError::unsupported(
+                    "generic function value requires a concrete function type context",
+                    span,
+                ));
+            }
+        }
+        Ok(bindings)
+    }
+    fn is_function_value_expr(&self, e: &Expr) -> bool {
+        let Some(checked) = self.cx.semantics.expressions.get(&e.id) else {
+            return false;
+        };
+        if !matches!(e.kind, ExprKind::Path(_) | ExprKind::Field { .. }) {
+            return false;
+        }
+        let Some(Resolution::Symbol(symbol)) = checked.resolution else {
+            return false;
+        };
+        self.cx
+            .semantics
+            .symbols
+            .get(symbol.0 as usize)
+            .is_some_and(|symbol| {
+                matches!(
+                    symbol.kind,
+                    crate::hir::SymbolKind::Function | crate::hir::SymbolKind::Method
+                )
+            })
+    }
+    fn function_value_expr(&mut self, e: &Expr) -> Result<Register> {
+        let checked = self
+            .cx
+            .semantics
+            .expressions
+            .get(&e.id)
+            .cloned()
+            .ok_or_else(|| {
+                LowerError::unsupported("function value has no checked expression", e.span)
+            })?;
+        let Some(Resolution::Symbol(symbol)) = checked.resolution else {
+            return Err(LowerError::invalid(
+                "function value has no checked symbol",
+                e.span,
+            ));
+        };
+        let symbol_name = self
+            .cx
+            .semantics
+            .symbols
+            .get(symbol.0 as usize)
+            .ok_or_else(|| LowerError::invalid("invalid function symbol", e.span))?
+            .name
+            .clone();
+        let declaration = self
+            .cx
+            .declarations
+            .get(&symbol_name)
+            .cloned()
+            .ok_or_else(|| {
+                LowerError::unsupported(
+                    format!("callable `{symbol_name}` is not supported by bytecode"),
+                    e.span,
+                )
+            })?;
+        let specialized = super::specialize::ty(&checked.ty, &self.cx.active_bindings);
+        let ValueType::Function(callable) = self.cx.value_type(&specialized, e.span)? else {
+            return Err(LowerError::invalid(
+                "function value has a non-callable checked type",
+                e.span,
+            ));
+        };
+        let Type::Function(signature) = specialized else {
+            return Err(LowerError::invalid(
+                "function value has a non-callable checked type",
+                e.span,
+            ));
+        };
+        let bound = matches!(
+            &e.kind,
+            ExprKind::Field { base, .. } if self.cx.semantics.expressions.contains_key(&base.id)
+        );
+        if bound {
+            let ExprKind::Field { base, .. } = &e.kind else {
+                unreachable!("bound function value is a field")
+            };
+            self.bound_function_value(
+                base.as_ref(),
+                &symbol_name,
+                &declaration,
+                &signature,
+                &callable,
+                e.span,
+            )
+        } else {
+            self.named_function_value(&symbol_name, &declaration, &signature, &callable, e.span)
+        }
+    }
+    fn named_function_value(
+        &mut self,
+        name: &str,
+        declaration: &ast::Function,
+        signature: &ast::FunctionType,
+        callable: &ir::CallableType,
+        span: Span,
+    ) -> Result<Register> {
+        let bindings =
+            self.infer_declaration_bindings(declaration, signature, None, false, span)?;
+        let function = self.cx.instance(name, &bindings, span)?;
+        let dst = self.alloc(ValueType::Function(callable.clone()), span)?;
+        self.emit(Op::MakeFunction { dst, function }, span);
+        Ok(dst)
+    }
+    fn rooted_storage(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Path(path) if path.len() == 1 => self.lookup_expr(e).ok().flatten().is_some(),
+            ExprKind::Field { base, .. } | ExprKind::Index { base, .. } => {
+                self.rooted_storage(base.as_ref())
+            }
+            _ => false,
+        }
+    }
+    fn bound_function_value(
+        &mut self,
+        base: &Expr,
+        name: &str,
+        declaration: &ast::Function,
+        signature: &ast::FunctionType,
+        callable: &ir::CallableType,
+        span: Span,
+    ) -> Result<Register> {
+        let receiver_type = self.specialized_checked_type(base)?;
+        let bindings = self.infer_declaration_bindings(
+            declaration,
+            signature,
+            Some(&receiver_type),
+            true,
+            span,
+        )?;
+        let function = self.cx.instance(name, &bindings, span)?;
+        let target_signature = self.cx.signatures[function as usize].clone();
+        let receiver_parameter =
+            target_signature.params.first().cloned().ok_or_else(|| {
+                LowerError::invalid("bound method has no receiver parameter", span)
+            })?;
+        let rooted = self.rooted_storage(base);
+        let forbidden = checked_root_binding(base, self.cx.semantics)
+            .and_then(|id| self.cx.semantics.bindings.get(id.0 as usize))
+            .is_some_and(|binding| binding.mode == BindingMode::Ref);
+        let receiver = if rooted {
+            self.place(base)?
+        } else {
+            self.expr(base, None)?
+        };
+        if rooted {
+            if self.ty(receiver) != &receiver_parameter {
+                return Err(LowerError::invalid(
+                    "bound method receiver type mismatch",
+                    base.span,
+                ));
+            }
+        } else {
+            let ValueType::Place(inner) = &receiver_parameter else {
+                return Err(LowerError::invalid(
+                    "bound method receiver parameter is not a place",
+                    base.span,
+                ));
+            };
+            if self.ty(receiver) != inner.as_ref() {
+                return Err(LowerError::invalid(
+                    "bound method receiver type mismatch",
+                    base.span,
+                ));
+            }
+        }
+        let dst = self.alloc(ValueType::Function(callable.clone()), span)?;
+        if forbidden {
+            self.emit(
+                Op::Trap {
+                    message: "ref parameter views must not escape into a method value".into(),
+                },
+                span,
+            );
+            return Ok(dst);
+        }
+        self.emit(
+            Op::BindMethod {
+                dst,
+                function,
+                receiver,
+                place: rooted,
+            },
+            span,
+        );
+        Ok(dst)
+    }
+    fn closure_value(&mut self, e: &Expr, callable: ir::CallableType) -> Result<Register> {
+        if !self.cx.checked {
+            return Err(LowerError::unsupported(
+                "anonymous closures require checked semantic metadata",
+                e.span,
+            ));
+        }
+        let closure = self
+            .cx
+            .semantics
+            .closures
+            .get(&e.id)
+            .cloned()
+            .ok_or_else(|| LowerError::invalid("closure has no checked metadata", e.span))?;
+        if closure.task_body {
+            return Err(LowerError::unsupported(
+                "task body closures require task runtime support",
+                e.span,
+            ));
+        }
+        let ExprKind::Closure { params, body, .. } = &e.kind else {
+            return Err(LowerError::invalid(
+                "closure metadata on a non-closure expression",
+                e.span,
+            ));
+        };
+        let mut capture_registers = Vec::new();
+        let mut capture_kinds = Vec::new();
+        let mut capture_infos = Vec::new();
+        for capture in &closure.captures {
+            let local = self.lookup_binding_local(capture.binding).ok_or_else(|| {
+                LowerError::invalid("closure capture binding is not in scope", e.span)
+            })?;
+            let payload = self.local_storage_type(&local).clone();
+            let (binding_mode, binding_mutable) = self
+                .cx
+                .semantics
+                .bindings
+                .get(capture.binding.0 as usize)
+                .map(|binding| (binding.mode, binding.mutable))
+                .ok_or_else(|| LowerError::invalid("invalid checked capture binding", e.span))?;
+            let place_type = ValueType::Place(Box::new(payload.clone()));
+            let (kind, source) = match capture.mode {
+                CaptureMode::Copy => {
+                    let source = if local.place {
+                        if self.ty(local.reg) != &place_type {
+                            return Err(LowerError::invalid(
+                                "closure capture storage type mismatch",
+                                e.span,
+                            ));
+                        }
+                        let dst = self.alloc(payload.clone(), e.span)?;
+                        self.emit(
+                            Op::LoadPlace {
+                                dst,
+                                place: local.reg,
+                            },
+                            e.span,
+                        );
+                        dst
+                    } else {
+                        if self.ty(local.reg) != &payload {
+                            return Err(LowerError::invalid(
+                                "closure capture storage type mismatch",
+                                e.span,
+                            ));
+                        }
+                        local.reg
+                    };
+                    (ir::CaptureKind::Copy, source)
+                }
+                CaptureMode::SharedCell => {
+                    if !local.place || self.ty(local.reg) != &place_type {
+                        return Err(LowerError::invalid(
+                            "shared closure capture requires a place binding",
+                            e.span,
+                        ));
+                    }
+                    (ir::CaptureKind::SharedCell, local.reg)
+                }
+                CaptureMode::Borrowed => {
+                    if binding_mode == BindingMode::Receiver {
+                        let source = if local.place {
+                            if self.ty(local.reg) != &place_type {
+                                return Err(LowerError::invalid(
+                                    "closure capture storage type mismatch",
+                                    e.span,
+                                ));
+                            }
+                            let dst = self.alloc(payload.clone(), e.span)?;
+                            self.emit(
+                                Op::LoadPlace {
+                                    dst,
+                                    place: local.reg,
+                                },
+                                e.span,
+                            );
+                            dst
+                        } else {
+                            if self.ty(local.reg) != &payload {
+                                return Err(LowerError::invalid(
+                                    "closure capture storage type mismatch",
+                                    e.span,
+                                ));
+                            }
+                            local.reg
+                        };
+                        (ir::CaptureKind::Copy, source)
+                    } else {
+                        if !local.place || self.ty(local.reg) != &place_type {
+                            return Err(LowerError::invalid(
+                                "borrowed closure capture requires a place binding",
+                                e.span,
+                            ));
+                        }
+                        (ir::CaptureKind::Borrowed, local.reg)
+                    }
+                }
+            };
+            capture_registers.push(source);
+            capture_kinds.push(kind);
+            capture_infos.push(ClosureCaptureInfo {
+                binding: capture.binding,
+                payload,
+                mutable: binding_mutable,
+            });
+        }
+        let function = self.cx.closure_instance(
+            e.id,
+            params.clone(),
+            body.clone(),
+            e.span,
+            &callable,
+            closure.params.clone(),
+            capture_infos,
+        )?;
+        let dst = self.alloc(ValueType::Function(callable), e.span)?;
+        self.emit(
+            Op::MakeClosure {
+                dst,
+                function,
+                captures: capture_registers,
+                kinds: capture_kinds,
+            },
+            e.span,
+        );
+        Ok(dst)
+    }
+    fn callee_is_callable_value(&self, callee: &Expr) -> bool {
+        if let Some(checked) = self.cx.semantics.expressions.get(&callee.id) {
+            // Direct standard/builtin calls synthesize a callable type on their
+            // callee during checking; they are dispatched by the builtin ABI.
+            let direct_builtin = matches!(checked.resolution, Some(Resolution::Builtin(_)));
+            if !direct_builtin {
+                let ty = super::specialize::ty(&checked.ty, &self.cx.active_bindings);
+                if matches!(ty, Type::Function(_)) {
+                    return true;
+                }
+            }
+        }
+        matches!(callee.kind, ExprKind::Path(_))
+            && self
+                .lookup_expr(callee)
+                .ok()
+                .flatten()
+                .is_some_and(|local| matches!(self.local_type(&local), ValueType::Function(_)))
+    }
+    fn indirect_call(
+        &mut self,
+        callee: &Expr,
+        type_args: &[Type],
+        args: &[ast::Argument],
+        span: Span,
+    ) -> Result<Option<Register>> {
+        if !self.callee_is_callable_value(callee) {
+            return Ok(None);
+        }
+        if !type_args.is_empty() {
+            return Err(LowerError::invalid(
+                "function value does not accept generic arguments",
+                span,
+            ));
+        }
+        let callee_register = self.expr(callee, None)?;
+        let ValueType::Function(signature) = self.ty(callee_register).clone() else {
+            return Err(LowerError::invalid(
+                "indirect call target is not callable",
+                span,
+            ));
+        };
+        if args.len() != signature.params.len() {
+            return Err(LowerError::invalid(
+                "callable argument count mismatch",
+                span,
+            ));
+        }
+        let mut registers = Vec::new();
+        for (argument, parameter) in args.iter().zip(&signature.params) {
+            let expected = if parameter.mutable {
+                ValueType::Place(Box::new(parameter.ty.clone()))
+            } else {
+                parameter.ty.clone()
+            };
+            registers.push(self.parameter_argument(argument, &expected)?);
+        }
+        let dst = self.alloc((*signature.return_type).clone(), span)?;
+        self.emit(
+            Op::CallValue {
+                dst,
+                callee: callee_register,
+                args: registers,
+            },
+            span,
+        );
+        Ok(Some(dst))
     }
     fn expr(&mut self, e: &Expr, expected: Option<&ValueType>) -> Result<Register> {
         let span = e.span;
@@ -1570,6 +2531,10 @@ impl<'a, 'b> Builder<'a, 'b> {
                 || matches!(e.kind, ExprKind::Array(_) | ExprKind::Vec(_)))
         {
             let reg = self.expr(e, Some(ty.payload()))?;
+            return self.coerce(reg, expected, span);
+        }
+        if self.is_function_value_expr(e) {
+            let reg = self.function_value_expr(e)?;
             return self.coerce(reg, expected, span);
         }
         let reg = match &e.kind {
@@ -1682,6 +2647,18 @@ impl<'a, 'b> Builder<'a, 'b> {
                 {
                     return Err(LowerError::unsupported(
                         "enum/namespace values are not supported by bytecode",
+                        span,
+                    ));
+                } else if matches!(
+                    self.cx
+                        .semantics
+                        .expressions
+                        .get(&e.id)
+                        .and_then(|checked| checked.resolution.as_ref()),
+                    Some(Resolution::Builtin(_))
+                ) {
+                    return Err(LowerError::unsupported(
+                        "first-class standard functions are not supported by bytecode",
                         span,
                     ));
                 } else if self.cx.declarations.contains_key(&self.cx.canonical(path)) {
@@ -1866,7 +2843,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             }
             ExprKind::Cast { expr, ty } => {
                 let ty = self.cx.value_type(ty, span)?;
-                if matches!(ty, ValueType::Array { .. }) {
+                if matches!(ty, ValueType::Array { .. } | ValueType::Function(_)) {
                     self.expr(expr, Some(&ty))?
                 } else {
                     let raw = ValueType::Int {
@@ -1889,9 +2866,13 @@ impl<'a, 'b> Builder<'a, 'b> {
                 type_args,
                 args,
             } => {
+                let direct_candidate =
+                    matches!(callee.kind, ExprKind::Path(_) | ExprKind::Field { .. });
                 if let Some(reg) = self.checked_method_call(e, callee, args)? {
                     reg
-                } else if let Some(reg) = self.checked_call(e, args)? {
+                } else if direct_candidate && let Some(reg) = self.checked_call(e, args)? {
+                    reg
+                } else if let Some(reg) = self.indirect_call(callee, type_args, args, span)? {
                     reg
                 } else {
                     self.call(callee, type_args, args, span, expected)?
@@ -2089,6 +3070,19 @@ impl<'a, 'b> Builder<'a, 'b> {
                 }
                 dst
             }
+            ExprKind::Closure { .. } => {
+                let checked = self.cx.semantics.expressions.get(&e.id).ok_or_else(|| {
+                    LowerError::unsupported("closure has no checked expression type", span)
+                })?;
+                let specialized = super::specialize::ty(&checked.ty, &self.cx.active_bindings);
+                let ValueType::Function(callable) = self.cx.value_type(&specialized, span)? else {
+                    return Err(LowerError::invalid(
+                        "closure has a non-callable checked type",
+                        span,
+                    ));
+                };
+                self.closure_value(e, callable)?
+            }
             ExprKind::Try(inner) => self.expr(inner, expected)?,
             ExprKind::Field { base, name } if name == "message" => {
                 let src = self.expr(base, Some(&ValueType::Error))?;
@@ -2098,7 +3092,6 @@ impl<'a, 'b> Builder<'a, 'b> {
             }
             ExprKind::Array(_)
             | ExprKind::Struct { .. }
-            | ExprKind::Closure { .. }
             | ExprKind::Spawn(_)
             | ExprKind::SafeField { .. }
             | ExprKind::Field { .. }
@@ -2849,6 +3842,70 @@ impl<'a, 'b> Builder<'a, 'b> {
                 );
                 return Ok(dst);
             }
+            if name == "weak" {
+                if !type_args.is_empty() {
+                    return Err(LowerError::invalid(
+                        "weak does not accept generic arguments",
+                        span,
+                    ));
+                }
+                if args.len() != 1 || args[0].mutable {
+                    return Err(LowerError::invalid(
+                        "weak requires one non-ref argument",
+                        span,
+                    ));
+                }
+                let src = self.expr(&args[0].value, None)?;
+                let source = self.ty(src).clone();
+                if !matches!(
+                    source,
+                    ValueType::List { .. } | ValueType::Slice { .. } | ValueType::Function(_)
+                ) {
+                    return Err(LowerError::invalid(
+                        "weak requires a managed List, View, or Closure target",
+                        span,
+                    ));
+                }
+                let dst = self.alloc(
+                    ValueType::Weak {
+                        target: Box::new(source),
+                    },
+                    span,
+                )?;
+                self.emit(Op::WeakNew { dst, src }, span);
+                return Ok(dst);
+            }
+            if name == "clone" {
+                if !type_args.is_empty() {
+                    return Err(LowerError::invalid(
+                        "clone does not accept generic arguments",
+                        span,
+                    ));
+                }
+                if args.len() != 1 || args[0].mutable {
+                    return Err(LowerError::invalid(
+                        "clone requires one non-ref argument",
+                        span,
+                    ));
+                }
+                let hint = self.operand_hint(&args[0].value);
+                if !matches!(hint.as_ref(), Some(ValueType::Weak { .. })) {
+                    return Err(LowerError::unsupported(
+                        "clone builtin requires a Weak managed value in bytecode",
+                        span,
+                    ));
+                }
+                let src = self.expr(&args[0].value, hint.as_ref())?;
+                if !matches!(self.ty(src), ValueType::Weak { .. }) {
+                    return Err(LowerError::unsupported(
+                        "clone builtin requires a Weak managed value in bytecode",
+                        span,
+                    ));
+                }
+                let dst = self.alloc(self.ty(src).clone(), span)?;
+                self.emit(Op::Copy { dst, src }, span);
+                return Ok(dst);
+            }
             if matches!(
                 name.as_str(),
                 "Error" | "fs::readText" | "resource::readText"
@@ -2945,6 +4002,19 @@ impl<'a, 'b> Builder<'a, 'b> {
             return self.len(base, span);
         }
         if let ExprKind::Field { base, name } = &callee.kind {
+            if name == "get" && args.is_empty() {
+                let base = self.receiver(base)?;
+                let ValueType::Weak { target } = self.ty(base) else {
+                    return Err(LowerError::invalid(
+                        "wrong collection method argument count",
+                        span,
+                    ));
+                };
+                let target = (**target).clone();
+                let dst = self.alloc(ValueType::Nullable(Box::new(target)), span)?;
+                self.emit(Op::WeakGet { dst, src: base }, span);
+                return Ok(dst);
+            }
             if name == "pop" || name == "get" {
                 if args.len() != usize::from(name == "get") {
                     return Err(LowerError::invalid(
@@ -3016,6 +4086,11 @@ impl<'a, 'b> Builder<'a, 'b> {
                     return Err(LowerError::invalid("clone takes no arguments", span));
                 }
                 let src = self.receiver(base)?;
+                if matches!(self.ty(src), ValueType::Weak { .. }) {
+                    let dst = self.alloc(self.ty(src).clone(), span)?;
+                    self.emit(Op::Copy { dst, src }, span);
+                    return Ok(dst);
+                }
                 if self.ty(src).element().is_none() {
                     return Err(LowerError::invalid("clone requires collection", span));
                 }

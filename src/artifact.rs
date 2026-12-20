@@ -182,6 +182,7 @@ pub fn read_embedded(path: &Path) -> Result<Option<Package>, String> {
     }
     let package: Package =
         serde_json::from_slice(&payload).map_err(|e| format!("invalid package: {e}"))?;
+    drop(payload);
     package.validate()?;
     Ok(Some(package))
 }

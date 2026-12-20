@@ -459,7 +459,11 @@ fn collect_yuz_files(root: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn workspace_models(model: &DocumentModel, extra_file: Option<&Path>) -> Vec<DocumentModel> {
+fn visit_workspace_models(
+    model: &DocumentModel,
+    extra_file: Option<&Path>,
+    mut visit: impl FnMut(&DocumentModel),
+) {
     let mut files = Vec::new();
     files.push(model.path.clone());
     collect_yuz_files(&model.project.info.source_root, 0, &mut files);
@@ -471,28 +475,21 @@ fn workspace_models(model: &DocumentModel, extra_file: Option<&Path>) -> Vec<Doc
     }
     let mut seen = HashSet::new();
     let current_key = canonical_key(&model.path);
-    let mut models = Vec::new();
     for file in files {
         let key = canonical_key(&file);
         if !seen.insert(key.clone()) {
             continue;
         }
         if key == current_key {
-            models.push(model.clone());
+            visit(model);
             continue;
         }
         let Ok(text) = std::fs::read_to_string(&file) else {
             continue;
         };
         let uri = path_to_uri(&file);
-        models.push(analyze(&text, &file, &uri));
-    }
-    models
-}
-
-fn push_edit(edits: &mut HashMap<String, Vec<(usize, usize)>>, uri: &str, start: usize, end: usize) {
-    if start < end {
-        edits.entry(uri.to_string()).or_default().push((start, end));
+        let file_model = analyze(&text, &file, &uri);
+        visit(&file_model);
     }
 }
 
@@ -536,10 +533,9 @@ fn external_references(
     sub: Option<&str>,
     include_declaration: bool,
 ) -> Vec<Location> {
-    let models = workspace_models(model, Some(file));
     let target_key = canonical_key(file);
     let mut locations = Vec::new();
-    for file_model in &models {
+    visit_workspace_models(model, Some(file), |file_model| {
         let index = LineIndex::new(&file_model.text);
         let is_target = canonical_key(&file_model.path) == target_key;
         if is_target {
@@ -568,7 +564,7 @@ fn external_references(
                 });
             }
         }
-    }
+    });
     locations.sort_by(|a, b| {
         (&a.uri, a.range.start.line, a.range.start.character).cmp(&(
             &b.uri,
@@ -614,13 +610,15 @@ pub fn rename(model: &DocumentModel, offset: usize, new_name: &str) -> Option<Ve
     let symbol = model.symbols[occ.symbol].clone();
     if let Some((file, name, sub)) = rename_target(&symbol, model) {
         let target_key = canonical_key(&file);
-        let models = workspace_models(model, Some(&file));
-        let mut spans: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
-        for file_model in &models {
+        let mut result: Vec<(String, Vec<Value>)> = Vec::new();
+        visit_workspace_models(model, Some(&file), |file_model| {
+            let mut spans: Vec<(usize, usize)> = Vec::new();
             let is_target = canonical_key(&file_model.path) == target_key;
             if is_target {
                 for (start, end, _) in target_symbol_occurrences(file_model, &name, sub.as_deref()) {
-                    push_edit(&mut spans, &file_model.uri, start, end);
+                    if start < end {
+                        spans.push((start, end));
+                    }
                 }
             }
             // Imported member accesses such as `cfg.answer`.
@@ -634,7 +632,9 @@ pub fn rename(model: &DocumentModel, offset: usize, new_name: &str) -> Option<Ve
                     continue;
                 }
                 for occurrence in file_model.occurrences_of(file_symbol.id) {
-                    push_edit(&mut spans, &file_model.uri, occurrence.start, occurrence.end);
+                    if occurrence.start < occurrence.end {
+                        spans.push((occurrence.start, occurrence.end));
+                    }
                 }
             }
             // Update `use` paths that import the renamed declaration and rename
@@ -664,45 +664,39 @@ pub fn rename(model: &DocumentModel, offset: usize, new_name: &str) -> Option<Ve
                         (use_decl.span.start, use_decl.span.end),
                         use_decl.path.len(),
                         segment_index,
-                    ) {
-                        push_edit(&mut spans, &file_model.uri, span.0, span.1);
+                    ) && span.0 < span.1
+                    {
+                        spans.push(span);
                     }
                     if use_decl.alias.is_none() {
                         if let Some(&alias_id) = file_model.imports.get(&imported_name) {
                             for occurrence in file_model.occurrences_of(alias_id) {
-                                push_edit(&mut spans, &file_model.uri, occurrence.start, occurrence.end);
+                                if occurrence.start < occurrence.end {
+                                    spans.push((occurrence.start, occurrence.end));
+                                }
                             }
                         }
                     }
                 }
             }
-        }
-        let mut result = Vec::new();
-        let mut uris: Vec<String> = spans.keys().cloned().collect();
-        uris.sort();
-        for uri in uris {
-            let text = models
-                .iter()
-                .find(|m| m.uri == uri)
-                .map(|m| m.text.clone())
-                .unwrap_or_default();
-            let index = LineIndex::new(&text);
-            let mut list = spans.remove(&uri).unwrap_or_default();
-            list.sort();
-            list.dedup();
-            let edits: Vec<Value> = list
+            if spans.is_empty() {
+                return;
+            }
+            spans.sort();
+            spans.dedup();
+            let index = LineIndex::new(&file_model.text);
+            let edits: Vec<Value> = spans
                 .into_iter()
                 .map(|(start, end)| {
                     json!({
-                        "range": index.range(&text, start, end),
+                        "range": index.range(&file_model.text, start, end),
                         "newText": new_name
                     })
                 })
                 .collect();
-            if !edits.is_empty() {
-                result.push((uri, edits));
-            }
-        }
+            result.push((file_model.uri.clone(), edits));
+        });
+        result.sort_by(|a, b| a.0.cmp(&b.0));
         return if result.is_empty() { None } else { Some(result) };
     }
     // Same-file symbols.

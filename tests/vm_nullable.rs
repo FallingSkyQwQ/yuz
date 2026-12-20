@@ -209,25 +209,19 @@ fn assignments_invalidate_proofs_and_nullable_to_payload_is_not_a_cast() {
     ] {
         assert!(yuz::compile(source).is_err(), "{source}");
     }
-    for source in ["func main(){const value int?=1;const read=()=>value;std.io.println(read());}"] {
+    // Closures and ref parameters to nullable locals use the VM place/callable ABI.
+    for source in [
+        "func main(){const value int?=1;const read=()=>value;std.io.println(read());}",
+        "func change(ref value int?){value=null;}func main(){var value int?=1;change(ref value);assert(value==null);std.io.println(value??0);}",
+    ] {
         let program = yuz::compile(source).unwrap();
-        assert!(
-            matches!(
-                vm::lower::lower(&program, "main"),
-                Err(LowerError::Unsupported(_))
-            ),
-            "{source}"
-        );
+        let module = vm::lower::lower(&program, "main").unwrap();
+        vm::verify::verify(&module).unwrap();
+        let actual = vm::execute::execute(&module).unwrap();
+        let reference = yuz::runtime::execute(&program).unwrap();
+        assert_eq!(actual.stdout, reference.stdout);
+        assert_eq!(actual.value.to_string(), reference.value.to_string());
     }
-    // Ref parameters to nullable locals now use the general place ABI.
-    let source = "func change(ref value int?){value=null;}func main(){var value int?=1;change(ref value);assert(value==null);std.io.println(value??0);}";
-    let program = yuz::compile(source).unwrap();
-    let module = vm::lower::lower(&program, "main").unwrap();
-    vm::verify::verify(&module).unwrap();
-    let actual = vm::execute::execute(&module).unwrap();
-    let reference = yuz::runtime::execute(&program).unwrap();
-    assert_eq!(actual.stdout, reference.stdout);
-    assert_eq!(actual.value.to_string(), reference.value.to_string());
     // Safe field reads through a nullable struct are now supported bytecode,
     // not a reference-only fallback.
     let program = yuz::compile(

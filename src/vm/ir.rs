@@ -4,7 +4,42 @@ use serde::{Deserialize, Serialize};
 
 pub type Register = u32;
 pub type FunctionId = u32;
-pub const FORMAT_VERSION: u32 = 7;
+pub const FORMAT_VERSION: u32 = 9;
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct CallableParameter {
+    pub ty: ValueType,
+    pub mutable: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct CallableType {
+    pub params: Vec<CallableParameter>,
+    pub return_type: Box<ValueType>,
+    pub throws: bool,
+}
+fn callable_return_compatible(target: &ValueType, source: &ValueType) -> bool {
+    match (target, source) {
+        (ValueType::Nullable(target), ValueType::Nullable(source)) => {
+            callable_return_compatible(target, source)
+        }
+        (ValueType::Nullable(target), source) => callable_return_compatible(target, source),
+        (ValueType::Function(target), ValueType::Function(source)) => {
+            callable_compatible(source, target)
+        }
+        _ => target == source,
+    }
+}
+/// Whether a callable with `source` signature can adopt `target`'s declared
+/// signature without changing its runtime arguments or identity fields.
+pub(crate) fn callable_compatible(source: &CallableType, target: &CallableType) -> bool {
+    target.params.len() == source.params.len()
+        && target
+            .params
+            .iter()
+            .zip(&source.params)
+            .all(|(target, source)| target.mutable == source.mutable && target.ty == source.ty)
+        && callable_return_compatible(&target.return_type, &source.return_type)
+        && (target.throws || !source.throws)
+}
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ValueType {
     Unit,
@@ -42,6 +77,12 @@ pub enum ValueType {
     Slice {
         element: Box<ValueType>,
     },
+    /// Non-owning reference to a managed List header or View backing range.
+    Weak {
+        target: Box<ValueType>,
+    },
+    /// Named function, bound method or anonymous closure value.
+    Function(CallableType),
     /// Top-level storage location handle. Only valid for parameters and registers.
     Place(Box<ValueType>),
 }
@@ -74,6 +115,8 @@ impl ValueType {
                     | Self::List { .. }
                     | Self::Array { .. }
                     | Self::Slice { .. }
+                    | Self::Weak { .. }
+                    | Self::Function(_)
                     | Self::Struct { .. }
                     | Self::Enum { .. }
             )
@@ -112,12 +155,56 @@ pub struct Parameter {
     pub ty: ValueType,
     pub mutable: bool,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum CaptureKind {
+    /// Snapshot the source value into a fresh cell owned by the closure.
+    Copy,
+    /// Share the source location cell so writes are mutually visible.
+    SharedCell,
+    /// A ref/receiver view that the reference evaluator refuses to capture.
+    Borrowed,
+}
 pub use crate::stdlib::Builtin;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Op {
     /// Method receiver ABI marker, at entry (after Throws, if present).
     /// Parameter 0 is a mutable Place(Struct) location handle.
     Method,
+    /// Anonymous closure ABI marker, at entry (after Throws, if present).
+    /// The last `captures` parameters are Place capture cells.
+    Closure {
+        captures: u32,
+    },
+    /// Instantiate a named function specialization as a callable value.
+    MakeFunction {
+        dst: Register,
+        function: FunctionId,
+    },
+    /// Bind a method implementation to a receiver location or value snapshot.
+    BindMethod {
+        dst: Register,
+        function: FunctionId,
+        receiver: Register,
+        place: bool,
+    },
+    /// Create an anonymous closure object owning/aliasing capture cells.
+    MakeClosure {
+        dst: Register,
+        function: FunctionId,
+        captures: Vec<Register>,
+        kinds: Vec<CaptureKind>,
+    },
+    /// Adopt a declared callable signature while preserving value identity.
+    CoerceCallable {
+        dst: Register,
+        src: Register,
+    },
+    /// Indirect managed call through a callable value register.
+    CallValue {
+        dst: Register,
+        callee: Register,
+        args: Vec<Register>,
+    },
     MethodCall {
         dst: Register,
         function: FunctionId,
@@ -339,6 +426,16 @@ pub enum Op {
         value: Register,
     },
     Clone {
+        dst: Register,
+        src: Register,
+    },
+    /// Downgrade a managed List or View handle without retaining its target.
+    WeakNew {
+        dst: Register,
+        src: Register,
+    },
+    /// Upgrade a Weak handle to a nullable target value, or null when expired.
+    WeakGet {
         dst: Register,
         src: Register,
     },
