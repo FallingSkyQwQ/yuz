@@ -4,7 +4,9 @@ use yuz::{
     ast::Span,
     jit::{emit, native},
     vm::{
-        execute::{self, HeapString, NativeDispatcher, Options, Value},
+        execute::{
+            self, HeapString, MemoryStats, NativeDispatcher, Options, ResourceLimits, Value,
+        },
         ir::*,
         lower,
     },
@@ -1062,4 +1064,115 @@ fn mixed_direct_calls_with_list_scalar_and_string_params_allow_list_recursion() 
         .unwrap();
     assert_eq!(result.to_string(), "x:positive");
     assert!(steps > 0);
+}
+
+#[test]
+#[ignore = "requires YUZ_LLVM_LIBRARY"]
+fn native_list_allocations_charge_vm_memory_stats_and_release_them() {
+    let m = module(
+        r#"
+        func make() List[int] { return [1, 2, 3]; }
+        func main() List[int] { return make(); }
+    "#,
+    );
+    let eligible = emit::eligible_functions(&m).unwrap();
+    assert!(eligible.iter().any(|id| m.functions[*id as usize].name == "make"));
+    let stats = MemoryStats::default();
+    let mut dispatcher = native::Dispatcher::new(&m, &library()).unwrap();
+    let execution = execute::execute_with_native_and_memory_stats(
+        &m,
+        &Options::default(),
+        &mut dispatcher,
+        &stats,
+    )
+    .unwrap();
+    assert!(dispatcher.native_calls > 0);
+    assert_eq!(execution.value.to_string(), "[1, 2, 3]");
+    assert!(
+        stats.live_bytes() > 0 && stats.live_allocations() > 0,
+        "returned native List must stay charged to the shared VM stats"
+    );
+    let live = stats.live_allocations();
+    drop(execution);
+    assert_eq!(
+        (stats.live_bytes(), stats.live_allocations()),
+        (0, 0)
+    );
+    assert!(live >= 2, "List header and backing storage each hold a receipt");
+}
+
+#[test]
+#[ignore = "requires YUZ_LLVM_LIBRARY"]
+fn native_list_budget_failures_match_vm_diagnostics_without_replay() {
+    let literal = module(
+        r#"
+        func make() List[int] { return [1, 2, 3]; }
+        func main() List[int] { return make(); }
+    "#,
+    );
+    let options = Options {
+        limits: ResourceLimits {
+            collection_elements: Some(2),
+            ..ResourceLimits::default()
+        },
+        ..Options::default()
+    };
+    let vm_error = execute::execute_with_options(&literal, &options).unwrap_err();
+    let mut dispatcher = native::Dispatcher::new(&literal, &library()).unwrap();
+    let stats = MemoryStats::default();
+    let native_error = execute::execute_with_native_and_memory_stats(
+        &literal,
+        &options,
+        &mut dispatcher,
+        &stats,
+    )
+    .unwrap_err();
+    assert!(dispatcher.native_calls > 0);
+    assert_eq!(
+        native_error.message.replacen("LLVM: ", "", 1),
+        vm_error.message.replacen("VM: ", "", 1)
+    );
+    assert_eq!(native_error.span, vm_error.span);
+    assert_eq!(
+        (stats.live_bytes(), stats.live_allocations()),
+        (0, 0)
+    );
+
+    let push = module(
+        r#"
+        func grow() int {
+            const values = [1, 2, 3];
+            values.push(4);
+            return values.len();
+        }
+        func main() int { return grow(); }
+    "#,
+    );
+    let options = Options {
+        limits: ResourceLimits {
+            collection_elements: Some(3),
+            ..ResourceLimits::default()
+        },
+        ..Options::default()
+    };
+    let vm_error = execute::execute_with_options(&push, &options).unwrap_err();
+    let mut dispatcher = native::Dispatcher::new(&push, &library()).unwrap();
+    let stats = MemoryStats::default();
+    let native_error = execute::execute_with_native_and_memory_stats(
+        &push,
+        &options,
+        &mut dispatcher,
+        &stats,
+    )
+    .unwrap_err();
+    assert!(dispatcher.native_calls > 0);
+    assert_eq!(
+        native_error.message.replacen("LLVM: ", "", 1),
+        vm_error.message.replacen("VM: ", "", 1)
+    );
+    assert_eq!(native_error.span, vm_error.span);
+    assert_eq!(
+        (stats.live_bytes(), stats.live_allocations()),
+        (0, 0)
+    );
 }

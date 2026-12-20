@@ -112,7 +112,7 @@ impl Drop for Receipt {
     }
 }
 #[derive(Debug)]
-struct HeapStorage {
+pub struct HeapStorage {
     // Data drops before its receipt, including all nested element owners.
     data: RefCell<Vec<Value>>,
     _receipt: Receipt,
@@ -232,7 +232,7 @@ pub enum Value {
     Enum(EnumValue),
     List(Rc<HeapList>),
     Array(ArrayValue),
-    Slice(SliceValue),
+    Slice(Rc<SliceValue>),
     /// Non-owning reference to a List header or View backing range.
     Weak(WeakValue),
     /// Owner/group-bound structured concurrency task handle.
@@ -343,11 +343,11 @@ impl WeakValue {
                 start,
                 len,
             } => storage.upgrade().map(|storage| {
-                Value::Slice(SliceValue {
+                Value::Slice(Rc::new(SliceValue {
                     storage,
                     start: *start,
                     len: *len,
-                })
+                }))
             }),
             WeakTarget::Closure(closure) => closure.upgrade().map(Value::Function),
         }
@@ -1377,20 +1377,20 @@ impl Budget {
             _receipt: receipt,
         });
         if !deep {
-            return Ok(Value::Slice(SliceValue {
+            return Ok(Value::Slice(Rc::new(SliceValue {
                 storage,
                 start: 0,
                 len,
-            }));
+            })));
         }
         match value {
             Value::List(_) => self.list(storage, span),
             Value::Array(_) => Ok(Value::Array(ArrayValue { storage })),
-            Value::Slice(_) => Ok(Value::Slice(SliceValue {
+            Value::Slice(_) => Ok(Value::Slice(Rc::new(SliceValue {
                 storage,
                 start: 0,
                 len,
-            })),
+            }))),
             _ => unreachable!(),
         }
     }
@@ -1688,17 +1688,85 @@ impl Budget {
         }
     }
 }
-// Native List bridge used by the LLVM JIT runtime wrappers. Allocations use a
-// detached default Budget (default MemoryStats/ResourceLimits and
-// Span::default()) so native List operations are not charged to VM runtime
-// budgets yet, matching the native String allocation policy. Elements in this
-// native increment are supported scalars or Strings, whose shallow Value
-// clones match VM List element copies.
+// The LLVM JIT runtime wrappers run on the VM's thread and have no extra ABI
+// context parameter, so the active execution installs its shared MemoryStats
+// and resource limits here for the duration of the run. Native String/List
+// allocations then reserve real receipts against the same live-heap/string/
+// collection counters and limits as VM allocations, and live bytes stay
+// observable after execution returns. Direct Dispatcher calls outside a VM run
+// retain a detached default budget (no configured limits).
+#[cfg(feature = "llvm-jit")]
+thread_local! {
+    static NATIVE_BUDGET: RefCell<Option<(MemoryStats, ResourceLimits)>> = const { RefCell::new(None) };
+    static NATIVE_FAILURE: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+#[cfg(feature = "llvm-jit")]
+pub(crate) struct NativeBudgetScope {
+    previous: Option<(MemoryStats, ResourceLimits)>,
+}
+#[cfg(feature = "llvm-jit")]
+impl NativeBudgetScope {
+    pub(crate) fn enter(stats: MemoryStats, limits: ResourceLimits) -> Self {
+        let previous = NATIVE_BUDGET.with(|slot| slot.replace(Some((stats, limits))));
+        Self { previous }
+    }
+}
+#[cfg(feature = "llvm-jit")]
+impl Drop for NativeBudgetScope {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        NATIVE_BUDGET.with(|slot| {
+            *slot.borrow_mut() = previous;
+        });
+    }
+}
+#[cfg(feature = "llvm-jit")]
+pub(crate) fn with_native_budget<T>(
+    stats: MemoryStats,
+    limits: ResourceLimits,
+    run: impl FnOnce() -> T,
+) -> T {
+    let _scope = NativeBudgetScope::enter(stats, limits);
+    run()
+}
+#[cfg(feature = "llvm-jit")]
+pub(crate) fn set_native_failure(diagnostic: &Diagnostic) {
+    let message = diagnostic
+        .message
+        .strip_prefix("VM: ")
+        .unwrap_or(&diagnostic.message)
+        .to_string();
+    NATIVE_FAILURE.with(|slot| {
+        *slot.borrow_mut() = Some(message);
+    });
+}
+#[cfg(feature = "llvm-jit")]
+pub(crate) fn set_native_failure_message(message: &str) {
+    NATIVE_FAILURE.with(|slot| {
+        *slot.borrow_mut() = Some(message.to_string());
+    });
+}
+#[cfg(feature = "llvm-jit")]
+pub(crate) fn clear_native_failure() {
+    NATIVE_FAILURE.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+}
+#[cfg(feature = "llvm-jit")]
+pub(crate) fn take_native_failure() -> Option<String> {
+    NATIVE_FAILURE.with(|slot| slot.borrow_mut().take())
+}
 #[cfg(feature = "llvm-jit")]
 fn native_budget() -> Budget {
+    let active = NATIVE_BUDGET.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|(stats, limits)| (stats.clone(), *limits))
+    });
+    let (stats, limits) = active.unwrap_or_default();
     Budget {
-        stats: MemoryStats::default(),
-        limits: ResourceLimits::default(),
+        stats,
+        limits,
         definitions: Vec::new(),
         layouts: Default::default(),
         enum_layouts: Default::default(),
@@ -1715,6 +1783,341 @@ pub(crate) fn native_list_new(values: Vec<Value>) -> Result<Value, Diagnostic> {
         _receipt: receipt,
     });
     budget.list(storage, span)
+}
+#[cfg(feature = "llvm-jit")]
+pub(crate) fn native_string_bytes(bytes: &[u8]) -> Result<Value, Diagnostic> {
+    let span = Span::default();
+    let mut budget = native_budget();
+    let text = String::from_utf8_lossy(bytes);
+    budget.string(&text, span)
+}
+#[cfg(feature = "llvm-jit")]
+pub(crate) fn native_string_part(text: &str) -> Result<Value, Diagnostic> {
+    let span = Span::default();
+    let mut budget = native_budget();
+    budget.string(text, span)
+}
+#[cfg(feature = "llvm-jit")]
+pub(crate) fn native_string_concat(a: &str, b: &str) -> Result<Value, Diagnostic> {
+    let span = Span::default();
+    let mut budget = native_budget();
+    budget.string_fragments([a, b].into_iter(), span)
+}
+#[cfg(feature = "llvm-jit")]
+pub(crate) fn native_string_case(source: &str, lower: bool) -> Result<Value, Diagnostic> {
+    let span = Span::default();
+    let mut budget = native_budget();
+    budget.string_case(source, lower, span)
+}
+#[cfg(feature = "llvm-jit")]
+pub(crate) fn native_string_replace(
+    source: &str,
+    from: &str,
+    to: &str,
+) -> Result<Value, Diagnostic> {
+    let span = Span::default();
+    let mut budget = native_budget();
+    budget.string_fragments(
+        source
+            .split(from)
+            .enumerate()
+            .flat_map(|(index, part)| [if index == 0 { "" } else { to }, part]),
+        span,
+    )
+}
+#[cfg(feature = "llvm-jit")]
+pub(crate) fn native_list_into_raw(value: Value) -> Option<*mut HeapList> {
+    match value {
+        Value::List(list) => Some(Rc::into_raw(list) as *mut HeapList),
+        _ => None,
+    }
+}
+#[cfg(feature = "llvm-jit")]
+pub(crate) fn native_list_clone(list: &HeapList) -> Result<Value, Diagnostic> {
+    let span = Span::default();
+    let storage = Rc::clone(
+        &*list
+            .storage
+            .try_borrow()
+            .map_err(|_| error("List header is borrowed", span))?,
+    );
+    let data = storage
+        .try_borrow()
+        .map_err(|_| error("List backing is borrowed", span))?;
+    let mut budget = native_budget();
+    let (mut values, receipt) = budget.values(data.len(), span)?;
+    for value in data.iter() {
+        values.push(value.clone());
+    }
+    drop(data);
+    let storage = Rc::new(HeapStorage {
+        data: RefCell::new(values),
+        _receipt: receipt,
+    });
+    budget.list(storage, span)
+}
+#[cfg(feature = "llvm-jit")]
+pub(crate) fn native_string_split(source: &str, separator: &str) -> Result<Value, Diagnostic> {
+    let span = Span::default();
+    let mut budget = native_budget();
+    budget.split(source, separator, span)
+}
+#[cfg(feature = "llvm-jit")]
+pub(crate) fn native_string_chars(source: &str) -> Result<Value, Diagnostic> {
+    let span = Span::default();
+    let mut budget = native_budget();
+    budget.chars(source, span)
+}
+#[cfg(feature = "llvm-jit")]
+pub(crate) fn native_slice_join(slice: &SliceValue, separator: &str) -> Result<Value, Diagnostic> {
+    let span = Span::default();
+    let data = slice
+        .storage
+        .try_borrow()
+        .map_err(|_| error("collection backing is borrowed", span))?;
+    let end = slice
+        .start
+        .checked_add(slice.len)
+        .ok_or_else(|| error("join offset overflow", span))?;
+    let parts = data
+        .get(slice.start..end)
+        .ok_or_else(|| error("invalid join backing", span))?;
+    if parts.iter().any(|v| !matches!(v, Value::String(_))) {
+        return Err(error("join requires View[string]", span));
+    }
+    let mut budget = native_budget();
+    budget.string_fragments(
+        parts.iter().enumerate().flat_map(|(index, value)| {
+            let Value::String(part) = value else {
+                unreachable!("validated string element")
+            };
+            [
+                if index == 0 { "" } else { separator },
+                part.as_ref().as_ref(),
+            ]
+        }),
+        span,
+    )
+}
+#[cfg(feature = "llvm-jit")]
+pub(crate) fn native_array_storage_ptr(value: &Value) -> Option<*const HeapStorage> {
+    match value {
+        Value::Array(array) => Some(Rc::as_ptr(&array.storage)),
+        _ => None,
+    }
+}
+#[cfg(feature = "llvm-jit")]
+pub(crate) fn native_array_from_ptr(ptr: *const HeapStorage) -> Value {
+    Value::Array(ArrayValue {
+        storage: unsafe { Rc::from_raw(ptr) },
+    })
+}
+#[cfg(feature = "llvm-jit")]
+pub(crate) fn native_array_into_raw(value: Value) -> Option<*mut HeapStorage> {
+    match value {
+        Value::Array(array) => Some(Rc::into_raw(array.storage) as *mut HeapStorage),
+        _ => None,
+    }
+}
+#[cfg(feature = "llvm-jit")]
+pub(crate) fn native_array_new(values: Vec<Value>) -> Result<Value, Diagnostic> {
+    let span = Span::default();
+    let mut budget = native_budget();
+    let (mut data, receipt) = budget.values(values.len(), span)?;
+    data.extend(values);
+    Ok(Value::Array(ArrayValue {
+        storage: Rc::new(HeapStorage {
+            data: RefCell::new(data),
+            _receipt: receipt,
+        }),
+    }))
+}
+#[cfg(feature = "llvm-jit")]
+pub(crate) fn native_array_len(storage: &HeapStorage) -> usize {
+    storage.data.try_borrow().map(|data| data.len()).unwrap_or(0)
+}
+#[cfg(feature = "llvm-jit")]
+pub(crate) fn native_array_clone(storage: &HeapStorage) -> Result<Value, Diagnostic> {
+    let span = Span::default();
+    let data = storage
+        .data
+        .try_borrow()
+        .map_err(|_| error("Array backing is borrowed", span))?;
+    let mut budget = native_budget();
+    let (mut values, receipt) = budget.values(data.len(), span)?;
+    for value in data.iter() {
+        values.push(value.clone());
+    }
+    drop(data);
+    Ok(Value::Array(ArrayValue {
+        storage: Rc::new(HeapStorage {
+            data: RefCell::new(values),
+            _receipt: receipt,
+        }),
+    }))
+}
+#[cfg(feature = "llvm-jit")]
+pub(crate) fn native_array_get(storage: &HeapStorage, index: usize) -> Result<Value, Diagnostic> {
+    let span = Span::default();
+    let data = storage
+        .data
+        .try_borrow()
+        .map_err(|_| error("Array backing is borrowed", span))?;
+    if index >= data.len() {
+        return Err(error("index out of bounds", span));
+    }
+    data.get(index)
+        .cloned()
+        .ok_or_else(|| error("invalid Array backing", span))
+}
+#[cfg(feature = "llvm-jit")]
+pub(crate) fn native_array_set(
+    storage: &HeapStorage,
+    index: usize,
+    value: Value,
+) -> Result<(), Diagnostic> {
+    let span = Span::default();
+    let mut data = storage
+        .data
+        .try_borrow_mut()
+        .map_err(|_| error("Array backing is borrowed", span))?;
+    let slot = data
+        .get_mut(index)
+        .ok_or_else(|| error("index out of bounds", span))?;
+    *slot = value;
+    Ok(())
+}
+#[cfg(feature = "llvm-jit")]
+pub(crate) fn native_slice_from_array(
+    storage: &HeapStorage,
+    start: usize,
+    end: usize,
+) -> Result<Value, Diagnostic> {
+    let span = Span::default();
+    let len = native_array_len(storage);
+    if start > end || end > len {
+        return Err(error("slice bounds out of range", span));
+    }
+    let pointer = storage as *const HeapStorage;
+    unsafe {
+        Rc::increment_strong_count(pointer);
+        let shared = Rc::from_raw(pointer);
+        Ok(Value::Slice(Rc::new(SliceValue {
+            storage: shared,
+            start,
+            len: end - start,
+        })))
+    }
+}
+#[cfg(feature = "llvm-jit")]
+pub(crate) fn native_slice_from_array_whole(storage: &HeapStorage) -> Result<Value, Diagnostic> {
+    let len = native_array_len(storage);
+    native_slice_from_array(storage, 0, len)
+}
+#[cfg(feature = "llvm-jit")]
+pub(crate) fn native_slice_len(slice: &SliceValue) -> usize {
+    slice.len
+}
+#[cfg(feature = "llvm-jit")]
+pub(crate) fn native_slice_from_list(
+    list: &HeapList,
+    start: usize,
+    end: usize,
+) -> Result<Value, Diagnostic> {
+    let span = Span::default();
+    let len = list.len.get();
+    if start > end || end > len {
+        return Err(error("slice bounds out of range", span));
+    }
+    let storage = Rc::clone(
+        &*list
+            .storage
+            .try_borrow()
+            .map_err(|_| error("List header is borrowed", span))?,
+    );
+    Ok(Value::Slice(Rc::new(SliceValue {
+        storage,
+        start,
+        len: end - start,
+    })))
+}
+#[cfg(feature = "llvm-jit")]
+pub(crate) fn native_slice_from_list_whole(list: &HeapList) -> Result<Value, Diagnostic> {
+    let span = Span::default();
+    let len = list.len.get();
+    let storage = Rc::clone(
+        &*list
+            .storage
+            .try_borrow()
+            .map_err(|_| error("List header is borrowed", span))?,
+    );
+    Ok(Value::Slice(Rc::new(SliceValue {
+        storage,
+        start: 0,
+        len,
+    })))
+}
+#[cfg(feature = "llvm-jit")]
+pub(crate) fn native_slice_from_slice(
+    slice: &SliceValue,
+    start: usize,
+    end: usize,
+) -> Result<Value, Diagnostic> {
+    let span = Span::default();
+    if start > end || end > slice.len {
+        return Err(error("slice bounds out of range", span));
+    }
+    let new_start = slice
+        .start
+        .checked_add(start)
+        .ok_or_else(|| error("slice offset overflow", span))?;
+    Ok(Value::Slice(Rc::new(SliceValue {
+        storage: Rc::clone(&slice.storage),
+        start: new_start,
+        len: end - start,
+    })))
+}
+#[cfg(feature = "llvm-jit")]
+pub(crate) fn native_slice_get(slice: &SliceValue, index: usize) -> Result<Value, Diagnostic> {
+    let span = Span::default();
+    if index >= slice.len {
+        return Err(error("index out of bounds", span));
+    }
+    let offset = slice
+        .start
+        .checked_add(index)
+        .ok_or_else(|| error("index offset overflow", span))?;
+    let data = slice
+        .storage
+        .try_borrow()
+        .map_err(|_| error("collection backing is borrowed", span))?;
+    data.get(offset)
+        .cloned()
+        .ok_or_else(|| error("invalid collection backing", span))
+}
+#[cfg(feature = "llvm-jit")]
+pub(crate) fn native_slice_set(
+    slice: &SliceValue,
+    index: usize,
+    value: Value,
+) -> Result<(), Diagnostic> {
+    let span = Span::default();
+    if index >= slice.len {
+        return Err(error("index out of bounds", span));
+    }
+    let offset = slice
+        .start
+        .checked_add(index)
+        .ok_or_else(|| error("index offset overflow", span))?;
+    let mut data = slice
+        .storage
+        .try_borrow_mut()
+        .map_err(|_| error("collection backing is borrowed", span))?;
+    let slot = data
+        .get_mut(offset)
+        .ok_or_else(|| error("invalid collection backing", span))?;
+    *slot = value;
+    Ok(())
 }
 #[cfg(feature = "llvm-jit")]
 pub(crate) fn native_list_len(list: &HeapList) -> usize {
@@ -2862,6 +3265,8 @@ fn execute_inner(
     stats: MemoryStats,
     resources: &std::collections::BTreeMap<String, Vec<u8>>,
 ) -> Result<Execution, Diagnostic> {
+    #[cfg(feature = "llvm-jit")]
+    let _native_budget_scope = NativeBudgetScope::enter(stats.clone(), options.limits);
     verify::verify(module)?;
     // Retain only compact target depths, not full verifier CFG/context matrices.
     // Functions without outward transfers never consult the table.
@@ -4571,11 +4976,11 @@ fn execute_inner(
                         let slice_start = offset
                             .checked_add(start)
                             .ok_or_else(|| error("slice offset overflow", span))?;
-                        let v = Value::Slice(SliceValue {
+                        let v = Value::Slice(Rc::new(SliceValue {
                             storage: Rc::clone(&storage),
                             start: slice_start,
                             len: slice_len,
-                        });
+                        }));
                         frame.set(*dst, v, span)?;
                     }
                 }
@@ -4946,11 +5351,11 @@ fn cast(
         ValueType::Slice { .. } if matches!(value, Value::Array(_) | Value::List(_)) => {
             let (storage, start, len) =
                 collection(value).ok_or_else(|| error("invalid array-to-slice cast", span))?;
-            Ok(Value::Slice(SliceValue {
+            Ok(Value::Slice(Rc::new(SliceValue {
                 storage: Rc::clone(&storage),
                 start,
                 len,
-            }))
+            })))
         }
         _ => budget.copy(value, span),
     }

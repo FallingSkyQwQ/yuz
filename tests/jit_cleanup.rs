@@ -54,3 +54,45 @@ fn tiered_resource_calls_and_defer_have_correct_native_and_vm_entry_counts() {
     assert_eq!(report.vm_calls, 3);
     assert_eq!(report.compilation_failures, 0);
 }
+
+#[test]
+#[ignore = "requires an actual LLVM provider"]
+fn tiered_dispatcher_reclaims_compiled_code_safely_and_recompiles() {
+    let m = module(
+        "func hot(n int) int{return n*3+1;}func main(){var total=0;for i in 0..12{total+=hot(i);}std.io.println(total);}",
+    );
+    let expected = execute::execute(&m).unwrap();
+    let policy = native::TieringPolicy {
+        hot_threshold: 2,
+        max_compiled_functions: 8,
+    };
+    let path = native::library_path().unwrap();
+    let mut dispatcher = native::TieredDispatcher::new(&m, &path, policy).unwrap();
+    let hot_id = m.functions.iter().position(|f| f.name == "hot").unwrap() as u32;
+    let run = |dispatcher: &mut native::TieredDispatcher<'_>| {
+        execute::execute_with_native(&m, &Default::default(), dispatcher).unwrap()
+    };
+    let first = run(&mut dispatcher);
+    assert_eq!(first, expected);
+    assert_eq!(dispatcher.compiled_functions(), 1);
+    assert!(dispatcher.reclaim_compiled(hot_id));
+    assert_eq!(dispatcher.compiled_functions(), 0);
+    assert!(!dispatcher.reclaim_compiled(hot_id));
+    let second = run(&mut dispatcher);
+    assert_eq!(second, expected);
+    assert_eq!(dispatcher.compiled_functions(), 1);
+    assert_eq!(dispatcher.reclaim_all_compiled(), 1);
+    assert_eq!(dispatcher.compiled_functions(), 0);
+
+    let mut asynchronous =
+        native::TieredDispatcher::new_async(&m, &path, policy).unwrap();
+    let third = run(&mut asynchronous);
+    assert_eq!(third, expected);
+    let reclaimed = asynchronous.reclaim_all_compiled();
+    assert!(reclaimed <= 1);
+    assert_eq!(asynchronous.compiled_functions(), 0);
+    assert_eq!(asynchronous.pending_compilations(), 0);
+    let fourth = run(&mut asynchronous);
+    assert_eq!(fourth, expected);
+    asynchronous.wait_for_pending();
+}

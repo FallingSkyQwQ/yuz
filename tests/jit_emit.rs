@@ -584,17 +584,17 @@ fn eligibility_never_emits_heap_calls_or_effects_and_limits_text_after_verifying
     }
     let mut m = module(functions);
     let emission = emitter::emit(&m).unwrap();
-    // String constants now use native immutable-String helpers, while the
-    // print and array functions stay VM-side; functions 1, 2 and 6 call only
-    // eligible helpers, function 4 is a scalar assert, and the float remainder
-    // functions lower through host runtime wrappers.
-    assert_eq!(emission.functions, vec![0, 1, 2, 4, 6, 7, 8, 9, 10]);
-    assert_eq!(emission.ir.matches("define i32").count(), 9);
+    // String constants and native Array helpers are eligible, while the print
+    // function stays VM-side; functions 1, 2 and 6 call only eligible helpers,
+    // function 4 is a scalar assert, function 5 builds/indexes a native Array,
+    // and the float remainder functions lower through host runtime wrappers.
+    assert_eq!(emission.functions, vec![0, 1, 2, 4, 5, 6, 7, 8, 9, 10]);
+    assert_eq!(emission.ir.matches("define i32").count(), 10);
     assert!(!emission.ir.contains("untrusted"));
     assert!(emission.ir.contains("private unnamed_addr constant"));
     assert!(
-        !emission.ir.contains("@yuz_kernel_3(") && !emission.ir.contains("@yuz_kernel_5("),
-        "print and array functions must stay VM-side"
+        !emission.ir.contains("@yuz_kernel_3("),
+        "print functions must stay VM-side"
     );
     assert_eq!(emission.ir.matches("call i32 @yuz_kernel_0(").count(), 2);
     assert!(
@@ -723,12 +723,13 @@ fn nonrecursive_scalar_call_chains_are_eligible_and_emit_direct_kernel_calls() {
     let leaf_body = kernel(&emission.ir, 1);
     assert!(!leaf_body.contains("call i32 @yuz_kernel_"));
     let middle_body = kernel(&emission.ir, 2);
-    assert!(middle_body.contains("%call_args_1 = alloca i64, i64 2, align 8"));
-    assert!(middle_body.contains("%call_out_1 = alloca i64, align 8"));
+    assert!(middle_body.contains("%scratch = alloca i64, i64 3, align 8"));
+    assert!(middle_body.contains("%call_args_1 = getelementptr i64, ptr %scratch, i64 0"));
+    assert!(middle_body.contains("%call_out_1 = getelementptr i64, ptr %scratch, i64 2"));
     assert!(
-        middle_body.find("%call_out_1 = alloca").unwrap()
+        middle_body.find("%call_out_1 = getelementptr").unwrap()
             < middle_body.find("br label %bb0").unwrap(),
-        "per-callsite buffers are allocated in the entry prologue"
+        "shared scratch slot aliases are defined in the entry prologue"
     );
     assert!(
         middle_body
@@ -738,7 +739,8 @@ fn nonrecursive_scalar_call_chains_are_eligible_and_emit_direct_kernel_calls() {
     assert!(!middle_body.contains("call_invalid1:") && !middle_body.contains("call_error1:"));
     assert!(middle_body.contains("call_ok1:"));
     let top_body = kernel(&emission.ir, 3);
-    assert!(top_body.contains("%call_args_0 = alloca i64, i64 1, align 8"));
+    assert!(top_body.contains("%scratch = alloca i64, i64 2, align 8"));
+    assert!(top_body.contains("%call_args_0 = getelementptr i64, ptr %scratch, i64 0"));
     assert!(
         top_body.contains("call i32 @yuz_kernel_2(ptr %call_args_0, ptr %call_out_0, ptr %steps)")
     );
@@ -1518,7 +1520,8 @@ fn char_scalar_abi_constants_comparisons_and_direct_calls_emit_expected_ir() {
     }
 
     let caller_body = kernel(&emission.ir, 5);
-    assert!(caller_body.contains("%call_args_0 = alloca i64, i64 1, align 8"));
+    assert!(caller_body.contains("%call_args_0 = getelementptr i64, ptr %scratch, i64 0"));
+    assert!(caller_body.contains("%call_out_0 = getelementptr i64, ptr %scratch, i64 1"));
     let call_site = caller_body
         .split("bb0:")
         .nth(1)
@@ -2004,10 +2007,10 @@ fn min_max_finite_and_math_builtins_are_native_eligible_while_string_stays_vm() 
     ));
     let m = module(functions);
     let ids = emitter::eligible_functions(&m).unwrap();
-    assert_eq!(ids, vec![0, 1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(ids, vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
     let emission = emitter::emit(&m).unwrap();
     assert_eq!(emission.functions, ids);
-    assert_eq!(emission.ir.matches("define i32 @yuz_kernel_").count(), 9);
+    assert_eq!(emission.ir.matches("define i32 @yuz_kernel_").count(), 10);
     assert!(
         emission
             .ir
@@ -2029,8 +2032,8 @@ fn min_max_finite_and_math_builtins_are_native_eligible_while_string_stays_vm() 
         1
     );
     assert!(
-        !emission.ir.contains("@yuz_kernel_9("),
-        "list-producing string builtin function 9 must stay VM-executed"
+        kernel(&emission.ir, 9).contains("call ptr @yuz_rt_string_split(ptr "),
+        "list-producing string split is native with managed List results"
     );
 }
 
@@ -3138,9 +3141,18 @@ fn string_abi_emits_pointer_registers_globals_retain_release_and_helper_calls() 
         copy_body
             .matches("call ptr @yuz_rt_string_retain(ptr ")
             .count(),
-        2,
-        "entry retains the parameter and Copy retains for its destination"
+        1,
+        "entry retains the parameter; dead-source Copy moves ownership without another retain"
     );
+    let copy_bb0 = copy_body
+        .split("bb0:")
+        .nth(1)
+        .unwrap()
+        .split("bb1:")
+        .next()
+        .unwrap();
+    assert!(!copy_bb0.contains("call ptr @yuz_rt_string_retain(ptr "));
+    assert!(copy_bb0.contains("store ptr null, ptr %r0"));
     assert!(copy_body.contains("call void @yuz_rt_string_release(ptr "));
 
     let literal_body = kernel(&emission.ir, 2);
@@ -3433,12 +3445,6 @@ fn print_list_view_alias_and_list_string_functions_stay_vm_ineligible() {
             Op::Return { src: 1 },
         ],
     );
-    let clone_list = function(
-        vec![integer_list.clone()],
-        vec![integer_list.clone(), integer_list.clone()],
-        integer_list.clone(),
-        vec![Op::Clone { dst: 1, src: 0 }, Op::Return { src: 1 }],
-    );
     let join = function(
         vec![string_slice.clone(), string.clone()],
         vec![string_slice.clone(), string.clone(), string.clone()],
@@ -3465,35 +3471,19 @@ fn print_list_view_alias_and_list_string_functions_stay_vm_ineligible() {
             Op::Return { src: 1 },
         ],
     );
-    let slice_view = function(
-        vec![integer_list.clone()],
-        vec![
-            integer_list.clone(),
-            ValueType::Slice {
-                element: Box::new(ValueType::int()),
-            },
-        ],
-        ValueType::Slice {
-            element: Box::new(ValueType::int()),
-        },
-        vec![
-            Op::Slice {
-                dst: 1,
-                base: 0,
-                start: None,
-                end: None,
-                inclusive: false,
-            },
-            Op::Return { src: 1 },
-        ],
-    );
     let m = module(vec![
-        println, print, alias, split, chars, clone_list, join, list_alias, slice_view,
+        println, print, alias, split, chars, join, list_alias,
     ]);
-    assert!(emitter::eligible_functions(&m).unwrap().is_empty());
+    assert_eq!(emitter::eligible_functions(&m).unwrap(), vec![3, 4, 5]);
     let emission = emitter::emit(&m).unwrap();
-    assert!(emission.functions.is_empty());
-    assert!(emission.ir.is_empty());
+    assert_eq!(emission.functions, vec![3, 4, 5]);
+    assert!(!emission.ir.contains("@yuz_kernel_0("));
+    assert!(!emission.ir.contains("@yuz_kernel_1("));
+    assert!(!emission.ir.contains("@yuz_kernel_2("));
+    assert!(!emission.ir.contains("@yuz_kernel_6("));
+    assert!(kernel(&emission.ir, 3).contains("call ptr @yuz_rt_string_split(ptr "));
+    assert!(kernel(&emission.ir, 4).contains("call ptr @yuz_rt_string_chars(ptr "));
+    assert!(kernel(&emission.ir, 5).contains("call ptr @yuz_rt_slice_join(ptr "));
 }
 
 #[test]
@@ -3794,7 +3784,8 @@ fn list_kind_codes_and_empty_literal_emit_managed_pointer_abi() {
         let body = kernel(&emission.ir, first as usize + offset);
         assert!(body.contains("%r0 = alloca ptr"));
         assert!(body.contains("store ptr null, ptr %r0"));
-        assert!(body.contains("%list_values_0 = alloca i64, i64 1, align 8"));
+        assert!(body.contains("%scratch = alloca i64, i64 1, align 8"));
+        assert!(body.contains("%list_values_0 = getelementptr i64, ptr %scratch, i64 0"));
         assert!(body.contains(&format!(
             "call ptr @yuz_rt_list_new(ptr %list_values_0, i64 0, i32 {code})"
         )));
@@ -3921,11 +3912,13 @@ fn list_operations_emit_slots_helpers_kinds_and_combined_ownership_exits() {
         1,
         "entry retains the String parameter"
     );
-    assert!(body.contains("%list_values_0 = alloca i64, i64 2, align 8"));
-    assert!(body.contains("%list_index_out_2 = alloca i64, align 8"));
+    assert!(body.contains("%scratch = alloca i64, i64 2, align 8"));
+    assert!(body.contains("%list_values_0 = getelementptr i64, ptr %scratch, i64 0"));
+    assert!(body.contains("%list_index_out_2 = getelementptr i64, ptr %scratch, i64 0"));
     assert!(
-        body.find("%list_index_out_2 = alloca").unwrap() < body.find("br label %bb0").unwrap(),
-        "List scratch slots are allocated in the entry prologue"
+        body.find("%list_index_out_2 = getelementptr").unwrap()
+            < body.find("br label %bb0").unwrap(),
+        "shared List scratch aliases are defined in the entry prologue"
     );
     assert!(body.contains("call ptr @yuz_rt_list_new(ptr %list_values_0, i64 2, i32 9)"));
     assert!(body.contains("getelementptr i64, ptr %list_values_0, i64 0"));
@@ -4054,9 +4047,18 @@ fn list_operations_emit_slots_helpers_kinds_and_combined_ownership_exits() {
         copy_body
             .matches("call ptr @yuz_rt_list_retain(ptr ")
             .count(),
-        2,
-        "entry and Copy both retain List handles"
+        1,
+        "entry retains the List parameter; dead-source Copy moves ownership without another retain"
     );
+    let copy_bb0 = copy_body
+        .split("bb0:")
+        .nth(1)
+        .unwrap()
+        .split("bb1:")
+        .next()
+        .unwrap();
+    assert!(!copy_bb0.contains("call ptr @yuz_rt_list_retain(ptr "));
+    assert!(copy_bb0.contains("store ptr null, ptr %r0"));
     assert!(copy_body.contains("call void @yuz_rt_list_release(ptr "));
 }
 
@@ -4215,27 +4217,6 @@ fn unsupported_list_ops_element_types_and_assert_eq_stay_vm_ineligible() {
             Op::Return { src: 2 },
         ],
     );
-    let list_slice = function(
-        vec![int_list.clone()],
-        vec![int_list.clone(), int_slice.clone()],
-        int_slice.clone(),
-        vec![
-            Op::Slice {
-                dst: 1,
-                base: 0,
-                start: None,
-                end: None,
-                inclusive: false,
-            },
-            Op::Return { src: 1 },
-        ],
-    );
-    let list_clone = function(
-        vec![int_list.clone()],
-        vec![int_list.clone(), int_list.clone()],
-        int_list.clone(),
-        vec![Op::Clone { dst: 1, src: 0 }, Op::Return { src: 1 }],
-    );
     let list_snapshot = function(
         vec![int_list.clone()],
         vec![int_list.clone(), int_slice.clone()],
@@ -4297,8 +4278,6 @@ fn unsupported_list_ops_element_types_and_assert_eq_stay_vm_ineligible() {
         unit_function(),
         list_pop,
         list_get,
-        list_slice,
-        list_clone,
         list_snapshot,
         list_weak,
         list_assert_eq,
@@ -4311,4 +4290,441 @@ fn unsupported_list_ops_element_types_and_assert_eq_stay_vm_ineligible() {
     let emission = emitter::emit(&m).unwrap();
     assert_eq!(emission.functions, vec![0]);
     assert_eq!(emission.ir.matches("define i32 @yuz_kernel_").count(), 1);
+}
+
+#[test]
+fn managed_copy_elides_retain_for_dead_sources_and_self_copies() {
+    let string = ValueType::String;
+    let dead_copy = function(
+        vec![string.clone()],
+        vec![string.clone(), string.clone()],
+        string.clone(),
+        vec![Op::Copy { dst: 1, src: 0 }, Op::Return { src: 1 }],
+    );
+    let live_copy = function(
+        vec![string.clone()],
+        vec![string.clone(), string.clone(), string.clone()],
+        string.clone(),
+        vec![
+            Op::Copy { dst: 1, src: 0 },
+            Op::Copy { dst: 2, src: 1 },
+            Op::Return { src: 0 },
+        ],
+    );
+    let self_copy = function(
+        vec![string.clone()],
+        vec![string.clone(), string.clone()],
+        string.clone(),
+        vec![
+            Op::Copy { dst: 0, src: 0 },
+            Op::Cast { dst: 0, src: 0 },
+            Op::Return { src: 0 },
+        ],
+    );
+    let int_list = ValueType::List {
+        element: Box::new(ValueType::int()),
+    };
+    let list_dead_copy = function(
+        vec![int_list.clone()],
+        vec![int_list.clone(), int_list.clone()],
+        int_list.clone(),
+        vec![Op::Copy { dst: 1, src: 0 }, Op::Return { src: 1 }],
+    );
+    let live_source = function(
+        vec![string.clone()],
+        vec![string.clone(), string.clone()],
+        string.clone(),
+        vec![
+            Op::Copy { dst: 1, src: 0 },
+            Op::Drop { src: 1 },
+            Op::Copy { dst: 1, src: 0 },
+            Op::Return { src: 0 },
+        ],
+    );
+    let mut m = module(vec![
+        dead_copy,
+        live_copy,
+        self_copy,
+        list_dead_copy,
+        live_source,
+        unit_function(),
+    ]);
+    m.entry = 5;
+    let emission = emitter::emit(&m).unwrap();
+    let dead = kernel(&emission.ir, 0);
+    assert_eq!(dead.matches("call ptr @yuz_rt_string_retain(ptr ").count(), 1);
+    let dead_bb0 = dead.split("bb0:").nth(1).unwrap().split("bb1:").next().unwrap();
+    assert!(!dead_bb0.contains("call ptr @yuz_rt_string_retain"));
+    assert!(dead_bb0.contains("store ptr null, ptr %r0"));
+    assert!(dead_bb0.contains("store ptr "));
+    let live = kernel(&emission.ir, 1);
+    assert_eq!(
+        live.matches("call ptr @yuz_rt_string_retain(ptr ").count(),
+        2,
+        "entry retains plus the first Copy whose source is still live; second Copy moves"
+    );
+    let live_bb0 = live.split("bb0:").nth(1).unwrap().split("bb1:").next().unwrap();
+    assert!(live_bb0.contains("call ptr @yuz_rt_string_retain(ptr "));
+    let live_bb1 = live.split("bb1:").nth(1).unwrap().split("bb2:").next().unwrap();
+    assert!(!live_bb1.contains("call ptr @yuz_rt_string_retain"));
+    assert!(live_bb1.contains("store ptr null, ptr %r1"));
+    let self_copy = kernel(&emission.ir, 2);
+    assert_eq!(self_copy.matches("call ptr @yuz_rt_string_retain(ptr ").count(), 1);
+    let self_bb0 = self_copy.split("bb0:").nth(1).unwrap().split("bb1:").next().unwrap();
+    assert!(!self_bb0.contains("call ptr @yuz_rt_string_retain"));
+    assert!(!self_bb0.contains("call void @yuz_rt_string_release"));
+    let list = kernel(&emission.ir, 3);
+    assert_eq!(list.matches("call ptr @yuz_rt_list_retain(ptr ").count(), 1);
+    let list_bb0 = list.split("bb0:").nth(1).unwrap().split("bb1:").next().unwrap();
+    assert!(!list_bb0.contains("call ptr @yuz_rt_list_retain"));
+    assert!(list_bb0.contains("store ptr null, ptr %r0"));
+    let source = kernel(&emission.ir, 4);
+    assert_eq!(
+        source.matches("call ptr @yuz_rt_string_retain(ptr ").count(),
+        3,
+        "source remains live for the later Copy/Return, so both Copies retain"
+    );
+}
+
+#[test]
+fn view_abi_emits_managed_slice_helpers_and_declines_unsupported_view_ops() {
+    let ty = int(64, true);
+    let list = ValueType::List {
+        element: Box::new(ty.clone()),
+    };
+    let view = ValueType::Slice {
+        element: Box::new(ty.clone()),
+    };
+    let string = ValueType::String;
+    let string_view = ValueType::Slice {
+        element: Box::new(string.clone()),
+    };
+    let unit = ValueType::Unit;
+    let slice_from_list = function(
+        vec![list.clone()],
+        vec![list.clone(), view.clone()],
+        view.clone(),
+        vec![
+            Op::Slice {
+                dst: 1,
+                base: 0,
+                start: None,
+                end: None,
+                inclusive: false,
+            },
+            Op::Return { src: 1 },
+        ],
+    );
+    let cast_from_list = function(
+        vec![list.clone()],
+        vec![list.clone(), view.clone()],
+        view.clone(),
+        vec![Op::Cast { dst: 1, src: 0 }, Op::Return { src: 1 }],
+    );
+    let ops = function(
+        vec![view.clone(), ty.clone(), ty.clone()],
+        vec![view.clone(), ty.clone(), ty.clone(), ty.clone(), ty.clone()],
+        ty.clone(),
+        vec![
+            Op::StoreIndex {
+                base: 0,
+                index: 1,
+                value: 2,
+            },
+            Op::Index {
+                dst: 3,
+                base: 0,
+                index: 1,
+            },
+            Op::Len { dst: 4, base: 0 },
+            Op::Return { src: 3 },
+        ],
+    );
+    let slice_of_view = function(
+        vec![view.clone(), ty.clone(), ty.clone()],
+        vec![view.clone(), ty.clone(), ty.clone(), view.clone()],
+        view.clone(),
+        vec![
+            Op::Slice {
+                dst: 3,
+                base: 0,
+                start: Some(1),
+                end: Some(2),
+                inclusive: false,
+            },
+            Op::Return { src: 3 },
+        ],
+    );
+    let view_equal = function(
+        vec![view.clone(), view.clone()],
+        vec![view.clone(), view.clone(), ValueType::Bool],
+        ValueType::Bool,
+        vec![
+            Op::Binary {
+                dst: 2,
+                op: B::Eq,
+                left: 0,
+                right: 1,
+            },
+            Op::Return { src: 2 },
+        ],
+    );
+    let view_assert_eq = function(
+        vec![view.clone(), view.clone()],
+        vec![view.clone(), view.clone(), unit.clone()],
+        unit.clone(),
+        vec![
+            Op::Builtin {
+                dst: 2,
+                builtin: Builtin::AssertEq,
+                args: vec![0, 1],
+            },
+            Op::Return { src: 2 },
+        ],
+    );
+    let view_join = function(
+        vec![string_view, string.clone()],
+        vec![
+            ValueType::Slice {
+                element: Box::new(string.clone()),
+            },
+            string.clone(),
+            string.clone(),
+        ],
+        string.clone(),
+        vec![
+            Op::Builtin {
+                dst: 2,
+                builtin: Builtin::Join,
+                args: vec![0, 1],
+            },
+            Op::Return { src: 2 },
+        ],
+    );
+    let view_clone = function(
+        vec![view.clone()],
+        vec![view.clone(), view.clone()],
+        view.clone(),
+        vec![Op::Clone { dst: 1, src: 0 }, Op::Return { src: 1 }],
+    );
+    let mut m = module(vec![
+        slice_from_list,
+        cast_from_list,
+        ops,
+        slice_of_view,
+        view_equal,
+        view_assert_eq,
+        view_join,
+        view_clone,
+        unit_function(),
+    ]);
+    m.entry = 8;
+    assert_eq!(
+        emitter::eligible_functions(&m).unwrap(),
+        vec![0, 1, 2, 3, 6, 8]
+    );
+    let emission = emitter::emit(&m).unwrap();
+    assert!(kernel(&emission.ir, 6).contains("call ptr @yuz_rt_slice_join(ptr "));
+    for declaration in [
+        "declare ptr @yuz_rt_slice_retain(ptr)",
+        "declare void @yuz_rt_slice_release(ptr)",
+        "declare ptr @yuz_rt_slice_from_list(ptr, i64, i64, i32)",
+        "declare ptr @yuz_rt_slice_from_slice(ptr, i64, i64, i32)",
+        "declare ptr @yuz_rt_slice_from_list_whole(ptr)",
+        "declare i64 @yuz_rt_slice_len(ptr)",
+        "declare i32 @yuz_rt_slice_get(ptr, i64, ptr, i32)",
+        "declare i32 @yuz_rt_slice_set(ptr, i64, i64, i32)",
+    ] {
+        assert_eq!(emission.ir.matches(declaration).count(), 1, "{declaration}");
+    }
+    let from_list_body = kernel(&emission.ir, 0);
+    assert!(from_list_body.contains("call ptr @yuz_rt_slice_from_list(ptr "));
+    assert!(from_list_body.contains("slice_bounds_failed0:"));
+    assert!(from_list_body.contains("ret i32 8"));
+    let cast_body = kernel(&emission.ir, 1);
+    assert!(cast_body.contains("call ptr @yuz_rt_slice_from_list_whole(ptr "));
+    assert!(cast_body.contains("string_alloc_failed0:"));
+    assert!(cast_body.contains("ret i32 12"));
+    let ops_body = kernel(&emission.ir, 2);
+    assert!(ops_body.contains("call i32 @yuz_rt_slice_set(ptr "));
+    assert!(ops_body.contains("call i32 @yuz_rt_slice_get(ptr "));
+    assert!(ops_body.contains("call i64 @yuz_rt_slice_len(ptr "));
+    assert!(ops_body.contains("%slice_index_out_1 = getelementptr i64, ptr %scratch, i64 0"));
+    assert!(ops_body.contains("slice_store_failed0:"));
+    assert!(ops_body.contains("slice_index_failed1:"));
+    let nested_body = kernel(&emission.ir, 3);
+    assert!(nested_body.contains("call ptr @yuz_rt_slice_from_slice(ptr "));
+}
+
+#[test]
+fn array_abi_emits_managed_value_copy_clone_and_slice_helpers() {
+    let int_ty = int(64, true);
+    let array = ValueType::Array {
+        element: Box::new(int_ty.clone()),
+        len: 3,
+    };
+    let view = ValueType::Slice {
+        element: Box::new(int_ty.clone()),
+    };
+    let make_array = function(
+        vec![],
+        vec![array.clone(), int_ty.clone(), int_ty.clone(), int_ty.clone()],
+        array.clone(),
+        vec![
+            Op::Constant {
+                dst: 1,
+                value: Constant::Int(1),
+            },
+            Op::Constant {
+                dst: 2,
+                value: Constant::Int(2),
+            },
+            Op::Constant {
+                dst: 3,
+                value: Constant::Int(3),
+            },
+            Op::Array {
+                dst: 0,
+                values: vec![1, 2, 3],
+            },
+            Op::Return { src: 0 },
+        ],
+    );
+    let array_param = function(
+        vec![array.clone()],
+        vec![array.clone(), int_ty.clone()],
+        int_ty.clone(),
+        vec![
+            Op::Len { dst: 1, base: 0 },
+            Op::Return { src: 1 },
+        ],
+    );
+    let array_copy = function(
+        vec![array.clone()],
+        vec![array.clone(), array.clone(), int_ty.clone()],
+        array.clone(),
+        vec![
+            Op::Copy { dst: 1, src: 0 },
+            Op::Len { dst: 2, base: 0 },
+            Op::Return { src: 1 },
+        ],
+    );
+    let array_clone = function(
+        vec![array.clone()],
+        vec![array.clone(), array.clone()],
+        array.clone(),
+        vec![Op::Clone { dst: 1, src: 0 }, Op::Return { src: 1 }],
+    );
+    let array_store = function(
+        vec![array.clone(), int_ty.clone(), int_ty.clone()],
+        vec![
+            array.clone(),
+            int_ty.clone(),
+            int_ty.clone(),
+            int_ty.clone(),
+        ],
+        int_ty.clone(),
+        vec![
+            Op::StoreIndex {
+                base: 0,
+                index: 1,
+                value: 2,
+            },
+            Op::Index {
+                dst: 3,
+                base: 0,
+                index: 1,
+            },
+            Op::Return { src: 3 },
+        ],
+    );
+    let cast_view = function(
+        vec![array.clone()],
+        vec![array.clone(), view.clone()],
+        view.clone(),
+        vec![Op::Cast { dst: 1, src: 0 }, Op::Return { src: 1 }],
+    );
+    let slice_view = function(
+        vec![array.clone()],
+        vec![array.clone(), view.clone()],
+        view.clone(),
+        vec![
+            Op::Slice {
+                dst: 1,
+                base: 0,
+                start: None,
+                end: None,
+                inclusive: false,
+            },
+            Op::Return { src: 1 },
+        ],
+    );
+    let array_eq = function(
+        vec![array.clone(), array.clone()],
+        vec![array.clone(), array.clone(), ValueType::Bool],
+        ValueType::Bool,
+        vec![
+            Op::Binary {
+                dst: 2,
+                op: B::Eq,
+                left: 0,
+                right: 1,
+            },
+            Op::Return { src: 2 },
+        ],
+    );
+    let mut m = module(vec![
+        make_array,
+        array_param,
+        array_copy,
+        array_clone,
+        array_store,
+        cast_view,
+        slice_view,
+        array_eq,
+        unit_function(),
+    ]);
+    m.entry = 8;
+    assert_eq!(
+        emitter::eligible_functions(&m).unwrap(),
+        vec![0, 1, 2, 3, 4, 5, 6, 8]
+    );
+    let emission = emitter::emit(&m).unwrap();
+    for declaration in [
+        "declare void @yuz_rt_array_release(ptr)",
+        "declare ptr @yuz_rt_array_new(ptr, i64, i32)",
+        "declare i64 @yuz_rt_array_len(ptr)",
+        "declare ptr @yuz_rt_array_clone(ptr)",
+        "declare i32 @yuz_rt_array_get(ptr, i64, ptr, i32)",
+        "declare i32 @yuz_rt_array_set(ptr, i64, i64, i32)",
+        "declare ptr @yuz_rt_slice_from_array(ptr, i64, i64, i32)",
+        "declare ptr @yuz_rt_slice_from_array_whole(ptr)",
+    ] {
+        assert_eq!(emission.ir.matches(declaration).count(), 1, "{declaration}");
+    }
+    let make_body = kernel(&emission.ir, 0);
+    assert!(make_body.contains("%array_values_3 = getelementptr i64, ptr %scratch, i64 0"));
+    assert!(make_body.contains("call ptr @yuz_rt_array_new(ptr %array_values_3, i64 3, i32 9)"));
+    assert!(make_body.contains("ret i32 12"));
+    let param_body = kernel(&emission.ir, 1);
+    assert!(param_body.contains("call ptr @yuz_rt_array_clone(ptr "));
+    assert!(param_body.contains("entry_clone_failed0:"));
+    assert!(param_body.contains("call i64 @yuz_rt_array_len(ptr "));
+    let copy_body = kernel(&emission.ir, 2);
+    assert!(copy_body.contains("array_clone_failed0:"));
+    assert!(copy_body.contains("ret i32 12"));
+    let clone_body = kernel(&emission.ir, 3);
+    assert!(clone_body.contains("array_clone_failed0:"));
+    assert!(clone_body.contains("call ptr @yuz_rt_array_clone(ptr "));
+    let store_body = kernel(&emission.ir, 4);
+    assert!(store_body.contains("call i32 @yuz_rt_array_set(ptr "));
+    assert!(store_body.contains("call i32 @yuz_rt_array_get(ptr "));
+    assert!(store_body.contains("%array_index_out_1 = getelementptr i64, ptr %scratch, i64 0"));
+    assert!(store_body.contains("array_store_failed0:"));
+    assert!(store_body.contains("array_index_failed1:"));
+    let cast_body = kernel(&emission.ir, 5);
+    assert!(cast_body.contains("call ptr @yuz_rt_slice_from_array_whole(ptr "));
+    let slice_body = kernel(&emission.ir, 6);
+    assert!(slice_body.contains("call ptr @yuz_rt_slice_from_array(ptr "));
+    assert!(slice_body.contains("slice_bounds_failed0:"));
 }

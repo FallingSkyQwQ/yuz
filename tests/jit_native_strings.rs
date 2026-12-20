@@ -3,7 +3,9 @@ use std::{path::PathBuf, rc::Rc};
 use yuz::{
     jit::{emit, native},
     vm::{
-        execute::{self, HeapString, NativeDispatcher, Options, Value},
+        execute::{
+            self, HeapString, MemoryStats, NativeDispatcher, Options, ResourceLimits, Value,
+        },
         lower,
     },
 };
@@ -938,4 +940,169 @@ fn string_slice_ownership_balances_repeated_direct_calls_and_vm_dispatches() {
     assert!(!Rc::ptr_eq(argument_rc, empty_rc));
     assert_eq!(Rc::strong_count(argument_rc), 2);
     drop(empty);
+}
+
+#[test]
+#[ignore = "requires YUZ_LLVM_LIBRARY"]
+fn native_string_allocations_charge_vm_memory_stats_and_release_them() {
+    let m = module(
+        r#"
+        func build() string { return "ab" + "cd"; }
+        func cut(text string) string { return text[0:3]; }
+        func main() string {
+            const first = build();
+            const second = cut("wxyz");
+            assert_eq(first, "abcd");
+            assert_eq(second, "wxy");
+            return first + second;
+        }
+    "#,
+    );
+    let eligible = emit::eligible_functions(&m).unwrap();
+    let names: Vec<_> = eligible
+        .iter()
+        .map(|id| m.functions[*id as usize].name.as_str())
+        .collect();
+    for expected in ["build", "cut"] {
+        assert!(names.contains(&expected), "{expected} should be native eligible");
+    }
+    let stats = MemoryStats::default();
+    let mut dispatcher = native::Dispatcher::new(&m, &library()).unwrap();
+    let execution = execute::execute_with_native_and_memory_stats(
+        &m,
+        &Options::default(),
+        &mut dispatcher,
+        &stats,
+    )
+    .unwrap();
+    assert!(dispatcher.native_calls > 0);
+    assert_eq!(execution.value.to_string(), "abcdwxy");
+    let live_bytes = stats.live_bytes();
+    assert!(
+        live_bytes > 0 && stats.live_allocations() > 0,
+        "returned native String must stay charged to the shared VM stats"
+    );
+    drop(execution);
+    assert_eq!(
+        (stats.live_bytes(), stats.live_allocations()),
+        (0, 0),
+        "dropping the returned native String releases its receipt"
+    );
+}
+
+#[test]
+#[ignore = "requires YUZ_LLVM_LIBRARY"]
+fn native_string_budget_failures_match_vm_diagnostics_without_replay() {
+    let concat = module(
+        r#"
+        func build() string { return "ab" + "cd"; }
+        func main() string { return build(); }
+    "#,
+    );
+    let options = Options {
+        limits: ResourceLimits {
+            string_bytes: Some(3),
+            ..ResourceLimits::default()
+        },
+        ..Options::default()
+    };
+    let vm_error = execute::execute_with_options(&concat, &options).unwrap_err();
+    let mut dispatcher = native::Dispatcher::new(&concat, &library()).unwrap();
+    let stats = MemoryStats::default();
+    let native_error = execute::execute_with_native_and_memory_stats(
+        &concat,
+        &options,
+        &mut dispatcher,
+        &stats,
+    )
+    .unwrap_err();
+    assert!(dispatcher.native_calls > 0);
+    assert_eq!(
+        native_error.message.replacen("LLVM: ", "", 1),
+        vm_error.message.replacen("VM: ", "", 1)
+    );
+    assert_eq!(native_error.span, vm_error.span);
+    assert_eq!(
+        (stats.live_bytes(), stats.live_allocations()),
+        (0, 0),
+        "failed native String allocation leaves no receipt"
+    );
+
+    let replace = module(
+        r#"
+        func sub(text string) string { return std.string.replace(text, "a", "xyz"); }
+        func main() string { return sub("a"); }
+    "#,
+    );
+    let options = Options {
+        limits: ResourceLimits {
+            string_bytes: Some(2),
+            ..ResourceLimits::default()
+        },
+        ..Options::default()
+    };
+    let vm_error = execute::execute_with_options(&replace, &options).unwrap_err();
+    let mut dispatcher = native::Dispatcher::new(&replace, &library()).unwrap();
+    let stats = MemoryStats::default();
+    let native_error = execute::execute_with_native_and_memory_stats(
+        &replace,
+        &options,
+        &mut dispatcher,
+        &stats,
+    )
+    .unwrap_err();
+    assert!(dispatcher.native_calls > 0);
+    assert_eq!(
+        native_error.message.replacen("LLVM: ", "", 1),
+        vm_error.message.replacen("VM: ", "", 1)
+    );
+    assert_eq!(native_error.span, vm_error.span);
+    assert_eq!(
+        (stats.live_bytes(), stats.live_allocations()),
+        (0, 0)
+    );
+}
+
+#[test]
+#[ignore = "requires YUZ_LLVM_LIBRARY"]
+fn native_string_split_chars_join_and_list_clone_match_vm() {
+    let m = module(
+        r#"
+        use std.io;
+        func splitJoin(text string, sep string) string {
+            const parts = std.string.split(text, sep);
+            return std.string.join(parts, "|");
+        }
+        func charsCount(text string) int {
+            const chars = std.string.chars(text);
+            return chars.len();
+        }
+        func cloneJoin(text string, sep string) string {
+            const parts = std.string.split(text, sep);
+            const copy = parts.clone();
+            return std.string.join(copy, "+");
+        }
+        func main() {
+            io.println(splitJoin("a猫b", "猫"));
+            io.println(charsCount("A猫😀"));
+            io.println(cloneJoin("x-y-z", "-"));
+        }
+    "#,
+    );
+    let eligible = emit::eligible_functions(&m).unwrap();
+    let names: Vec<_> = eligible
+        .iter()
+        .map(|id| m.functions[*id as usize].name.as_str())
+        .collect();
+    for expected in ["splitJoin", "charsCount", "cloneJoin"] {
+        assert!(
+            names.contains(&expected),
+            "{expected} should be native eligible: {names:?}"
+        );
+    }
+    let expected = execute::execute(&m).unwrap();
+    let report = native::execute_report(&m, &Options::default()).unwrap();
+    assert_eq!(report.execution, expected);
+    assert_eq!(report.execution.stdout, "a|b\n3\nx+y+z\n");
+    assert!(report.native_calls > 0);
 }

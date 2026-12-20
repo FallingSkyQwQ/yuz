@@ -1,7 +1,10 @@
 use super::emit::{self, ListElementKind};
 use crate::ast::{Diagnostic, Span};
 use crate::vm::{
-    execute::{self, Execution, HeapList, HeapString, NativeDispatcher, Options, Value},
+    execute::{
+        self, Execution, HeapList, HeapStorage, HeapString, NativeDispatcher, Options, SliceValue,
+        Value,
+    },
     ir::{Function, FunctionId, Module, Op, ValueType},
 };
 use libloading::Library;
@@ -44,9 +47,10 @@ static TARGET_INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
 // so emitted kernels never need dynamic libm symbol lookup. String and List
 // handles are raw `Rc<HeapString>`/`Rc<HeapList>` pointers: retain/release
 // adjust one strong count and are null-safe, while allocating helpers return a
-// new owned pointer. Native String/List allocation uses Rust's allocator
-// policy and detached default budgets; it is not charged to the VM's
-// heap/string budget in this increment. List element slots use the
+// new owned pointer. Native String/List allocations reserve receipts against
+// the active VM MemoryStats and resource limits (installed on this thread by
+// the VM run or direct entry); a detached default budget applies only to
+// unmanaged direct Dispatcher calls. List element slots use the
 // deterministic kind codes defined in `emit::list_kind`. Direct native calls
 // include recursion: every kernel invocation receives a four-u64 `NativeState`
 // through the third ABI pointer (steps, base VM depth, configured VM limit,
@@ -110,8 +114,15 @@ unsafe fn string_ref<'a>(ptr: *const c_void) -> &'a str {
         unsafe { &*(ptr as *const HeapString) }
     }
 }
-fn owned_string(data: String) -> *mut c_void {
-    Rc::into_raw(Rc::new(HeapString::new(data))) as *mut c_void
+fn owned_string_result(result: Result<Value, Diagnostic>) -> *mut c_void {
+    match result {
+        Ok(Value::String(value)) => Rc::into_raw(value) as *mut c_void,
+        Ok(_) => ptr::null_mut(),
+        Err(error) => {
+            execute::set_native_failure(&error);
+            ptr::null_mut()
+        }
+    }
 }
 fn char_offset(source: &str, offset: usize) -> i64 {
     source[..offset].chars().count() as i64
@@ -128,16 +139,15 @@ extern "C" fn yuz_rt_string_release(ptr: *const c_void) {
     }
 }
 extern "C" fn yuz_rt_string_new(bytes: *const u8, len: u64) -> *mut c_void {
-    let Ok(len) = usize::try_from(len) else {
-        return owned_string(String::new());
-    };
-    let data = if len == 0 || bytes.is_null() {
-        String::new()
+    let slice: &[u8] = if len == 0 || bytes.is_null() {
+        &[]
     } else {
-        let slice = unsafe { std::slice::from_raw_parts(bytes, len) };
-        String::from_utf8_lossy(slice).into_owned()
+        let Ok(len) = usize::try_from(len) else {
+            return owned_string_result(execute::native_string_bytes(&[]));
+        };
+        unsafe { std::slice::from_raw_parts(bytes, len) }
     };
-    owned_string(data)
+    owned_string_result(execute::native_string_bytes(slice))
 }
 extern "C" fn yuz_rt_string_eq(a: *const c_void, b: *const c_void) -> c_int {
     if unsafe { string_ref(a) == string_ref(b) } {
@@ -155,10 +165,7 @@ extern "C" fn yuz_rt_string_cmp(a: *const c_void, b: *const c_void) -> c_int {
 }
 extern "C" fn yuz_rt_string_concat(a: *const c_void, b: *const c_void) -> *mut c_void {
     let (a, b) = unsafe { (string_ref(a), string_ref(b)) };
-    let mut out = String::with_capacity(a.len().saturating_add(b.len()));
-    out.push_str(a);
-    out.push_str(b);
-    owned_string(out)
+    owned_string_result(execute::native_string_concat(a, b))
 }
 extern "C" fn yuz_rt_string_char_len(ptr: *const c_void) -> i64 {
     i64::try_from(unsafe { string_ref(ptr) }.chars().count()).unwrap_or(i64::MAX)
@@ -211,8 +218,17 @@ extern "C" fn yuz_rt_string_slice(
     if start > end || end > len {
         return std::ptr::null_mut();
     }
-    let result: String = source.chars().skip(start).take(end - start).collect();
-    owned_string(result)
+    let byte_start = source
+        .char_indices()
+        .nth(start)
+        .map(|(offset, _)| offset)
+        .unwrap_or(source.len());
+    let byte_end = source
+        .char_indices()
+        .nth(end)
+        .map(|(offset, _)| offset)
+        .unwrap_or(source.len());
+    owned_string_result(execute::native_string_part(&source[byte_start..byte_end]))
 }
 extern "C" fn yuz_rt_string_contains(a: *const c_void, b: *const c_void) -> c_int {
     if unsafe { string_ref(a) }.contains(unsafe { string_ref(b) }) {
@@ -258,19 +274,29 @@ extern "C" fn yuz_rt_string_last_index_of(source: *const c_void, needle: *const 
     }
 }
 extern "C" fn yuz_rt_string_trim(ptr: *const c_void) -> *mut c_void {
-    owned_string(unsafe { string_ref(ptr) }.trim().to_owned())
+    owned_string_result(execute::native_string_part(unsafe { string_ref(ptr) }.trim()))
 }
 extern "C" fn yuz_rt_string_trim_start(ptr: *const c_void) -> *mut c_void {
-    owned_string(unsafe { string_ref(ptr) }.trim_start().to_owned())
+    owned_string_result(execute::native_string_part(
+        unsafe { string_ref(ptr) }.trim_start(),
+    ))
 }
 extern "C" fn yuz_rt_string_trim_end(ptr: *const c_void) -> *mut c_void {
-    owned_string(unsafe { string_ref(ptr) }.trim_end().to_owned())
+    owned_string_result(execute::native_string_part(
+        unsafe { string_ref(ptr) }.trim_end(),
+    ))
 }
 extern "C" fn yuz_rt_string_to_lower(ptr: *const c_void) -> *mut c_void {
-    owned_string(unsafe { string_ref(ptr) }.to_lowercase())
+    owned_string_result(execute::native_string_case(
+        unsafe { string_ref(ptr) },
+        true,
+    ))
 }
 extern "C" fn yuz_rt_string_to_upper(ptr: *const c_void) -> *mut c_void {
-    owned_string(unsafe { string_ref(ptr) }.to_uppercase())
+    owned_string_result(execute::native_string_case(
+        unsafe { string_ref(ptr) },
+        false,
+    ))
 }
 extern "C" fn yuz_rt_string_replace(
     source: *const c_void,
@@ -280,14 +306,7 @@ extern "C" fn yuz_rt_string_replace(
     let (source, from, to) = unsafe { (string_ref(source), string_ref(from), string_ref(to)) };
     // Match the VM's split/enumerate flat_map replacement semantics exactly,
     // including empty patterns and Unicode byte offsets.
-    let mut out = String::new();
-    for (index, part) in source.split(from).enumerate() {
-        if index != 0 {
-            out.push_str(to);
-        }
-        out.push_str(part);
-    }
-    owned_string(out)
+    owned_string_result(execute::native_string_replace(source, from, to))
 }
 // Slot codec: borrowed input bits become an owned Value for storage (String
 // slots retain one strong reference); owned Values become output slot bits
@@ -406,7 +425,11 @@ extern "C" fn yuz_rt_list_new(slots: *const c_void, len: i64, kind: i32) -> *mut
     }
     match execute::native_list_new(values) {
         Ok(Value::List(list)) => Rc::into_raw(list) as *mut c_void,
-        _ => ptr::null_mut(),
+        Ok(_) => ptr::null_mut(),
+        Err(error) => {
+            execute::set_native_failure(&error);
+            ptr::null_mut()
+        }
     }
 }
 extern "C" fn yuz_rt_list_len(ptr: *const c_void) -> i64 {
@@ -462,19 +485,324 @@ extern "C" fn yuz_rt_list_push(ptr: *const c_void, value_slot: i64, kind: i32) -
         return 1;
     };
     let list = unsafe { &*(ptr as *const HeapList) };
-    if execute::native_list_push(list, value).is_err() {
+    if let Err(error) = execute::native_list_push(list, value) {
+        execute::set_native_failure(&error);
         return 1;
     }
     0
+}
+fn owned_list_result(result: Result<Value, Diagnostic>) -> *mut c_void {
+    match result {
+        Ok(value) => execute::native_list_into_raw(value)
+            .map(|ptr| ptr as *mut c_void)
+            .unwrap_or(ptr::null_mut()),
+        Err(error) => {
+            execute::set_native_failure(&error);
+            ptr::null_mut()
+        }
+    }
+}
+extern "C" fn yuz_rt_list_clone(ptr: *const c_void) -> *mut c_void {
+    if ptr.is_null() {
+        return ptr::null_mut();
+    }
+    let list = unsafe { &*(ptr as *const HeapList) };
+    owned_list_result(execute::native_list_clone(list))
+}
+extern "C" fn yuz_rt_string_split(a: *const c_void, b: *const c_void) -> *mut c_void {
+    let (source, separator) = unsafe { (string_ref(a), string_ref(b)) };
+    owned_list_result(execute::native_string_split(source, separator))
+}
+extern "C" fn yuz_rt_string_chars(ptr: *const c_void) -> *mut c_void {
+    owned_list_result(execute::native_string_chars(unsafe { string_ref(ptr) }))
+}
+extern "C" fn yuz_rt_slice_join(ptr: *const c_void, sep: *const c_void) -> *mut c_void {
+    if ptr.is_null() {
+        return ptr::null_mut();
+    }
+    let slice = unsafe { &*(ptr as *const SliceValue) };
+    owned_string_result(execute::native_slice_join(
+        slice,
+        unsafe { string_ref(sep) },
+    ))
+}
+fn owned_slice_result(result: Result<Value, Diagnostic>) -> *mut c_void {
+    match result {
+        Ok(Value::Slice(value)) => Rc::into_raw(value) as *mut c_void,
+        Ok(_) => ptr::null_mut(),
+        Err(error) => {
+            execute::set_native_failure(&error);
+            ptr::null_mut()
+        }
+    }
+}
+fn slice_range(len: usize, start: i64, end: i64, flags: i32) -> Option<(usize, usize)> {
+    let has_start = flags & 1 != 0;
+    let has_end = flags & 2 != 0;
+    let inclusive = flags & 4 != 0;
+    if inclusive && !has_end {
+        return None;
+    }
+    let start = if has_start {
+        usize::try_from(start).ok()?
+    } else {
+        0
+    };
+    let end = if has_end {
+        let end = usize::try_from(end).ok()?;
+        if inclusive {
+            end.checked_add(1)?
+        } else {
+            end
+        }
+    } else {
+        len
+    };
+    if start > end || end > len {
+        return None;
+    }
+    Some((start, end))
+}
+extern "C" fn yuz_rt_slice_retain(ptr: *const c_void) -> *const c_void {
+    if !ptr.is_null() {
+        unsafe { Rc::increment_strong_count(ptr as *const SliceValue) };
+    }
+    ptr
+}
+extern "C" fn yuz_rt_slice_release(ptr: *const c_void) {
+    if !ptr.is_null() {
+        unsafe { drop(Rc::from_raw(ptr as *const SliceValue)) };
+    }
+}
+extern "C" fn yuz_rt_slice_len(ptr: *const c_void) -> i64 {
+    if ptr.is_null() {
+        return 0;
+    }
+    let slice = unsafe { &*(ptr as *const SliceValue) };
+    i64::try_from(execute::native_slice_len(slice)).unwrap_or(i64::MAX)
+}
+extern "C" fn yuz_rt_slice_from_list(
+    ptr: *const c_void,
+    start: i64,
+    end: i64,
+    flags: i32,
+) -> *mut c_void {
+    if ptr.is_null() {
+        return ptr::null_mut();
+    }
+    let list = unsafe { &*(ptr as *const HeapList) };
+    let Some((start, end)) = slice_range(execute::native_list_len(list), start, end, flags) else {
+        return ptr::null_mut();
+    };
+    owned_slice_result(execute::native_slice_from_list(list, start, end))
+}
+extern "C" fn yuz_rt_slice_from_slice(
+    ptr: *const c_void,
+    start: i64,
+    end: i64,
+    flags: i32,
+) -> *mut c_void {
+    if ptr.is_null() {
+        return ptr::null_mut();
+    }
+    let slice = unsafe { &*(ptr as *const SliceValue) };
+    let Some((start, end)) = slice_range(execute::native_slice_len(slice), start, end, flags)
+    else {
+        return ptr::null_mut();
+    };
+    owned_slice_result(execute::native_slice_from_slice(slice, start, end))
+}
+extern "C" fn yuz_rt_slice_from_list_whole(ptr: *const c_void) -> *mut c_void {
+    if ptr.is_null() {
+        return ptr::null_mut();
+    }
+    let list = unsafe { &*(ptr as *const HeapList) };
+    owned_slice_result(execute::native_slice_from_list_whole(list))
+}
+extern "C" fn yuz_rt_slice_get(
+    ptr: *const c_void,
+    index: i64,
+    out_slot: *mut c_void,
+    kind: i32,
+) -> i32 {
+    if ptr.is_null() || out_slot.is_null() || emit::list_kind_spec(kind).is_none() {
+        return 1;
+    }
+    let Ok(index) = usize::try_from(index) else {
+        return 1;
+    };
+    let slice = unsafe { &*(ptr as *const SliceValue) };
+    let Ok(value) = execute::native_slice_get(slice, index) else {
+        return 1;
+    };
+    let Some(bits) = encode_list_slot(value, kind) else {
+        return 1;
+    };
+    unsafe { *(out_slot as *mut i64) = bits as i64 };
+    0
+}
+extern "C" fn yuz_rt_slice_set(
+    ptr: *const c_void,
+    index: i64,
+    value_slot: i64,
+    kind: i32,
+) -> i32 {
+    if ptr.is_null() || emit::list_kind_spec(kind).is_none() {
+        return 1;
+    }
+    let Ok(index) = usize::try_from(index) else {
+        return 1;
+    };
+    let Some(value) = decode_list_slot(value_slot as u64, kind) else {
+        return 1;
+    };
+    let slice = unsafe { &*(ptr as *const SliceValue) };
+    if execute::native_slice_set(slice, index, value).is_err() {
+        return 1;
+    }
+    0
+}
+fn owned_array_result(result: Result<Value, Diagnostic>) -> *mut c_void {
+    match result {
+        Ok(value) => execute::native_array_into_raw(value)
+            .map(|ptr| ptr as *mut c_void)
+            .unwrap_or(ptr::null_mut()),
+        Err(error) => {
+            execute::set_native_failure(&error);
+            ptr::null_mut()
+        }
+    }
+}
+extern "C" fn yuz_rt_array_retain(ptr: *const c_void) -> *const c_void {
+    if !ptr.is_null() {
+        unsafe { Rc::increment_strong_count(ptr as *const HeapStorage) };
+    }
+    ptr
+}
+extern "C" fn yuz_rt_array_release(ptr: *const c_void) {
+    if !ptr.is_null() {
+        unsafe { drop(Rc::from_raw(ptr as *const HeapStorage)) };
+    }
+}
+extern "C" fn yuz_rt_array_new(slots: *const c_void, len: i64, kind: i32) -> *mut c_void {
+    if emit::list_kind_spec(kind).is_none() {
+        return ptr::null_mut();
+    }
+    let Ok(len) = usize::try_from(len) else {
+        execute::set_native_failure_message("Array length out of range");
+        return ptr::null_mut();
+    };
+    let mut values = Vec::new();
+    if values.try_reserve_exact(len).is_err() {
+        execute::set_native_failure_message("Array allocation failed");
+        return ptr::null_mut();
+    }
+    if len > 0 {
+        if slots.is_null() {
+            return ptr::null_mut();
+        }
+        let raw = unsafe { std::slice::from_raw_parts(slots as *const i64, len) };
+        for &bits in raw {
+            let Some(value) = decode_list_slot(bits as u64, kind) else {
+                return ptr::null_mut();
+            };
+            values.push(value);
+        }
+    }
+    owned_array_result(execute::native_array_new(values))
+}
+extern "C" fn yuz_rt_array_len(ptr: *const c_void) -> i64 {
+    if ptr.is_null() {
+        return 0;
+    }
+    let storage = unsafe { &*(ptr as *const HeapStorage) };
+    i64::try_from(execute::native_array_len(storage)).unwrap_or(i64::MAX)
+}
+extern "C" fn yuz_rt_array_clone(ptr: *const c_void) -> *mut c_void {
+    if ptr.is_null() {
+        return ptr::null_mut();
+    }
+    let storage = unsafe { &*(ptr as *const HeapStorage) };
+    owned_array_result(execute::native_array_clone(storage))
+}
+extern "C" fn yuz_rt_array_get(
+    ptr: *const c_void,
+    index: i64,
+    out_slot: *mut c_void,
+    kind: i32,
+) -> i32 {
+    if ptr.is_null() || out_slot.is_null() || emit::list_kind_spec(kind).is_none() {
+        return 1;
+    }
+    let Ok(index) = usize::try_from(index) else {
+        return 1;
+    };
+    let storage = unsafe { &*(ptr as *const HeapStorage) };
+    let Ok(value) = execute::native_array_get(storage, index) else {
+        return 1;
+    };
+    let Some(bits) = encode_list_slot(value, kind) else {
+        return 1;
+    };
+    unsafe { *(out_slot as *mut i64) = bits as i64 };
+    0
+}
+extern "C" fn yuz_rt_array_set(
+    ptr: *const c_void,
+    index: i64,
+    value_slot: i64,
+    kind: i32,
+) -> i32 {
+    if ptr.is_null() || emit::list_kind_spec(kind).is_none() {
+        return 1;
+    }
+    let Ok(index) = usize::try_from(index) else {
+        return 1;
+    };
+    let Some(value) = decode_list_slot(value_slot as u64, kind) else {
+        return 1;
+    };
+    let storage = unsafe { &*(ptr as *const HeapStorage) };
+    if execute::native_array_set(storage, index, value).is_err() {
+        return 1;
+    }
+    0
+}
+extern "C" fn yuz_rt_slice_from_array(
+    ptr: *const c_void,
+    start: i64,
+    end: i64,
+    flags: i32,
+) -> *mut c_void {
+    if ptr.is_null() {
+        return ptr::null_mut();
+    }
+    let storage = unsafe { &*(ptr as *const HeapStorage) };
+    let Some((start, end)) = slice_range(execute::native_array_len(storage), start, end, flags)
+    else {
+        return ptr::null_mut();
+    };
+    owned_slice_result(execute::native_slice_from_array(storage, start, end))
+}
+extern "C" fn yuz_rt_slice_from_array_whole(ptr: *const c_void) -> *mut c_void {
+    if ptr.is_null() {
+        return ptr::null_mut();
+    }
+    let storage = unsafe { &*(ptr as *const HeapStorage) };
+    owned_slice_result(execute::native_slice_from_array_whole(storage))
 }
 // Status: 0 success, 2 division by zero, 3 invalid Unicode scalar cast,
 // 4 assertion failed, 5 assert_eq failed, 6 terminal trap diagnostic whose
 // message is read from the trap instruction at the reported PC, 7 invalid or
 // out-of-bounds String/List index, 8 invalid or overflowed String slice
 // bounds, 9 List construction/mutation failure, 10 configured VM call-depth
-// limit exceeded and 11 native call-depth safety limit exceeded. On nonzero
-// status `out` receives the failing PC. The third kernel pointer addresses the
-// C-layout NativeState below (field 0 is the accumulated step counter).
+// limit exceeded, 11 native call-depth safety limit exceeded and 12 managed
+// String allocation/budget failure (the budget diagnostic is carried on the
+// active thread). Statuses 8 and 9 also report a pending budget diagnostic when
+// the bounds/operation itself was valid but the underlying allocation failed.
+// On nonzero status `out` receives the failing PC. The third kernel pointer
+// addresses the C-layout NativeState below (field 0 is the accumulated step
+// counter).
 #[repr(C)]
 struct NativeState {
     steps: u64,
@@ -757,6 +1085,107 @@ fn register_runtime_symbols(api: &Api, jit: Handle) -> Result<(), Diagnostic> {
         (
             c"yuz_rt_list_push",
             yuz_rt_list_push as extern "C" fn(*const c_void, i64, i32) -> i32 as usize as u64,
+        ),
+        (
+            c"yuz_rt_list_clone",
+            yuz_rt_list_clone as extern "C" fn(*const c_void) -> *mut c_void as usize as u64,
+        ),
+        (
+            c"yuz_rt_string_split",
+            yuz_rt_string_split
+                as extern "C" fn(*const c_void, *const c_void) -> *mut c_void
+                as usize as u64,
+        ),
+        (
+            c"yuz_rt_string_chars",
+            yuz_rt_string_chars as extern "C" fn(*const c_void) -> *mut c_void as usize as u64,
+        ),
+        (
+            c"yuz_rt_slice_join",
+            yuz_rt_slice_join
+                as extern "C" fn(*const c_void, *const c_void) -> *mut c_void
+                as usize as u64,
+        ),
+        (
+            c"yuz_rt_slice_retain",
+            yuz_rt_slice_retain as extern "C" fn(*const c_void) -> *const c_void as usize as u64,
+        ),
+        (
+            c"yuz_rt_slice_release",
+            yuz_rt_slice_release as extern "C" fn(*const c_void) as usize as u64,
+        ),
+        (
+            c"yuz_rt_slice_len",
+            yuz_rt_slice_len as extern "C" fn(*const c_void) -> i64 as usize as u64,
+        ),
+        (
+            c"yuz_rt_slice_from_list",
+            yuz_rt_slice_from_list
+                as extern "C" fn(*const c_void, i64, i64, i32) -> *mut c_void
+                as usize as u64,
+        ),
+        (
+            c"yuz_rt_slice_from_slice",
+            yuz_rt_slice_from_slice
+                as extern "C" fn(*const c_void, i64, i64, i32) -> *mut c_void
+                as usize as u64,
+        ),
+        (
+            c"yuz_rt_slice_from_list_whole",
+            yuz_rt_slice_from_list_whole
+                as extern "C" fn(*const c_void) -> *mut c_void
+                as usize as u64,
+        ),
+        (
+            c"yuz_rt_slice_get",
+            yuz_rt_slice_get as extern "C" fn(*const c_void, i64, *mut c_void, i32) -> i32 as usize
+                as u64,
+        ),
+        (
+            c"yuz_rt_slice_set",
+            yuz_rt_slice_set as extern "C" fn(*const c_void, i64, i64, i32) -> i32 as usize as u64,
+        ),
+        (
+            c"yuz_rt_array_retain",
+            yuz_rt_array_retain as extern "C" fn(*const c_void) -> *const c_void as usize as u64,
+        ),
+        (
+            c"yuz_rt_array_release",
+            yuz_rt_array_release as extern "C" fn(*const c_void) as usize as u64,
+        ),
+        (
+            c"yuz_rt_array_new",
+            yuz_rt_array_new as extern "C" fn(*const c_void, i64, i32) -> *mut c_void as usize
+                as u64,
+        ),
+        (
+            c"yuz_rt_array_len",
+            yuz_rt_array_len as extern "C" fn(*const c_void) -> i64 as usize as u64,
+        ),
+        (
+            c"yuz_rt_array_clone",
+            yuz_rt_array_clone as extern "C" fn(*const c_void) -> *mut c_void as usize as u64,
+        ),
+        (
+            c"yuz_rt_array_get",
+            yuz_rt_array_get as extern "C" fn(*const c_void, i64, *mut c_void, i32) -> i32 as usize
+                as u64,
+        ),
+        (
+            c"yuz_rt_array_set",
+            yuz_rt_array_set as extern "C" fn(*const c_void, i64, i64, i32) -> i32 as usize as u64,
+        ),
+        (
+            c"yuz_rt_slice_from_array",
+            yuz_rt_slice_from_array
+                as extern "C" fn(*const c_void, i64, i64, i32) -> *mut c_void
+                as usize as u64,
+        ),
+        (
+            c"yuz_rt_slice_from_array_whole",
+            yuz_rt_slice_from_array_whole
+                as extern "C" fn(*const c_void) -> *mut c_void
+                as usize as u64,
         ),
     ];
     let mut pairs = Vec::with_capacity(entries.len());
@@ -1104,6 +1533,7 @@ impl<'m> Dispatcher<'m> {
         // native invocation.
         self.native_calls = self.native_calls.saturating_add(1);
         let limit = self.call_depth_limit;
+        execute::clear_native_failure();
         let status = unsafe {
             kernel(
                 self.compiled.osr_arguments.as_ptr(),
@@ -1122,6 +1552,8 @@ fn value_matches(value: &Value, ty: &ValueType) -> bool {
         | (Value::Char(_), ValueType::Char)
         | (Value::String(_), ValueType::String)
         | (Value::List(_), ValueType::List { .. })
+        | (Value::Slice(_), ValueType::Slice { .. })
+        | (Value::Array(_), ValueType::Array { .. })
         | (Value::Float32(_), ValueType::Float { bits: 32 })
         | (Value::Float64(_), ValueType::Float { bits: 64 }) => true,
         (
@@ -1147,7 +1579,10 @@ fn encode(value: &Value) -> Result<u64, Diagnostic> {
         // encoding never changes the argument's strong count.
         Value::String(v) => Rc::as_ptr(v) as usize as u64,
         Value::List(v) => Rc::as_ptr(v) as usize as u64,
-        _ => return Err(error("native arguments must be scalar, string or list")),
+        Value::Slice(v) => Rc::as_ptr(v) as usize as u64,
+        Value::Array(_) => execute::native_array_storage_ptr(value)
+            .ok_or_else(|| error("invalid native array argument"))? as usize as u64,
+        _ => return Err(error("native arguments must be scalar, string, list, view or array")),
     })
 }
 fn decode(bits: u64, ty: &ValueType) -> Result<Value, Diagnostic> {
@@ -1190,7 +1625,22 @@ fn decode(bits: u64, ty: &ValueType) -> Result<Value, Diagnostic> {
             let pointer = bits as usize as *const HeapList;
             Value::List(unsafe { Rc::from_raw(pointer) })
         }
-        _ => return Err(error("native result must be scalar, string or list")),
+        ValueType::Slice { .. } => {
+            if bits == 0 {
+                return Err(error("native view result is null"));
+            }
+            // `%out` transfers exactly one owned strong reference to us.
+            let pointer = bits as usize as *const SliceValue;
+            Value::Slice(unsafe { Rc::from_raw(pointer) })
+        }
+        ValueType::Array { .. } => {
+            if bits == 0 {
+                return Err(error("native array result is null"));
+            }
+            // `%out` transfers exactly one owned strong reference to us.
+            execute::native_array_from_ptr(bits as usize as *const HeapStorage)
+        }
+        _ => return Err(error("native result must be scalar, string, list, view or array")),
     })
 }
 impl NativeDispatcher for Dispatcher<'_> {
@@ -1236,6 +1686,7 @@ impl NativeDispatcher for Dispatcher<'_> {
         // native invocation.
         self.native_calls = self.native_calls.saturating_add(1);
         let limit = self.call_depth_limit;
+        execute::clear_native_failure();
         let status = unsafe {
             kernel(
                 self.compiled.arguments.as_ptr(),
@@ -1322,11 +1773,15 @@ fn kernel_value(
         }
         8 => {
             let span = f.code.get(out as usize).map(|i| i.span).unwrap_or(f.span);
-            Err(Diagnostic::new("LLVM: slice bounds out of range", span))
+            let message = execute::take_native_failure()
+                .unwrap_or_else(|| "slice bounds out of range".into());
+            Err(Diagnostic::new(format!("LLVM: {message}"), span))
         }
         9 => {
             let span = f.code.get(out as usize).map(|i| i.span).unwrap_or(f.span);
-            Err(Diagnostic::new("LLVM: list operation failed", span))
+            let message =
+                execute::take_native_failure().unwrap_or_else(|| "list operation failed".into());
+            Err(Diagnostic::new(format!("LLVM: {message}"), span))
         }
         10 => {
             let span = f.code.get(out as usize).map(|i| i.span).unwrap_or(f.span);
@@ -1345,6 +1800,12 @@ fn kernel_value(
                 ),
                 span,
             ))
+        }
+        12 => {
+            let span = f.code.get(out as usize).map(|i| i.span).unwrap_or(f.span);
+            let message =
+                execute::take_native_failure().unwrap_or_else(|| "allocation failed".into());
+            Err(Diagnostic::new(format!("LLVM: {message}"), span))
         }
         _ => Err(error(format!("unexpected kernel status {status}"))),
     }
@@ -1394,8 +1855,13 @@ pub fn execute_report_with_resources(
     dispatcher.call_depth_limit = options.call_depth_limit;
     let compiled_functions = dispatcher.compiled.kernels.len();
     let mut executed_steps = 0;
+    let direct = execute::with_native_budget(
+        execute::MemoryStats::default(),
+        options.limits,
+        || dispatcher.call(module, module.entry, &[], &mut executed_steps),
+    )?;
     let execution =
-        if let Some(value) = dispatcher.call(module, module.entry, &[], &mut executed_steps)? {
+        if let Some(value) = direct {
             Execution {
                 stdout: String::new(),
                 stderr: String::new(),
@@ -1668,6 +2134,29 @@ impl<'m> TieredDispatcher<'m> {
             let outcome = finish_job(job, None);
             self.settle_compilation(function, outcome);
         }
+    }
+    /// Safely reclaim one compiled native kernel (and any in-flight background
+    /// compilation for it). Taking `&mut self` guarantees no kernel invocation
+    /// is active; the worker thread is joined and its outcome is dropped on
+    /// this thread, disposing the LLJIT instance. A hot call may compile the
+    /// function again later. Returns whether a compiled kernel was removed.
+    pub fn reclaim_compiled(&mut self, function: FunctionId) -> bool {
+        if let Some(job) = self.pending.remove(&function) {
+            let _ = finish_job(job, None);
+        }
+        self.compiled.remove(&function).is_some()
+    }
+    /// Safely reclaim every compiled kernel and join/discard all pending
+    /// background compilations. Returns the number of compiled kernels
+    /// released; hot functions may be compiled again on later calls.
+    pub fn reclaim_all_compiled(&mut self) -> usize {
+        let pending = std::mem::take(&mut self.pending);
+        for (_function, job) in pending {
+            let _ = finish_job(job, None);
+        }
+        let count = self.compiled.len();
+        self.compiled.clear();
+        count
     }
     fn dispatch_call(
         &mut self,
