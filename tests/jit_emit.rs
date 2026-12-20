@@ -1513,7 +1513,7 @@ fn is_finite_and_is_nan_native_builtins_emit_constant_integer_and_pure_float_ir(
 }
 
 #[test]
-fn min_max_finite_queries_are_native_eligible_while_floor_string_and_transcendental_stay_vm() {
+fn min_max_finite_and_floor_are_native_eligible_while_string_and_transcendental_stay_vm() {
     let i64ty = int(64, true);
     let u32ty = int(32, false);
     let i8ty = int(8, true);
@@ -1617,14 +1617,176 @@ fn min_max_finite_queries_are_native_eligible_while_floor_string_and_transcenden
     ));
     let m = module(functions);
     let ids = emitter::eligible_functions(&m).unwrap();
-    assert_eq!(ids, vec![0, 1, 2, 3, 4]);
+    assert_eq!(ids, vec![0, 1, 2, 3, 4, 5]);
     let emission = emitter::emit(&m).unwrap();
     assert_eq!(emission.functions, ids);
-    assert_eq!(emission.ir.matches("define i32 @yuz_kernel_").count(), 5);
-    for id in 5..9 {
+    assert_eq!(emission.ir.matches("define i32 @yuz_kernel_").count(), 6);
+    for id in 6..9 {
         assert!(
             !emission.ir.contains(&format!("@yuz_kernel_{id}(")),
             "unsupported builtin function {id} must stay VM-executed"
+        );
+    }
+}
+
+#[test]
+fn rounding_builtins_are_native_eligible_and_emit_pure_signed_zero_safe_ir() {
+    let f32ty = ValueType::Float { bits: 32 };
+    let f64ty = ValueType::float();
+    let mut cases = Vec::new();
+    for builtin in [
+        Builtin::Floor,
+        Builtin::Ceil,
+        Builtin::Round,
+        Builtin::Trunc,
+    ] {
+        for source in [f32ty.clone(), f64ty.clone()] {
+            cases.push((builtin, source));
+        }
+        for bits in [8, 16, 32, 64] {
+            for signed in [true, false] {
+                cases.push((builtin, int(bits, signed)));
+            }
+        }
+    }
+    let mut functions = vec![unit_function()];
+    for (builtin, source) in cases.iter().cloned() {
+        functions.push(function(
+            vec![source.clone()],
+            vec![source, f64ty.clone()],
+            f64ty.clone(),
+            vec![
+                Op::Builtin {
+                    dst: 1,
+                    builtin,
+                    args: vec![0],
+                },
+                Op::Return { src: 1 },
+            ],
+        ));
+    }
+    let m = module(functions);
+    let emission = emitter::emit(&m).unwrap();
+    assert_eq!(
+        emission.functions,
+        (0..m.functions.len() as FunctionId).collect::<Vec<_>>()
+    );
+    assert_eq!(emission.ir.matches("declare ").count(), 2);
+    assert!(
+        emission
+            .ir
+            .contains("declare i64 @llvm.fptosi.sat.i64.f64(double)")
+    );
+    assert!(
+        emission
+            .ir
+            .contains("declare double @llvm.copysign.f64(double, double)")
+    );
+    for (index, (builtin, source)) in cases.iter().enumerate() {
+        let body = kernel(&emission.ir, index + 1);
+        assert_eq!(
+            body.lines()
+                .filter(|line| line.contains("store double ") && line.contains("ptr %r1"))
+                .count(),
+            1
+        );
+        assert!(body.contains("store double %v"), "result is stored as f64");
+        assert!(body.contains("@llvm.fptosi.sat.i64.f64(double"));
+        assert!(body.contains("@llvm.copysign.f64(double"));
+        assert!(body.contains("sitofp i64 ") && body.contains(" to double"));
+        assert!(body.contains("fcmp ogt double ") && body.contains(", -4.503599627370496e+15"));
+        assert!(body.contains("fcmp olt double ") && body.contains(", 4.503599627370496e+15"));
+        assert!(body.contains("and i1 "));
+        match source {
+            ValueType::Float { bits: 32 } => {
+                assert!(body.contains("fpext float "));
+                assert!(body.contains(" to double"));
+                assert!(!body.contains("sitofp i8 "));
+                assert!(!body.contains("uitofp "));
+                assert_eq!(body.matches("sitofp i64 ").count(), 1);
+            }
+            ValueType::Float { bits: 64 } => {
+                assert!(!body.contains("fpext "));
+                assert!(!body.contains("uitofp "));
+                assert_eq!(body.matches("sitofp i64 ").count(), 1);
+            }
+            ValueType::Int { bits, signed: true } => {
+                assert!(body.contains(&format!("sitofp i{bits} ")));
+                assert!(!body.contains("uitofp "));
+                assert_eq!(
+                    body.matches("sitofp i64 ").count(),
+                    if *bits == 64 { 2 } else { 1 }
+                );
+            }
+            ValueType::Int {
+                bits,
+                signed: false,
+            } => {
+                assert!(body.contains(&format!("uitofp i{bits} ")));
+                assert_eq!(body.matches("sitofp i64 ").count(), 1);
+                if *bits != 64 {
+                    assert!(!body.contains(&format!("sitofp i{bits} ")));
+                }
+            }
+            _ => unreachable!(),
+        }
+        for line in body.lines().filter(|line| line.contains("call ")) {
+            assert!(
+                line.contains("@llvm.fptosi.sat.i64.f64") || line.contains("@llvm.copysign.f64"),
+                "rounding builtin made unexpected call: {line}"
+            );
+        }
+        let rounding_selects = body
+            .lines()
+            .filter(|line| line.contains("select i1 ") && !line.contains("%full_"))
+            .count();
+        match builtin {
+            Builtin::Trunc => {
+                assert_eq!(rounding_selects, 1);
+                assert!(!body.contains("fadd double ") && !body.contains("fsub double "));
+            }
+            Builtin::Floor => {
+                assert_eq!(rounding_selects, 2);
+                assert!(body.contains("fsub double "));
+                assert!(body.contains(", 1.000000e+00"));
+                assert!(!body.contains("fadd double "));
+            }
+            Builtin::Ceil => {
+                assert_eq!(rounding_selects, 2);
+                assert!(body.contains("fadd double "));
+                assert!(body.contains(", 1.000000e+00"));
+                assert!(!body.contains("fsub double "));
+            }
+            Builtin::Round => {
+                assert_eq!(rounding_selects, 3);
+                assert!(body.contains("fadd double ") && body.contains("fsub double "));
+                assert!(body.contains("fcmp oge double "));
+                assert!(body.contains(", 5.000000e-01"));
+                assert!(body.contains("fcmp ole double "));
+                assert!(body.contains(", -5.000000e-01"));
+            }
+            _ => unreachable!(),
+        }
+    }
+    for forbidden in [
+        "libm",
+        "floor",
+        "ceil",
+        "round",
+        "@llvm.floor",
+        "@llvm.ceil",
+        "@llvm.round",
+        "@llvm.trunc",
+        "@llvm.rint",
+        " fast ",
+        " nsz ",
+        " nnan ",
+        " ninf ",
+    ] {
+        assert!(
+            !emission.ir.contains(forbidden),
+            "unexpected {forbidden} in rounding IR: {:?}",
+            emission.ir.lines().find(|line| line.contains(forbidden))
         );
     }
 }

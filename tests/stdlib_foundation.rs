@@ -296,7 +296,7 @@ fn checker_rejects_wrong_arity_types_ref_and_type_arguments() {
 }
 
 #[test]
-fn new_scalar_builtins_stay_in_vm_and_old_native_leaves_stay_eligible() {
+fn pure_scalar_builtins_are_eligible_while_string_and_transcendental_stay_vm() {
     let module = both(
         r#"
         func oldNative(v float64) float64{return std.math.sqrt(std.math.abs(v));}
@@ -314,14 +314,21 @@ fn new_scalar_builtins_stay_in_vm_and_old_native_leaves_stay_eligible() {
         .iter()
         .map(|id| module.functions[*id as usize].name.as_str())
         .collect();
-    assert_eq!(eligible.len(), 5);
-    for expected in ["oldNative", "minVm", "maxVm32", "finiteVm", "nanVm"] {
+    assert_eq!(eligible.len(), 6);
+    for expected in [
+        "oldNative",
+        "minVm",
+        "maxVm32",
+        "finiteVm",
+        "nanVm",
+        "floorVm",
+    ] {
         assert!(
             names.contains(&expected),
             "scalar math helper {expected} should be native eligible"
         );
     }
-    for ineligible in ["floorVm", "stringVm"] {
+    for ineligible in ["stringVm"] {
         assert!(
             !names.contains(&ineligible),
             "unsupported builtin helper {ineligible} must stay VM-executed"

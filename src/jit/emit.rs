@@ -1,7 +1,8 @@
 //! Verified, bounded LLVM text for scalar bytecode kernels.
 //! Eligible scalar functions may make direct native calls to other eligible
 //! scalar functions in an acyclic call graph. Native scalar builtins are Abs,
-//! Sqrt, Min, Max, IsFinite and IsNaN; none require external libm symbols.
+//! Sqrt, Min, Max, IsFinite, IsNaN and the rounding family Floor, Ceil, Round
+//! and Trunc; none require external libm symbols.
 //! Heap, effect, managed, unsupported and recursive operations stay
 //! VM-executed. No execution, loader, dispatcher fallback, target selection or
 //! LLVM binding.
@@ -96,7 +97,11 @@ fn scalar_candidate(f: &Function) -> bool {
                             | Builtin::Min
                             | Builtin::Max
                             | Builtin::IsFinite
-                            | Builtin::IsNaN,
+                            | Builtin::IsNaN
+                            | Builtin::Floor
+                            | Builtin::Ceil
+                            | Builtin::Round
+                            | Builtin::Trunc,
                         ..
                     }
             )
@@ -120,9 +125,9 @@ fn ty(ty: &ValueType) -> String {
 /// is also an eligible scalar function and the call graph is acyclic. Calls to
 /// non-scalar/unsupported targets and direct/indirect recursion decline the
 /// whole calling chain, keeping VM call-depth/stack safety intact. Supported
-/// native scalar builtins are Abs, Sqrt, Min, Max, IsFinite and IsNaN; other
-/// builtins (including floor/round/transcendental and string operations) stay
-/// VM-executed.
+/// native scalar builtins are Abs, Sqrt, Min, Max, IsFinite, IsNaN, Floor,
+/// Ceil, Round and Trunc; other builtins (including transcendental and string
+/// operations) stay VM-executed.
 /// Kernel ABI: char values use i32 Unicode scalar code points in u64 bit
 /// slots; u64 arguments carry accumulated saturating steps; i32 status is
 /// 0 success, 2 division by zero or 3 invalid Unicode scalar cast. On error
@@ -498,6 +503,11 @@ impl Kernel<'_> {
                         }
                         _ => unreachable!("verified isFinite numeric argument"),
                     },
+                    Builtin::Floor | Builtin::Ceil | Builtin::Round | Builtin::Trunc => {
+                        let value = self.load(args[0])?;
+                        let value = self.cast(pc, &source, &ValueType::float(), &value)?;
+                        self.rounding(*builtin, &value)?
+                    }
                     Builtin::IsNaN => match &source {
                         ValueType::Int { .. } => "0".into(),
                         ValueType::Float { .. } => {
@@ -706,6 +716,65 @@ impl Kernel<'_> {
         let difference_ordered =
             self.value(format_args!("fcmp ord {t} {difference}, {difference}"))?;
         self.value(format_args!("and i1 {self_ordered}, {difference_ordered}"))
+    }
+    fn rounding(&mut self, builtin: Builtin, x: &str) -> Result<String, Diagnostic> {
+        // Match Rust/VM f64 floor/ceil/round/trunc without libm symbols. For
+        // finite |x| < 2^52, trunc is an exact saturating i64 round trip;
+        // copysign restores the sign of a zero result (e.g. trunc(-0.5) is
+        // -0.0). Values >= 2^52 in magnitude are already integral f64 values,
+        // and NaN/infinities fall outside the ordered range checks and are
+        // returned unchanged by the final select.
+        const LIMIT: &str = "4.503599627370496e+15";
+        let above_low = self.value(format_args!("fcmp ogt double {x}, -{LIMIT}"))?;
+        let below_high = self.value(format_args!("fcmp olt double {x}, {LIMIT}"))?;
+        let in_range = self.value(format_args!("and i1 {above_low}, {below_high}"))?;
+        let trunc_name = "llvm.fptosi.sat.i64.f64";
+        self.intrinsics
+            .insert(format!("declare i64 @{trunc_name}(double)"));
+        let truncated_int = self.value(format_args!("call i64 @{trunc_name}(double {x})"))?;
+        let truncated_raw = self.value(format_args!("sitofp i64 {truncated_int} to double"))?;
+        self.intrinsics
+            .insert("declare double @llvm.copysign.f64(double, double)".into());
+        let truncated = self.value(format_args!(
+            "call double @llvm.copysign.f64(double {truncated_raw}, double {x})"
+        ))?;
+        let rounded = match builtin {
+            Builtin::Trunc => truncated,
+            Builtin::Floor => {
+                let adjusted = self.value(format_args!("fsub double {truncated}, 1.000000e+00"))?;
+                let needs_adjust = self.value(format_args!("fcmp ogt double {truncated}, {x}"))?;
+                self.value(format_args!(
+                    "select i1 {needs_adjust}, double {adjusted}, double {truncated}"
+                ))?
+            }
+            Builtin::Ceil => {
+                let adjusted = self.value(format_args!("fadd double {truncated}, 1.000000e+00"))?;
+                let needs_adjust = self.value(format_args!("fcmp olt double {truncated}, {x}"))?;
+                self.value(format_args!(
+                    "select i1 {needs_adjust}, double {adjusted}, double {truncated}"
+                ))?
+            }
+            Builtin::Round => {
+                // Half-way cases round away from zero, signed by x.
+                let fraction = self.value(format_args!("fsub double {x}, {truncated}"))?;
+                let up_condition =
+                    self.value(format_args!("fcmp oge double {fraction}, 5.000000e-01"))?;
+                let down_condition =
+                    self.value(format_args!("fcmp ole double {fraction}, -5.000000e-01"))?;
+                let up = self.value(format_args!("fadd double {truncated}, 1.000000e+00"))?;
+                let down = self.value(format_args!("fsub double {truncated}, 1.000000e+00"))?;
+                let without_up = self.value(format_args!(
+                    "select i1 {down_condition}, double {down}, double {truncated}"
+                ))?;
+                self.value(format_args!(
+                    "select i1 {up_condition}, double {up}, double {without_up}"
+                ))?
+            }
+            _ => unreachable!("verified rounding builtin"),
+        };
+        self.value(format_args!(
+            "select i1 {in_range}, double {rounded}, double {x}"
+        ))
     }
     fn binary(
         &mut self,
