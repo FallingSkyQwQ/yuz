@@ -4399,34 +4399,61 @@ fn execute_inner(
                     end,
                     inclusive,
                 } => {
-                    let (storage, offset, len) = collection(frame.get(*base, span)?)
-                        .ok_or_else(|| error("slice base is not collection", span))?;
-                    let start = match start {
-                        Some(r) => index(frame.get(*r, span)?, span)?,
-                        None => 0,
+                    let string = match frame.get(*base, span)? {
+                        Value::String(text) => Some(Rc::clone(text)),
+                        _ => None,
                     };
-                    let mut end = match end {
-                        Some(r) => index(frame.get(*r, span)?, span)?,
-                        None => len,
-                    };
-                    if *inclusive {
-                        end = end
-                            .checked_add(1)
-                            .ok_or_else(|| error("inclusive slice end overflow", span))?;
+                    if let Some(text) = string {
+                        let len = text.chars().count();
+                        let start = match start {
+                            Some(r) => index(frame.get(*r, span)?, span)?,
+                            None => 0,
+                        };
+                        let mut end = match end {
+                            Some(r) => index(frame.get(*r, span)?, span)?,
+                            None => len,
+                        };
+                        if *inclusive {
+                            end = end
+                                .checked_add(1)
+                                .ok_or_else(|| error("inclusive slice end overflow", span))?;
+                        }
+                        if start > end || end > len {
+                            return Err(error("slice bounds out of range", span));
+                        }
+                        let result: String = text.chars().skip(start).take(end - start).collect();
+                        let v = budget.string(&result, span)?;
+                        frame.set(*dst, v, span)?;
+                    } else {
+                        let (storage, offset, len) = collection(frame.get(*base, span)?)
+                            .ok_or_else(|| error("slice base is not collection", span))?;
+                        let start = match start {
+                            Some(r) => index(frame.get(*r, span)?, span)?,
+                            None => 0,
+                        };
+                        let mut end = match end {
+                            Some(r) => index(frame.get(*r, span)?, span)?,
+                            None => len,
+                        };
+                        if *inclusive {
+                            end = end
+                                .checked_add(1)
+                                .ok_or_else(|| error("inclusive slice end overflow", span))?;
+                        }
+                        if start > end || end > len {
+                            return Err(error("slice bounds out of range", span));
+                        }
+                        let slice_len = end - start;
+                        let slice_start = offset
+                            .checked_add(start)
+                            .ok_or_else(|| error("slice offset overflow", span))?;
+                        let v = Value::Slice(SliceValue {
+                            storage: Rc::clone(&storage),
+                            start: slice_start,
+                            len: slice_len,
+                        });
+                        frame.set(*dst, v, span)?;
                     }
-                    if start > end || end > len {
-                        return Err(error("slice bounds out of range", span));
-                    }
-                    let slice_len = end - start;
-                    let slice_start = offset
-                        .checked_add(start)
-                        .ok_or_else(|| error("slice offset overflow", span))?;
-                    let v = Value::Slice(SliceValue {
-                        storage: Rc::clone(&storage),
-                        start: slice_start,
-                        len: slice_len,
-                    });
-                    frame.set(*dst, v, span)?;
                 }
                 Op::Len { dst, base } => {
                     let v = frame.get(*base, span)?;

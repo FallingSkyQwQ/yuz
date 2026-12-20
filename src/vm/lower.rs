@@ -4787,12 +4787,6 @@ impl<'a, 'b> Builder<'a, 'b> {
             inclusive,
         } = &index.kind
         {
-            if *self.ty(base) == ValueType::String {
-                return Err(LowerError::unsupported(
-                    "string slicing is not supported",
-                    span,
-                ));
-            }
             if *inclusive && end.is_none() {
                 return Err(LowerError::invalid(
                     "inclusive slice needs an end",
@@ -4801,12 +4795,14 @@ impl<'a, 'b> Builder<'a, 'b> {
             }
             let start = start.as_ref().map(|e| self.bound(e)).transpose()?;
             let end = end.as_ref().map(|e| self.bound(e)).transpose()?;
-            let dst = self.alloc(
+            let ty = if *self.ty(base) == ValueType::String {
+                ValueType::String
+            } else {
                 ValueType::Slice {
                     element: Box::new(elem),
-                },
-                span,
-            )?;
+                }
+            };
+            let dst = self.alloc(ty, span)?;
             self.emit(
                 Op::Slice {
                     dst,

@@ -1832,13 +1832,20 @@ fn validate_instruction(module: &Module, f: &Function, i: &Instruction) -> Resul
             end,
             inclusive,
         } => {
-            let element = ty(*base)?
-                .element()
-                .ok_or_else(|| err("slice base must be array or slice", span))?;
-            require(
-                matches!(ty(*dst)?, T::Slice { element: e } if e.as_ref() == element),
-                "slice destination element type mismatch",
-            )?;
+            if *ty(*base)? == T::String {
+                require(
+                    *ty(*dst)? == T::String,
+                    "string slice destination must be string",
+                )?;
+            } else {
+                let element = ty(*base)?
+                    .element()
+                    .ok_or_else(|| err("slice base must be array, slice or string", span))?;
+                require(
+                    matches!(ty(*dst)?, T::Slice { element: e } if e.as_ref() == element),
+                    "slice destination element type mismatch",
+                )?;
+            }
             for r in start.iter().chain(end.iter()) {
                 require(
                     matches!(ty(*r)?, T::Int { .. }),

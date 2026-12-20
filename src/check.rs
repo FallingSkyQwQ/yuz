@@ -2686,14 +2686,10 @@ impl Checker<'_> {
                     if integer(&index_ty) {
                         return Ok(Type::named("char"));
                     }
-                    return Err(err(
-                        if name_is(&index_ty, "Range") {
-                            "string range slicing is not supported"
-                        } else {
-                            "string index requires an integer"
-                        },
-                        index.span,
-                    ));
+                    if name_is(&index_ty, "Range") {
+                        return Ok(Type::named("string"));
+                    }
+                    return Err(err("string index requires an integer", index.span));
                 }
                 let elem =
                     element(&base).ok_or_else(|| err("indexing requires a collection", e.span))?;
