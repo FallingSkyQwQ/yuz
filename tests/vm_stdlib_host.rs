@@ -190,12 +190,15 @@ fn malformed_host_contracts_are_rejected_before_any_side_effect() {
     }
 }
 #[test]
-fn callback_hosts_remain_explicitly_unsupported_until_callable_vm_abi() {
-    let p =
-        yuz::compile_checked("func main(){std.collection.any([1],func(x int)bool{return x>0;});}")
-            .unwrap();
-    assert!(matches!(
-        lower::lower_checked(&p, "main"),
-        Err(LowerError::Unsupported(_))
-    ));
+fn callback_hosts_use_verified_vm_callable_abi() {
+    let checked = yuz::compile_checked(
+        "func main(){std.io.println(std.collection.any([1],func(x int)bool{return x>0;}));}",
+    )
+    .unwrap();
+    let module = lower::lower_checked(&checked, "main").unwrap();
+    verify::verify(&module).unwrap();
+    let actual = execute::execute(&module).unwrap();
+    let reference = yuz::runtime::execute(checked.program()).unwrap();
+    assert_eq!(actual.stdout, reference.stdout);
+    assert_eq!(actual.value.to_string(), reference.value.to_string());
 }

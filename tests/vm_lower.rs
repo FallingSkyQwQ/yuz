@@ -18,7 +18,8 @@ fn typed_numeric_loops_calls_and_casts() {
 #[test]
 fn unsupported_is_distinct_from_invalid() {
     let p =
-        yuz::compile("func main(){std.collection.any([1],func(x int)bool{return x>0;});}").unwrap();
+        yuz::compile("struct Node{children List[Node];}func main(){const node=Node{children:[]};}")
+            .unwrap();
     assert!(matches!(
         lower::lower(&p, "main"),
         Err(LowerError::Unsupported(_))

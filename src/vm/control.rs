@@ -301,11 +301,30 @@ pub(crate) fn analyze(module: &Module, f: &Function) -> Result<Flow, Diagnostic>
             }
         }
         let throws = matches!(i.op, Op::Throw { .. } | Op::ReadText { .. })
-            || matches!(&i.op, Op::HostCall { call, .. } if call.contract().throws())
-            || match i.op {
+            || match &i.op {
+                Op::HostCall { call, args, .. } => {
+                    let contract = call.contract();
+                    if let Some(index) = contract.callback_argument() {
+                        let callback_throws = args
+                            .get(index)
+                            .and_then(|r| f.registers.get(*r as usize))
+                            .is_some_and(|ty| {
+                                matches!(ty, ValueType::Function(signature) if signature.throws)
+                            });
+                        contract.throws_with_callback(callback_throws)
+                    } else {
+                        contract.throws()
+                    }
+                }
+                Op::CollectionMap { callback, .. } | Op::CollectionFilter { callback, .. } => {
+                    matches!(
+                        f.registers.get(*callback as usize),
+                        Some(ValueType::Function(signature)) if signature.throws
+                    )
+                }
                 Op::Call { function, .. } | Op::MethodCall { function, .. } => {
                     matches!(
-                        module.functions[function as usize]
+                        module.functions[*function as usize]
                             .code
                             .first()
                             .map(|i| &i.op),
@@ -313,7 +332,7 @@ pub(crate) fn analyze(module: &Module, f: &Function) -> Result<Flow, Diagnostic>
                     )
                 }
                 Op::CallValue { callee, .. } => matches!(
-                    f.registers.get(callee as usize),
+                    f.registers.get(*callee as usize),
                     Some(ValueType::Function(signature)) if signature.throws
                 ),
                 _ => false,

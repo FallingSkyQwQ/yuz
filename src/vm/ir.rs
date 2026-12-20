@@ -16,7 +16,7 @@ pub struct CallableType {
     pub return_type: Box<ValueType>,
     pub throws: bool,
 }
-fn callable_return_compatible(target: &ValueType, source: &ValueType) -> bool {
+pub(crate) fn callable_return_compatible(target: &ValueType, source: &ValueType) -> bool {
     match (target, source) {
         (ValueType::Nullable(target), ValueType::Nullable(source)) => {
             callable_return_compatible(target, source)
@@ -305,11 +305,23 @@ pub enum Op {
         resource: bool,
     },
     /// Direct typed standard helper, using the VM managed/Error cleanup ABI.
-    /// Callback helpers are rejected until a real callable ABI is available.
+    /// Callback helpers pass a callable register invoked on the managed VM ABI.
     HostCall {
         dst: Register,
         call: crate::stdlib::HostCall,
         args: Vec<Register>,
+    },
+    /// Snapshot a collection and map each element through a value callback.
+    CollectionMap {
+        dst: Register,
+        base: Register,
+        callback: Register,
+    },
+    /// Snapshot a collection and retain elements whose predicate returns true.
+    CollectionFilter {
+        dst: Register,
+        base: Register,
+        callback: Register,
     },
     /// Paired lexical region; owners are released only after its defers.
     ScopeEnter {

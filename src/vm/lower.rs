@@ -3653,12 +3653,6 @@ impl<'a, 'b> Builder<'a, 'b> {
             && let Some(call) = crate::stdlib::HostCall::from_name(name)
         {
             let contract = call.contract();
-            if contract.callback_argument().is_some() {
-                return Err(LowerError::unsupported(
-                    "standard callback requires the callable VM ABI",
-                    e.span,
-                ));
-            }
             contract
                 .check_shape(args.len(), args.iter().any(|a| a.mutable), 0)
                 .map_err(|message| LowerError::invalid(message.to_string(), e.span))?;
@@ -4096,6 +4090,77 @@ impl<'a, 'b> Builder<'a, 'b> {
                 }
                 let dst = self.alloc(self.ty(src).clone(), span)?;
                 self.emit(Op::Clone { dst, src }, span);
+                return Ok(dst);
+            }
+            if name == "map" || name == "filter" {
+                if !type_args.is_empty() {
+                    return Err(LowerError::invalid(
+                        "map/filter does not accept generic arguments",
+                        span,
+                    ));
+                }
+                if args.len() != 1 || args[0].mutable {
+                    return Err(LowerError::invalid(
+                        "map/filter requires one non-ref callback argument",
+                        span,
+                    ));
+                }
+                let base = self.receiver(base)?;
+                let base_ty = self.ty(base).clone();
+                let element = base_ty
+                    .element()
+                    .cloned()
+                    .ok_or_else(|| LowerError::invalid("map/filter requires a collection", span))?;
+                let callback = self.expr(&args[0].value, None)?;
+                let callback_ty = self.ty(callback).clone();
+                let ValueType::Function(signature) = callback_ty else {
+                    return Err(LowerError::invalid(
+                        "map/filter requires a function callback",
+                        span,
+                    ));
+                };
+                let filter = name == "filter";
+                if signature.params.len() != 1
+                    || signature.params[0].mutable
+                    || signature.params[0].ty != element
+                {
+                    return Err(LowerError::invalid(
+                        "map/filter callback parameter type/ref mode must match element type",
+                        span,
+                    ));
+                }
+                let result = if filter {
+                    if signature.return_type.as_ref() != &ValueType::Bool {
+                        return Err(LowerError::invalid(
+                            "filter callback must return bool",
+                            span,
+                        ));
+                    }
+                    ValueType::List {
+                        element: Box::new(element),
+                    }
+                } else {
+                    ValueType::List {
+                        element: signature.return_type.clone(),
+                    }
+                };
+                let dst = self.alloc(result, span)?;
+                self.emit(
+                    if filter {
+                        Op::CollectionFilter {
+                            dst,
+                            base,
+                            callback,
+                        }
+                    } else {
+                        Op::CollectionMap {
+                            dst,
+                            base,
+                            callback,
+                        }
+                    },
+                    span,
+                );
                 return Ok(dst);
             }
         }

@@ -195,12 +195,12 @@ fn execution_statistics_identify_vm_and_reference_fallback_without_polluting_std
     assert!(stats["steps"].as_u64().unwrap() > 0);
     std::fs::write(
         d.join("main.yuz"),
-        "func main(){std.io.println(std.collection.any([1],func(x int)bool{return x>0;}));}",
+        "func main(){const node=Node{children:[]};std.io.println(7);}struct Node{children List[Node];}",
     )
     .unwrap();
     let output = tool(&d, &["run", "main.yuz", "--stats"]);
     ok(&output);
-    assert_eq!(output.stdout, b"true\n");
+    assert_eq!(output.stdout, b"7\n");
     let stats: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
     assert_eq!(stats["engine"], "reference");
     assert_eq!(stats["reference_fallback"], true);

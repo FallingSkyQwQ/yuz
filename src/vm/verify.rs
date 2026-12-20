@@ -361,6 +361,13 @@ pub fn verify(module: &Module) -> Result<(), Diagnostic> {
                     "operand count",
                     instruction.span,
                 )?,
+                Op::CollectionMap { .. } | Op::CollectionFilter { .. } => bound(
+                    &mut operands,
+                    2,
+                    MAX_TOTAL,
+                    "operand count",
+                    instruction.span,
+                )?,
                 Op::ScopeEnter { owned: values, .. }
                 | Op::Defer {
                     captures: values, ..
@@ -1081,6 +1088,54 @@ fn validate_instruction(module: &Module, f: &Function, i: &Instruction) -> Resul
                 .collect::<Result<Vec<_>, _>>()?;
             super::host::validate(*call, &args, ty(*dst)?).map_err(|message| err(message, span))
         }
+        Op::CollectionMap {
+            dst,
+            base,
+            callback,
+        } => {
+            let T::List { element: expected } = ty(*dst)? else {
+                return Err(err("map destination must be List", span));
+            };
+            let element = ty(*base)?
+                .element()
+                .ok_or_else(|| err("map base must be a collection", span))?;
+            let T::Function(signature) = ty(*callback)? else {
+                return Err(err("map callback must be callable", span));
+            };
+            require(
+                signature.params.len() == 1
+                    && !signature.params[0].mutable
+                    && &signature.params[0].ty == element,
+                "map callback parameter type/ref mode must match element type",
+            )?;
+            same(expected.as_ref(), signature.return_type.as_ref())
+        }
+        Op::CollectionFilter {
+            dst,
+            base,
+            callback,
+        } => {
+            let T::List { element: expected } = ty(*dst)? else {
+                return Err(err("filter destination must be List", span));
+            };
+            let element = ty(*base)?
+                .element()
+                .ok_or_else(|| err("filter base must be a collection", span))?;
+            let T::Function(signature) = ty(*callback)? else {
+                return Err(err("filter callback must be callable", span));
+            };
+            require(
+                signature.params.len() == 1
+                    && !signature.params[0].mutable
+                    && &signature.params[0].ty == element,
+                "filter callback parameter type/ref mode must match element type",
+            )?;
+            require(
+                signature.return_type.as_ref() == &T::Bool,
+                "filter callback must return bool",
+            )?;
+            same(expected.as_ref(), element)
+        }
         Op::Builtin { dst, builtin, args } => {
             // Validate bounds even for operands of wrong-arity builtins.
             for r in args {
@@ -1110,6 +1165,8 @@ pub(crate) fn destination(op: &Op) -> Option<Register> {
         | Op::MakeClosure { dst, .. }
         | Op::CoerceCallable { dst, .. }
         | Op::CallValue { dst, .. }
+        | Op::CollectionMap { dst, .. }
+        | Op::CollectionFilter { dst, .. }
         | Op::Constant { dst, .. }
         | Op::Copy { dst, .. }
         | Op::Alias { dst, .. }
@@ -1189,6 +1246,10 @@ pub(crate) fn reads(op: &Op, mut visit: impl FnMut(Register)) {
             for src in args {
                 visit(*src);
             }
+        }
+        Op::CollectionMap { base, callback, .. } | Op::CollectionFilter { base, callback, .. } => {
+            visit(*base);
+            visit(*callback);
         }
         Op::MakeClosure { captures: args, .. }
         | Op::Defer { captures: args, .. }

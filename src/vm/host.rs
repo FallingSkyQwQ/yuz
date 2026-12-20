@@ -1,18 +1,21 @@
 //! Typed admission for direct synchronous standard host operations.
-//! Callable collection helpers wait for the managed callable ABI.
+//! Callback collection helpers admit value-mode callable signatures only.
 use super::ir::ValueType as T;
 use crate::stdlib::{HostCall, ParameterConstraint as P, ResultConstraint as R};
 pub(super) fn validate(call: HostCall, args: &[T], result: &T) -> Result<(), &'static str> {
     let contract = call.contract();
-    if contract.callback_argument().is_some() {
-        return Err("host callback requires the callable ABI");
-    }
     if args.iter().any(|ty| matches!(ty, T::Place(_))) || matches!(result, T::Place(_)) {
         return Err("host call does not accept storage locations");
     }
     if args.len() != contract.arity() {
         return Err("host argument count mismatch");
     }
+    let collection_element = args.first().and_then(|ty| ty.element()).cloned();
+    let fold_seed = if call == HostCall::CollectionFold {
+        args.get(1).cloned()
+    } else {
+        None
+    };
     for (constraint, actual) in contract.parameters.iter().zip(args) {
         let valid = match constraint {
             P::Any => true,
@@ -33,7 +36,53 @@ pub(super) fn validate(call: HostCall, args: &[T], result: &T) -> Result<(), &'s
                         }
                     )
             ),
-            _ => return Err("invalid direct host parameter contract"),
+            P::CollectionView => actual.element().is_some(),
+            P::PredicateOfFirst => {
+                let Some(element) = collection_element.as_ref() else {
+                    return Err("host collection type is unavailable");
+                };
+                let T::Function(callback) = actual else {
+                    return Err("host callback must be callable");
+                };
+                callback.params.len() == 1
+                    && !callback.params[0].mutable
+                    && &callback.params[0].ty == element
+                    && callback.return_type.as_ref() == &T::Bool
+            }
+            P::LessOfFirst => {
+                let Some(element) = collection_element.as_ref() else {
+                    return Err("host collection type is unavailable");
+                };
+                let T::Function(callback) = actual else {
+                    return Err("host callback must be callable");
+                };
+                callback.params.len() == 2
+                    && callback
+                        .params
+                        .iter()
+                        .all(|param| !param.mutable && &param.ty == element)
+                    && callback.return_type.as_ref() == &T::Bool
+            }
+            P::FoldStep => {
+                let Some(element) = collection_element.as_ref() else {
+                    return Err("host collection type is unavailable");
+                };
+                let Some(seed) = fold_seed.as_ref() else {
+                    return Err("host fold seed type is unavailable");
+                };
+                let T::Function(callback) = actual else {
+                    return Err("host callback must be callable");
+                };
+                callback.params.len() == 2
+                    && !callback.params[0].mutable
+                    && &callback.params[0].ty == seed
+                    && !callback.params[1].mutable
+                    && &callback.params[1].ty == element
+                    && super::ir::callable_return_compatible(seed, callback.return_type.as_ref())
+            }
+            P::SameAsFirst | P::NumericSameAsFirst | P::ManagedWeakTarget => {
+                return Err("invalid direct host parameter contract");
+            }
         };
         if !valid {
             return Err("host argument type mismatch");
@@ -60,8 +109,23 @@ pub(super) fn validate(call: HostCall, args: &[T], result: &T) -> Result<(), &'s
         {
             return Err("host record layout mismatch");
         }
-    } else if concrete(contract.result).as_ref() != Some(result) {
-        return Err("host result type mismatch");
+    } else {
+        let valid = match contract.result {
+            R::ElementOfFirstNullable => collection_element
+                .as_ref()
+                .is_some_and(|element| result == &T::Nullable(Box::new(element.clone()))),
+            R::ListOfFirst => collection_element.as_ref().is_some_and(|element| {
+                result
+                    == &T::List {
+                        element: Box::new(element.clone()),
+                    }
+            }),
+            R::SameAsSecond => args.get(1) == Some(result),
+            _ => concrete(contract.result).as_ref() == Some(result),
+        };
+        if !valid {
+            return Err("host result type mismatch");
+        }
     }
     Ok(())
 }

@@ -1,4 +1,5 @@
 use super::{ir::*, verify};
+mod collection;
 mod host;
 use crate::ast::{BinaryOp, Diagnostic, Span, UnaryOp};
 use crate::output::{OutputState, OutputStream};
@@ -1546,6 +1547,17 @@ enum Control {
     Handler { start: usize },
     Cleanup { saved: Pending },
 }
+#[derive(Clone, Copy)]
+enum FrameReturn {
+    Entry,
+    Register(Register),
+    HostCallback,
+}
+enum UnwindOutcome {
+    Continue,
+    Finished(Execution),
+    HostCallback(Value),
+}
 fn reserve_control(
     frame: &mut Frame,
     units: usize,
@@ -1575,15 +1587,23 @@ fn unwind(
     steps: u64,
     output: &mut OutputState,
     control_limit: Option<usize>,
-) -> Result<Option<Execution>, Diagnostic> {
+) -> Result<UnwindOutcome, Diagnostic> {
     while pending.is_some() {
         let frame = frames.last_mut().expect("unwind has an activation");
+        if matches!(
+            pending.as_ref(),
+            Some(Pending::Throw(..)) | Some(Pending::Diagnostic(_))
+        ) {
+            // A callback boundary cannot resume; discard its snapshot/results
+            // before any enclosing handler or defer observes the unwind.
+            frame.host_operation = None;
+        }
         let function = &module.functions[frame.function];
         if let Some(Pending::Jump { target, depth }) = pending {
             if frame.controls.len() == *depth {
                 frame.pc = *target;
                 *pending = None;
-                return Ok(None);
+                return Ok(UnwindOutcome::Continue);
             }
         }
         if let Some(control) = frame.controls.pop() {
@@ -1607,7 +1627,7 @@ fn unwind(
                         });
                         *units += 1;
                         frame.pc = body + 1;
-                        return Ok(None);
+                        return Ok(UnwindOutcome::Continue);
                     }
                     if let Op::ScopeEnter { owned, .. } = &function.code[start].op {
                         for &r in owned.iter().rev() {
@@ -1625,7 +1645,7 @@ fn unwind(
                         };
                         frame.set(error, value, function.code[start].span)?;
                         frame.pc = target as usize;
-                        return Ok(None);
+                        return Ok(UnwindOutcome::Continue);
                     }
                 }
                 // A failure in cleanup replaces the saved pending transfer.
@@ -1634,7 +1654,7 @@ fn unwind(
             }
             continue;
         }
-        let dst = frame.return_dst;
+        let return_target = frame.return_target;
         *live_slots -= frame.registers.len();
         let popped = frames.pop().expect("activation was just borrowed");
         // Recycle only the cleared slot buffer; dropping its values happens at
@@ -1646,24 +1666,28 @@ fn unwind(
             frame_pool.push(registers);
         }
         match pending.take().unwrap() {
-            Pending::Return(value) => {
-                if let Some(caller) = frames.last_mut() {
-                    caller.set(
-                        dst.expect("callee return destination"),
-                        value,
-                        function.span,
-                    )?;
-                    return Ok(None);
+            Pending::Return(value) => match return_target {
+                FrameReturn::Register(dst) => {
+                    let Some(caller) = frames.last_mut() else {
+                        return Err(error("callee has no caller activation", function.span));
+                    };
+                    caller.set(dst, value, function.span)?;
+                    return Ok(UnwindOutcome::Continue);
                 }
-                let stdout = output.take_stdout();
-                let stderr = output.take_stderr();
-                return Ok(Some(Execution {
-                    stdout,
-                    stderr,
-                    value,
-                    steps,
-                }));
-            }
+                FrameReturn::HostCallback => {
+                    return Ok(UnwindOutcome::HostCallback(value));
+                }
+                FrameReturn::Entry => {
+                    let stdout = output.take_stdout();
+                    let stderr = output.take_stderr();
+                    return Ok(UnwindOutcome::Finished(Execution {
+                        stdout,
+                        stderr,
+                        value,
+                        steps,
+                    }));
+                }
+            },
             Pending::Throw(value, span) if frames.is_empty() => {
                 let Value::Error(message) = value else {
                     return Err(error("invalid thrown value", span));
@@ -1677,7 +1701,7 @@ fn unwind(
             }
         }
     }
-    Ok(None)
+    Ok(UnwindOutcome::Continue)
 }
 
 fn language_error(budget: &mut Budget, parts: &[&str], span: Span) -> Result<Value, Diagnostic> {
@@ -1770,15 +1794,16 @@ struct Frame {
     function: usize,
     pc: usize,
     registers: Vec<Option<Value>>,
-    return_dst: Option<Register>,
+    return_target: FrameReturn,
     controls: Vec<Control>,
+    host_operation: Option<collection::HostOperation>,
 }
 impl Frame {
     fn new(
         function: usize,
         f: &Function,
         args: Vec<Value>,
-        return_dst: Option<Register>,
+        return_target: FrameReturn,
         span: Span,
     ) -> Result<Self, Diagnostic> {
         let mut registers = Vec::new();
@@ -1793,8 +1818,9 @@ impl Frame {
             function,
             pc: 0,
             registers,
-            return_dst,
+            return_target,
             controls: Vec::new(),
+            host_operation: None,
         })
     }
     #[inline]
@@ -1966,8 +1992,9 @@ fn enter_callable_frame(
         function: id as usize,
         pc: 0,
         registers,
-        return_dst: Some(dst),
+        return_target: FrameReturn::Register(dst),
         controls: Vec::new(),
+        host_operation: None,
     };
     frames
         .try_reserve(1)
@@ -1975,6 +2002,177 @@ fn enter_callable_frame(
     frames.push(next);
     *live_slots = next_slots;
     Ok(id)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enter_callback_frame(
+    module: &Module,
+    frames: &mut Vec<Frame>,
+    frame_pool: &mut Vec<Vec<Option<Value>>>,
+    budget: &mut Budget,
+    options: &Options,
+    live_slots: &mut usize,
+    callable: Rc<CallableValue>,
+    expected: CallableType,
+    args: collection::CallbackArgs,
+    span: Span,
+) -> Result<(), Diagnostic> {
+    if !super::ir::callable_compatible(&callable.signature, &expected) {
+        return Err(error(
+            "collection callback signature/type/ref mode mismatch",
+            span,
+        ));
+    }
+    let explicit = expected.params.len();
+    if explicit != 1 + usize::from(args.second.is_some()) {
+        return Err(error("collection callback argument count mismatch", span));
+    }
+    if expected.params.iter().any(|parameter| parameter.mutable) {
+        return Err(error("collection callback requires value parameters", span));
+    }
+    let (id, receiver, captures): (FunctionId, Option<&BoundReceiver>, Option<&Vec<Value>>) =
+        match &callable.kind {
+            CallableKind::Named {
+                function, receiver, ..
+            } => (*function, receiver.as_ref(), None),
+            CallableKind::Closure { function, captures } => (*function, None, Some(captures)),
+        };
+    let callee = module
+        .functions
+        .get(id as usize)
+        .ok_or_else(|| error("callback function ID out of bounds", span))?;
+    let offset = usize::from(receiver.is_some());
+    let capture_count = captures.map_or(0, |values| values.len());
+    if callee.params.len() != offset + explicit + capture_count {
+        return Err(error("callback parameter ABI mismatch", span));
+    }
+    if callee.params.len() > callee.registers.len() {
+        return Err(error("callback register ABI mismatch", span));
+    }
+    for (index, parameter) in expected.params.iter().enumerate() {
+        if !callable_parameter_matches(&callee.params[offset + index], parameter) {
+            return Err(error("callback parameter ABI mismatch", span));
+        }
+    }
+    let next_slots = live_slots
+        .checked_add(callee.registers.len())
+        .ok_or_else(|| error("live register count overflow", span))?;
+    check_limit(
+        frames
+            .len()
+            .checked_add(1)
+            .ok_or_else(|| error("call depth overflow", span))?,
+        options.call_depth_limit,
+        "call depth",
+        span,
+    )?;
+    check_limit(
+        next_slots,
+        options.limits.live_slots,
+        "live register count",
+        span,
+    )?;
+    let mut registers = frame_pool.pop().unwrap_or_default();
+    registers.clear();
+    if registers.capacity() < callee.registers.len() {
+        registers
+            .try_reserve_exact(callee.registers.len())
+            .map_err(|_| error("register allocation failed", span))?;
+    }
+    if let Some(receiver) = receiver {
+        let value = match &receiver.place {
+            Some(place) => Value::Place(place.clone()),
+            None => {
+                let copied = budget.copy(&receiver.snapshot, span)?;
+                Value::Place(PlaceValue::root(copied))
+            }
+        };
+        registers.push(Some(value));
+    }
+    let mut values = [Some(args.first), args.second];
+    for value in values.iter_mut() {
+        let Some(value) = value.take() else {
+            break;
+        };
+        if matches!(value, Value::Place(_)) {
+            return Err(error("callback value argument is a location handle", span));
+        }
+        registers.push(Some(value));
+    }
+    if let Some(captures) = captures {
+        for capture in captures {
+            let value = budget.copy(capture, span)?;
+            if !matches!(&value, Value::Place(_)) {
+                return Err(error("closure capture is not a location", span));
+            }
+            registers.push(Some(value));
+        }
+    }
+    registers.resize_with(callee.registers.len(), || None);
+    let next = Frame {
+        function: id as usize,
+        pc: 0,
+        registers,
+        return_target: FrameReturn::HostCallback,
+        controls: Vec::new(),
+        host_operation: None,
+    };
+    frames
+        .try_reserve(1)
+        .map_err(|_| error("call frame allocation failed", span))?;
+    frames.push(next);
+    *live_slots = next_slots;
+    Ok(())
+}
+fn drive_host_operation(
+    module: &Module,
+    frames: &mut Vec<Frame>,
+    frame_pool: &mut Vec<Vec<Option<Value>>>,
+    budget: &mut Budget,
+    options: &Options,
+    live_slots: &mut usize,
+    incoming: Option<Value>,
+) -> Result<(), Diagnostic> {
+    let mut operation = frames
+        .last_mut()
+        .ok_or_else(|| error("missing host callback owner frame", Span::default()))?
+        .host_operation
+        .take()
+        .ok_or_else(|| error("missing host callback operation", Span::default()))?;
+    let span = operation.span;
+    let step = operation.advance(incoming, budget)?;
+    match step {
+        collection::CallbackStep::Done(value) => {
+            let dst = operation.dst;
+            drop(operation);
+            frames
+                .last_mut()
+                .ok_or_else(|| error("missing host callback owner frame", span))?
+                .set(dst, value, span)?;
+            Ok(())
+        }
+        collection::CallbackStep::Call(args) => {
+            let callable = match &operation.callback {
+                Value::Function(callable) => Rc::clone(callable),
+                _ => return Err(error("collection builtin requires a callable", span)),
+            };
+            let expected = operation.expected.clone();
+            frames
+                .last_mut()
+                .ok_or_else(|| error("missing host callback owner frame", span))?
+                .host_operation = Some(operation);
+            if let Err(diagnostic) = enter_callback_frame(
+                module, frames, frame_pool, budget, options, live_slots, callable, expected, args,
+                span,
+            ) {
+                if let Some(frame) = frames.last_mut() {
+                    frame.host_operation = None;
+                }
+                return Err(diagnostic);
+            }
+            Ok(())
+        }
+    }
 }
 
 pub fn execute(module: &Module) -> Result<Execution, Diagnostic> {
@@ -2147,6 +2345,8 @@ fn execute_inner(
                             | Op::MakeClosure { .. }
                             | Op::CoerceCallable { .. }
                             | Op::CallValue { .. }
+                            | Op::CollectionMap { .. }
+                            | Op::CollectionFilter { .. }
                     )
                 })
         })
@@ -2171,7 +2371,7 @@ fn execute_inner(
         entry,
         &module.functions[entry],
         vec![],
-        None,
+        FrameReturn::Entry,
         span,
     )?);
     let mut budget = Budget {
@@ -2189,7 +2389,7 @@ fn execute_inner(
     let mut frame_pool: Vec<Vec<Option<Value>>> = Vec::new();
     loop {
         if pending.is_some() {
-            if let Some(result) = unwind(
+            match unwind(
                 module,
                 &mut frames,
                 &mut frame_pool,
@@ -2200,7 +2400,24 @@ fn execute_inner(
                 &mut output,
                 options.limits.control_records,
             )? {
-                return Ok(result);
+                UnwindOutcome::Continue => {}
+                UnwindOutcome::Finished(result) => return Ok(result),
+                UnwindOutcome::HostCallback(value) => {
+                    if let Err(diagnostic) = drive_host_operation(
+                        module,
+                        &mut frames,
+                        &mut frame_pool,
+                        &mut budget,
+                        options,
+                        &mut live_slots,
+                        Some(value),
+                    ) {
+                        pending = Some(Pending::Diagnostic(diagnostic));
+                    }
+                }
+            }
+            if pending.is_some() {
+                continue;
             }
         }
         let result = (|| -> Result<(), Diagnostic> {
@@ -2553,26 +2770,150 @@ fn execute_inner(
                         .map_err(|_| error("host argument allocation failed", span))?;
                     // Helpers borrow these handles only for this activation;
                     // no AST replay and no machine-stack locations are exposed.
-                    for src in args {
-                        host_arguments.push(frame.get(*src, span)?.clone());
-                    }
-                    let outcome = budget.host_call(
-                        *call,
-                        &host_arguments,
-                        &function.registers[*dst as usize],
-                        span,
-                        &mut output,
-                    );
-                    host_arguments.clear();
-                    if host_arguments.capacity() > ARGUMENT_RETAIN {
-                        host_arguments = Vec::new();
-                    }
-                    match outcome? {
-                        host::HostOutcome::Value(value) => frame.set(*dst, value, span)?,
-                        host::HostOutcome::Throw(value) => {
-                            pending = Some(Pending::Throw(value, span))
+                    {
+                        let caller = frames
+                            .last()
+                            .ok_or_else(|| error("missing call frame", span))?;
+                        for src in args {
+                            host_arguments.push(caller.get(*src, span)?.clone());
                         }
                     }
+                    let result_type = function.registers[*dst as usize].clone();
+                    if call.contract().callback_argument().is_some() {
+                        let argument_types = args
+                            .iter()
+                            .map(|r| function.registers[*r as usize].clone())
+                            .collect::<Vec<_>>();
+                        let operation = collection::HostOperation::from_host_call(
+                            *call,
+                            &host_arguments,
+                            &argument_types,
+                            *dst,
+                            span,
+                            &mut budget,
+                        );
+                        host_arguments.clear();
+                        if host_arguments.capacity() > ARGUMENT_RETAIN {
+                            host_arguments = Vec::new();
+                        }
+                        let operation = operation?;
+                        frames
+                            .last_mut()
+                            .ok_or_else(|| error("missing call frame", span))?
+                            .host_operation = Some(operation);
+                        drive_host_operation(
+                            module,
+                            &mut frames,
+                            &mut frame_pool,
+                            &mut budget,
+                            options,
+                            &mut live_slots,
+                            None,
+                        )?;
+                    } else {
+                        let outcome = budget.host_call(
+                            *call,
+                            &host_arguments,
+                            &result_type,
+                            span,
+                            &mut output,
+                        );
+                        host_arguments.clear();
+                        if host_arguments.capacity() > ARGUMENT_RETAIN {
+                            host_arguments = Vec::new();
+                        }
+                        match outcome? {
+                            host::HostOutcome::Value(value) => {
+                                frames
+                                    .last_mut()
+                                    .ok_or_else(|| error("missing call frame", span))?
+                                    .set(*dst, value, span)?;
+                            }
+                            host::HostOutcome::Throw(value) => {
+                                pending = Some(Pending::Throw(value, span))
+                            }
+                        }
+                    }
+                }
+                Op::CollectionMap {
+                    dst,
+                    base,
+                    callback,
+                } => {
+                    let (base_value, callback_value, base_type, result_type) = {
+                        let caller = frames
+                            .last()
+                            .ok_or_else(|| error("missing call frame", span))?;
+                        (
+                            caller.get(*base, span)?.clone(),
+                            caller.get(*callback, span)?.clone(),
+                            function.registers[*base as usize].clone(),
+                            function.registers[*dst as usize].clone(),
+                        )
+                    };
+                    let operation = collection::HostOperation::from_map_filter(
+                        false,
+                        &base_value,
+                        &callback_value,
+                        &base_type,
+                        &result_type,
+                        *dst,
+                        span,
+                        &mut budget,
+                    )?;
+                    frames
+                        .last_mut()
+                        .ok_or_else(|| error("missing call frame", span))?
+                        .host_operation = Some(operation);
+                    drive_host_operation(
+                        module,
+                        &mut frames,
+                        &mut frame_pool,
+                        &mut budget,
+                        options,
+                        &mut live_slots,
+                        None,
+                    )?;
+                }
+                Op::CollectionFilter {
+                    dst,
+                    base,
+                    callback,
+                } => {
+                    let (base_value, callback_value, base_type, result_type) = {
+                        let caller = frames
+                            .last()
+                            .ok_or_else(|| error("missing call frame", span))?;
+                        (
+                            caller.get(*base, span)?.clone(),
+                            caller.get(*callback, span)?.clone(),
+                            function.registers[*base as usize].clone(),
+                            function.registers[*dst as usize].clone(),
+                        )
+                    };
+                    let operation = collection::HostOperation::from_map_filter(
+                        true,
+                        &base_value,
+                        &callback_value,
+                        &base_type,
+                        &result_type,
+                        *dst,
+                        span,
+                        &mut budget,
+                    )?;
+                    frames
+                        .last_mut()
+                        .ok_or_else(|| error("missing call frame", span))?
+                        .host_operation = Some(operation);
+                    drive_host_operation(
+                        module,
+                        &mut frames,
+                        &mut frame_pool,
+                        &mut budget,
+                        options,
+                        &mut live_slots,
+                        None,
+                    )?;
                 }
                 Op::ScopeEnter { .. } => {
                     reserve_control(frame, control_units, options.limits.control_records, span)?;
@@ -2943,8 +3284,9 @@ fn execute_inner(
                         function: id,
                         pc: 0,
                         registers,
-                        return_dst: Some(*dst),
+                        return_target: FrameReturn::Register(*dst),
                         controls: Vec::new(),
+                        host_operation: None,
                     };
                     frames
                         .try_reserve(1)
