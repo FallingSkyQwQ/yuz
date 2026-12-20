@@ -584,10 +584,11 @@ fn eligibility_never_emits_heap_calls_or_effects_and_limits_text_after_verifying
     }
     let mut m = module(functions);
     let emission = emitter::emit(&m).unwrap();
-    // Functions 1 and 6 only call the eligible scalar unit function; the
-    // heap/effect/builtin-assert/array/float-rem functions all stay VM-side.
-    assert_eq!(emission.functions, vec![0, 1, 6]);
-    assert_eq!(emission.ir.matches("define i32").count(), 3);
+    // Functions 1 and 6 only call the eligible scalar unit function; function 4
+    // is a scalar assert, while the heap/print/array/float-rem functions all
+    // stay VM-side.
+    assert_eq!(emission.functions, vec![0, 1, 4, 6]);
+    assert_eq!(emission.ir.matches("define i32").count(), 4);
     assert!(!emission.ir.contains("heap") && !emission.ir.contains("untrusted"));
     assert_eq!(emission.ir.matches("call i32 @yuz_kernel_0(").count(), 2);
     assert!(
@@ -706,7 +707,8 @@ fn nonrecursive_scalar_call_chains_are_eligible_and_emit_direct_kernel_calls() {
         middle_body
             .contains("call i32 @yuz_kernel_1(ptr %call_args_1, ptr %call_out_1, ptr %steps)")
     );
-    assert!(middle_body.contains("call_error1:\n  store i64 1, ptr %out, align 8\n  ret i32 2"));
+    assert!(middle_body.contains("call_failed1:\n  store i64 1, ptr %out, align 8\n  ret i32 %v"));
+    assert!(!middle_body.contains("call_invalid1:") && !middle_body.contains("call_error1:"));
     assert!(middle_body.contains("call_ok1:"));
     let top_body = kernel(&emission.ir, 3);
     assert!(top_body.contains("%call_args_0 = alloca i64, i64 1, align 8"));
@@ -797,7 +799,7 @@ fn scalar_call_abi_preserves_narrow_int_bool_float_and_unit_bits() {
         .split("bb0:")
         .nth(1)
         .unwrap()
-        .split("call_error0:")
+        .split("call_failed0:")
         .next()
         .unwrap();
     for encoded in [
@@ -1176,8 +1178,17 @@ fn char_scalar_abi_constants_comparisons_and_direct_calls_emit_expected_ir() {
         call_site.contains("call i32 @yuz_kernel_4(ptr %call_args_0, ptr %call_out_0, ptr %steps)")
     );
     assert!(caller_body.contains("call_failed0:"));
-    assert!(caller_body.contains("call_invalid0:\n  store i64 0, ptr %out, align 8\n  ret i32 3"));
-    assert!(caller_body.contains("call_error0:\n  store i64 0, ptr %out, align 8\n  ret i32 2"));
+    let failed = caller_body
+        .split("call_failed0:")
+        .nth(1)
+        .unwrap()
+        .split("call_ok0:")
+        .next()
+        .unwrap();
+    assert!(failed.contains("store i64 0, ptr %out, align 8"));
+    assert!(failed.contains("ret i32 %v"));
+    assert!(!caller_body.contains("call_invalid0:"));
+    assert!(!caller_body.contains("call_error0:"));
     let call_result = caller_body
         .split("call_ok0:")
         .nth(1)
@@ -1789,4 +1800,304 @@ fn rounding_builtins_are_native_eligible_and_emit_pure_signed_zero_safe_ir() {
             emission.ir.lines().find(|line| line.contains(forbidden))
         );
     }
+}
+
+#[test]
+fn assert_and_assert_eq_emit_terminal_status_blocks_without_external_calls() {
+    let bool_ty = ValueType::Bool;
+    let unit = ValueType::Unit;
+    let assert_eq_function = |t: ValueType| {
+        function(
+            vec![t.clone(), t.clone()],
+            vec![t.clone(), t.clone(), unit.clone()],
+            unit.clone(),
+            vec![
+                Op::Builtin {
+                    dst: 2,
+                    builtin: Builtin::AssertEq,
+                    args: vec![0, 1],
+                },
+                Op::Return { src: 2 },
+            ],
+        )
+    };
+    let mut functions = vec![
+        unit_function(),
+        function(
+            vec![bool_ty.clone()],
+            vec![bool_ty.clone(), unit.clone()],
+            unit.clone(),
+            vec![
+                Op::Builtin {
+                    dst: 1,
+                    builtin: Builtin::Assert,
+                    args: vec![0],
+                },
+                Op::Return { src: 1 },
+            ],
+        ),
+    ];
+    for value in [true, false] {
+        functions.push(function(
+            vec![],
+            vec![bool_ty.clone(), unit.clone()],
+            unit.clone(),
+            vec![
+                Op::Constant {
+                    dst: 0,
+                    value: Constant::Bool(value),
+                },
+                Op::Builtin {
+                    dst: 1,
+                    builtin: Builtin::Assert,
+                    args: vec![0],
+                },
+                Op::Return { src: 1 },
+            ],
+        ));
+    }
+    functions.push(function(
+        vec![bool_ty.clone(), bool_ty.clone()],
+        vec![bool_ty.clone(), bool_ty.clone(), unit.clone(), unit.clone()],
+        unit.clone(),
+        vec![
+            Op::Builtin {
+                dst: 2,
+                builtin: Builtin::Assert,
+                args: vec![0],
+            },
+            Op::Builtin {
+                dst: 3,
+                builtin: Builtin::Assert,
+                args: vec![1],
+            },
+            Op::Return { src: 3 },
+        ],
+    ));
+    let mut id = functions.len() as u32;
+    let int_start = id;
+    for bits in [8, 16, 32, 64] {
+        for signed in [true, false] {
+            functions.push(assert_eq_function(int(bits, signed)));
+            id += 1;
+        }
+    }
+    for t in [
+        ValueType::Char,
+        ValueType::Bool,
+        ValueType::Unit,
+        ValueType::Float { bits: 32 },
+        ValueType::Float { bits: 64 },
+    ] {
+        functions.push(assert_eq_function(t));
+        id += 1;
+    }
+    let m = module(functions);
+    let emission = emitter::emit(&m).unwrap();
+    assert_eq!(
+        emission.functions,
+        (0..m.functions.len() as FunctionId).collect::<Vec<_>>()
+    );
+
+    let param_assert = kernel(&emission.ir, 1);
+    assert!(param_assert.contains("%r0 = alloca i1"));
+    assert!(param_assert.contains("br i1 %v"));
+    assert!(param_assert.contains("label %assert_ok0, label %assert_failed0"));
+    assert!(
+        param_assert.contains(
+            "assert_failed0:\n  store i64 0, ptr %out, align 8\n  ret i32 4\nassert_ok0:"
+        )
+    );
+    assert!(param_assert.contains("store i8 0, ptr %r1"));
+    assert!(param_assert.contains("br label %bb1"));
+    assert!(kernel(&emission.ir, 2).contains("store i1 true, ptr %r0"));
+    assert!(kernel(&emission.ir, 3).contains("store i1 false, ptr %r0"));
+    for constant_id in [2, 3] {
+        let body = kernel(&emission.ir, constant_id);
+        assert!(body.contains("label %assert_ok1, label %assert_failed1"));
+        assert!(body.contains(
+            "assert_failed1:\n  store i64 1, ptr %out, align 8\n  ret i32 4\nassert_ok1:"
+        ));
+        assert!(body.contains("store i8 0, ptr %r1"));
+    }
+
+    let repeated = kernel(&emission.ir, 4);
+    assert!(repeated.contains("assert_ok0:\n  store i8 0, ptr %r2\n  br label %bb1\nbb1:"));
+    assert!(repeated.contains("assert_ok1:\n  store i8 0, ptr %r3\n  br label %bb2\nbb2:"));
+    for label in [
+        "assert_ok0:",
+        "assert_failed0:",
+        "assert_ok1:",
+        "assert_failed1:",
+    ] {
+        assert_eq!(repeated.matches(label).count(), 1, "duplicate {label}");
+    }
+
+    let mut current = int_start;
+    for bits in [8, 16, 32, 64] {
+        for _ in [true, false] {
+            let body = kernel(&emission.ir, current as usize);
+            assert!(body.contains(&format!("icmp eq i{bits} ")));
+            assert!(!body.contains("fcmp "));
+            assert!(body.contains("label %assert_eq_ok0, label %assert_eq_failed0"));
+            assert!(body.contains(
+                "assert_eq_failed0:\n  store i64 0, ptr %out, align 8\n  ret i32 5\nassert_eq_ok0:"
+            ));
+            assert!(body.contains("store i8 0, ptr %r2"));
+            assert!(body.contains("br label %bb1"));
+            current += 1;
+        }
+    }
+    let char_body = kernel(&emission.ir, current as usize);
+    assert!(char_body.contains("icmp eq i32 "));
+    assert!(char_body.contains("ret i32 5"));
+    current += 1;
+    let bool_body = kernel(&emission.ir, current as usize);
+    assert!(bool_body.contains("icmp eq i1 "));
+    assert!(bool_body.contains("ret i32 5"));
+    current += 1;
+    let unit_body = kernel(&emission.ir, current as usize);
+    assert!(unit_body.contains("br i1 true, label %assert_eq_ok0, label %assert_eq_failed0"));
+    assert!(unit_body.contains("ret i32 5"));
+    assert!(!unit_body.contains("fcmp oeq"));
+    current += 1;
+    for llvm_ty in ["float", "double"] {
+        let body = kernel(&emission.ir, current as usize);
+        assert!(body.contains(&format!("fcmp oeq {llvm_ty} ")));
+        assert!(body.contains("ret i32 5"));
+        assert!(body.contains("store i8 0, ptr %r2"));
+        current += 1;
+    }
+    assert_eq!(current, id);
+
+    assert!(!emission.ir.contains("declare "));
+    assert!(!emission.ir.contains("@llvm."));
+    assert!(!emission.ir.contains("call "));
+}
+
+#[test]
+fn direct_calls_propagate_assert_and_assert_eq_statuses_without_remapping() {
+    let unit = ValueType::Unit;
+    let leaf_assert = function(
+        vec![],
+        vec![ValueType::Bool, unit.clone()],
+        unit.clone(),
+        vec![
+            Op::Constant {
+                dst: 0,
+                value: Constant::Bool(false),
+            },
+            Op::Builtin {
+                dst: 1,
+                builtin: Builtin::Assert,
+                args: vec![0],
+            },
+            Op::Return { src: 1 },
+        ],
+    );
+    let caller_assert = function(
+        vec![],
+        vec![unit.clone()],
+        unit.clone(),
+        vec![
+            Op::Call {
+                dst: 0,
+                function: 0,
+                args: vec![],
+            },
+            Op::Return { src: 0 },
+        ],
+    );
+    let leaf_assert_eq = function(
+        vec![],
+        vec![int(64, true), int(64, true), unit.clone()],
+        unit.clone(),
+        vec![
+            Op::Constant {
+                dst: 0,
+                value: Constant::Int(1),
+            },
+            Op::Constant {
+                dst: 1,
+                value: Constant::Int(2),
+            },
+            Op::Builtin {
+                dst: 2,
+                builtin: Builtin::AssertEq,
+                args: vec![0, 1],
+            },
+            Op::Return { src: 2 },
+        ],
+    );
+    let caller_assert_eq = function(
+        vec![],
+        vec![unit.clone(), unit.clone()],
+        unit.clone(),
+        vec![
+            Op::Constant {
+                dst: 0,
+                value: Constant::Unit,
+            },
+            Op::Call {
+                dst: 1,
+                function: 2,
+                args: vec![],
+            },
+            Op::Return { src: 1 },
+        ],
+    );
+    let m = module(vec![
+        leaf_assert,
+        caller_assert,
+        leaf_assert_eq,
+        caller_assert_eq,
+    ]);
+    let emission = emitter::emit(&m).unwrap();
+    assert_eq!(emission.functions, vec![0, 1, 2, 3]);
+
+    let leaf_assert_body = kernel(&emission.ir, 0);
+    assert!(
+        leaf_assert_body.contains(
+            "assert_failed1:\n  store i64 1, ptr %out, align 8\n  ret i32 4\nassert_ok1:"
+        )
+    );
+    let caller_assert_body = kernel(&emission.ir, 1);
+    let status = caller_assert_body
+        .lines()
+        .find(|line| line.contains("call i32 @yuz_kernel_0("))
+        .unwrap()
+        .split(" = ")
+        .next()
+        .unwrap()
+        .trim();
+    assert!(caller_assert_body.contains(&format!(
+        "call_failed0:\n  store i64 0, ptr %out, align 8\n  ret i32 {status}"
+    )));
+    assert!(!caller_assert_body.contains("call_error0:"));
+    assert!(!caller_assert_body.contains("call_invalid0:"));
+    assert!(!caller_assert_body.contains("ret i32 2"));
+    assert!(!caller_assert_body.contains("ret i32 3"));
+    assert!(!caller_assert_body.contains("ret i32 4"));
+
+    let leaf_assert_eq_body = kernel(&emission.ir, 2);
+    assert!(leaf_assert_eq_body.contains(
+        "assert_eq_failed2:\n  store i64 2, ptr %out, align 8\n  ret i32 5\nassert_eq_ok2:"
+    ));
+    let caller_assert_eq_body = kernel(&emission.ir, 3);
+    let status = caller_assert_eq_body
+        .lines()
+        .find(|line| line.contains("call i32 @yuz_kernel_2("))
+        .unwrap()
+        .split(" = ")
+        .next()
+        .unwrap()
+        .trim();
+    assert!(caller_assert_eq_body.contains(&format!(
+        "call_failed1:\n  store i64 1, ptr %out, align 8\n  ret i32 {status}"
+    )));
+    assert!(!caller_assert_eq_body.contains("call_error1:"));
+    assert!(!caller_assert_eq_body.contains("call_invalid1:"));
+    assert!(!caller_assert_eq_body.contains("ret i32 2"));
+    assert!(!caller_assert_eq_body.contains("ret i32 3"));
+    assert!(!caller_assert_eq_body.contains("ret i32 5"));
 }

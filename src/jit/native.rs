@@ -33,8 +33,9 @@ fn shared_api(path: &Path) -> Result<std::sync::Arc<Api>, Diagnostic> {
     Ok(api)
 }
 static TARGET_INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
-// Status: 0 success, 2 division by zero, 3 invalid Unicode scalar cast.
-// On nonzero status `out` receives the failing PC.
+// Status: 0 success, 2 division by zero, 3 invalid Unicode scalar cast,
+// 4 assertion failed, 5 assert_eq failed. On nonzero status `out` receives the
+// failing PC.
 type Kernel = unsafe extern "C" fn(*const u64, *mut u64, *mut u64) -> u32;
 fn error(message: impl Into<String>) -> Diagnostic {
     Diagnostic::new(format!("LLVM: {}", message.into()), Span::default())
@@ -359,6 +360,14 @@ impl NativeDispatcher for Dispatcher<'_> {
             3 => {
                 let span = f.code.get(out as usize).map(|i| i.span).unwrap_or(f.span);
                 Err(Diagnostic::new("LLVM: invalid Unicode scalar", span))
+            }
+            4 => {
+                let span = f.code.get(out as usize).map(|i| i.span).unwrap_or(f.span);
+                Err(Diagnostic::new("LLVM: assertion failed", span))
+            }
+            5 => {
+                let span = f.code.get(out as usize).map(|i| i.span).unwrap_or(f.span);
+                Err(Diagnostic::new("LLVM: assert_eq failed", span))
             }
             _ => Err(error(format!("unexpected kernel status {status}"))),
         }

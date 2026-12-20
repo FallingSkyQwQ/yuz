@@ -124,8 +124,16 @@ fn pure_scalar_c_for_kernel_stays_native_eligible() {
         "func sum(n int) int{var total=0;for var i=0;i<n;i+=1{total+=i;}return total;}func main(){assert_eq(sum(5),10);}",
     );
     let ids = yuz::jit::emit::eligible_functions(&m).unwrap();
-    assert_eq!(ids.len(), 1);
-    assert_eq!(m.functions[ids[0] as usize].name, "sum");
+    let names: Vec<_> = ids
+        .iter()
+        .map(|id| m.functions[*id as usize].name.as_str())
+        .collect();
+    assert_eq!(ids.len(), 2);
+    assert!(names.contains(&"sum"));
+    assert!(
+        names.contains(&"main"),
+        "main uses only scalar assert_eq and is native eligible"
+    );
 }
 #[test]
 fn packaged_c_for_source_keeps_real_vm_execution() {

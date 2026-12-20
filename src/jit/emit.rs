@@ -1,9 +1,9 @@
 //! Verified, bounded LLVM text for scalar bytecode kernels.
 //! Eligible scalar functions may make direct native calls to other eligible
 //! scalar functions in an acyclic call graph. Native scalar builtins are Abs,
-//! Sqrt, Min, Max, IsFinite, IsNaN and the rounding family Floor, Ceil, Round
-//! and Trunc; none require external libm symbols.
-//! Heap, effect, managed, unsupported and recursive operations stay
+//! Sqrt, Min, Max, IsFinite, IsNaN, Assert, AssertEq and the rounding family
+//! Floor, Ceil, Round and Trunc; none require external libm symbols. Print,
+//! Println, heap, managed, unsupported and effectful operations stay
 //! VM-executed. No execution, loader, dispatcher fallback, target selection or
 //! LLVM binding.
 use crate::{
@@ -98,6 +98,8 @@ fn scalar_candidate(f: &Function) -> bool {
                             | Builtin::Max
                             | Builtin::IsFinite
                             | Builtin::IsNaN
+                            | Builtin::Assert
+                            | Builtin::AssertEq
                             | Builtin::Floor
                             | Builtin::Ceil
                             | Builtin::Round
@@ -125,13 +127,13 @@ fn ty(ty: &ValueType) -> String {
 /// is also an eligible scalar function and the call graph is acyclic. Calls to
 /// non-scalar/unsupported targets and direct/indirect recursion decline the
 /// whole calling chain, keeping VM call-depth/stack safety intact. Supported
-/// native scalar builtins are Abs, Sqrt, Min, Max, IsFinite, IsNaN, Floor,
-/// Ceil, Round and Trunc; other builtins (including transcendental and string
-/// operations) stay VM-executed.
+/// native scalar builtins are Abs, Sqrt, Min, Max, IsFinite, IsNaN, Assert,
+/// AssertEq, Floor, Ceil, Round and Trunc; other builtins (including
+/// Print/Println, transcendental and string operations) stay VM-executed.
 /// Kernel ABI: char values use i32 Unicode scalar code points in u64 bit
 /// slots; u64 arguments carry accumulated saturating steps; i32 status is
-/// 0 success, 2 division by zero or 3 invalid Unicode scalar cast. On error
-/// out contains the failing PC.
+/// 0 success, 2 division by zero, 3 invalid Unicode scalar cast, 4 assertion
+/// failed or 5 assert_eq failed. On error out contains the failing PC.
 pub fn eligible_functions(module: &Module) -> Result<Vec<FunctionId>, Diagnostic> {
     verify::verify(module)?;
     let count = module.functions.len();
@@ -263,7 +265,7 @@ fn render(module: &Module, functions: Vec<FunctionId>) -> Result<Emission, Diagn
 
 struct Kernel<'a> {
     // Each kernel maps char registers to i32 code points and exposes the u64
-    // slot ABI documented on eligible_functions, including status 3.
+    // slot ABI documented on eligible_functions, including terminal statuses.
     f: &'a Function,
     text: &'a mut Text,
     intrinsics: &'a mut BTreeSet<String>,
@@ -454,14 +456,11 @@ impl Kernel<'_> {
                     "  br i1 {failed}, label %call_failed{pc}, label %call_ok{pc}"
                 ))?;
                 self.text.line(format_args!("call_failed{pc}:"))?;
-                let invalid = self.value(format_args!("icmp eq i32 {status}, 3"))?;
-                self.text.line(format_args!(
-                    "  br i1 {invalid}, label %call_invalid{pc}, label %call_error{pc}"
-                ))?;
-                self.text.line(format_args!("call_invalid{pc}:"))?;
-                self.status(pc, 3)?;
-                self.text.line(format_args!("call_error{pc}:"))?;
-                self.status(pc, 2)?;
+                // Propagate any callee terminal status unchanged; the caller's
+                // call PC determines the diagnostic span at this boundary.
+                self.text
+                    .line(format_args!("  store i64 {pc}, ptr %out, align 8"))?;
+                self.text.line(format_args!("  ret i32 {status}"))?;
                 self.text.line(format_args!("call_ok{pc}:"))?;
                 let raw = self.value(format_args!("load i64, ptr %call_out_{pc}, align 8"))?;
                 let target = self.f.registers[*dst as usize].clone();
@@ -477,6 +476,45 @@ impl Kernel<'_> {
                 return self.text.line(format_args!("  ret i32 0"));
             }
             Op::Builtin { dst, builtin, args } => {
+                if *builtin == Builtin::Assert {
+                    debug_assert_eq!(self.f.registers[*dst as usize], ValueType::Unit);
+                    let value = self.load(args[0])?;
+                    self.text.line(format_args!(
+                        "  br i1 {value}, label %assert_ok{pc}, label %assert_failed{pc}"
+                    ))?;
+                    self.text.line(format_args!("assert_failed{pc}:"))?;
+                    self.status(pc, 4)?;
+                    self.text.line(format_args!("assert_ok{pc}:"))?;
+                    self.store(*dst, "0")?;
+                    return self.fallthrough(pc);
+                }
+                if *builtin == Builtin::AssertEq {
+                    debug_assert_eq!(self.f.registers[*dst as usize], ValueType::Unit);
+                    let source = self.f.registers[args[0] as usize].clone();
+                    debug_assert_eq!(source, self.f.registers[args[1] as usize]);
+                    let a = self.load(args[0])?;
+                    let b = self.load(args[1])?;
+                    let equal = match &source {
+                        ValueType::Unit => "true".into(),
+                        ValueType::Bool | ValueType::Char | ValueType::Int { .. } => {
+                            let t = ty(&source);
+                            self.value(format_args!("icmp eq {t} {a}, {b}"))?
+                        }
+                        ValueType::Float { .. } => {
+                            let t = ty(&source);
+                            self.value(format_args!("fcmp oeq {t} {a}, {b}"))?
+                        }
+                        _ => unreachable!("verified scalar assert_eq operands"),
+                    };
+                    self.text.line(format_args!(
+                        "  br i1 {equal}, label %assert_eq_ok{pc}, label %assert_eq_failed{pc}"
+                    ))?;
+                    self.text.line(format_args!("assert_eq_failed{pc}:"))?;
+                    self.status(pc, 5)?;
+                    self.text.line(format_args!("assert_eq_ok{pc}:"))?;
+                    self.store(*dst, "0")?;
+                    return self.fallthrough(pc);
+                }
                 let source = self.f.registers[args[0] as usize].clone();
                 let value = match builtin {
                     Builtin::Abs => {

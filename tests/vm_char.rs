@@ -37,12 +37,12 @@ fn char_native_hooks_are_type_checked_and_scalar_functions_are_eligible() {
         .iter()
         .map(|id| module.functions[*id as usize].name.as_str())
         .collect();
-    assert_eq!(eligible.len(), 2);
+    assert_eq!(eligible.len(), 3);
     assert!(names.contains(&"identity"));
     assert!(names.contains(&"next"));
     assert!(
-        !names.contains(&"main"),
-        "main uses assert_eq, which is not a native scalar builtin"
+        names.contains(&"main"),
+        "main uses only scalar assert_eq, which is now native eligible"
     );
     assert_eq!(yuz::jit::emit::emit(&module).unwrap().functions, eligible);
     let encoded = serde_json::to_vec(&module).unwrap();
