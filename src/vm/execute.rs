@@ -1375,7 +1375,7 @@ impl Budget {
             _ => unreachable!(),
         }
     }
-    fn push(&mut self, list: &Rc<HeapList>, value: Value, span: Span) -> Result<(), Diagnostic> {
+    fn push(&mut self, list: &HeapList, value: Value, span: Span) -> Result<(), Diagnostic> {
         let storage = Rc::clone(
             &*list
                 .storage
@@ -1668,6 +1668,89 @@ impl Budget {
             Ok(value.clone())
         }
     }
+}
+// Native List bridge used by the LLVM JIT runtime wrappers. Allocations use a
+// detached default Budget (default MemoryStats/ResourceLimits and
+// Span::default()) so native List operations are not charged to VM runtime
+// budgets yet, matching the native String allocation policy. Elements in this
+// native increment are supported scalars or Strings, whose shallow Value
+// clones match VM List element copies.
+#[cfg(feature = "llvm-jit")]
+fn native_budget() -> Budget {
+    Budget {
+        stats: MemoryStats::default(),
+        limits: ResourceLimits::default(),
+        definitions: Vec::new(),
+        layouts: Default::default(),
+        enum_layouts: Default::default(),
+    }
+}
+#[cfg(feature = "llvm-jit")]
+pub(crate) fn native_list_new(values: Vec<Value>) -> Result<Value, Diagnostic> {
+    let span = Span::default();
+    let mut budget = native_budget();
+    let (mut data, receipt) = budget.values(values.len(), span)?;
+    data.extend(values);
+    let storage = Rc::new(HeapStorage {
+        data: RefCell::new(data),
+        _receipt: receipt,
+    });
+    budget.list(storage, span)
+}
+#[cfg(feature = "llvm-jit")]
+pub(crate) fn native_list_len(list: &HeapList) -> usize {
+    list.len.get()
+}
+#[cfg(feature = "llvm-jit")]
+pub(crate) fn native_list_get(list: &HeapList, index: usize) -> Result<Value, Diagnostic> {
+    let span = Span::default();
+    let storage = Rc::clone(
+        &*list
+            .storage
+            .try_borrow()
+            .map_err(|_| error("List header is borrowed", span))?,
+    );
+    let len = list.len.get();
+    if index >= len {
+        return Err(error("index out of bounds", span));
+    }
+    let data = storage
+        .try_borrow()
+        .map_err(|_| error("List backing is borrowed", span))?;
+    data.get(index)
+        .cloned()
+        .ok_or_else(|| error("invalid List backing", span))
+}
+#[cfg(feature = "llvm-jit")]
+pub(crate) fn native_list_set(
+    list: &HeapList,
+    index: usize,
+    value: Value,
+) -> Result<(), Diagnostic> {
+    let span = Span::default();
+    let storage = Rc::clone(
+        &*list
+            .storage
+            .try_borrow()
+            .map_err(|_| error("List header is borrowed", span))?,
+    );
+    let len = list.len.get();
+    if index >= len {
+        return Err(error("index out of bounds", span));
+    }
+    let mut data = storage
+        .try_borrow_mut()
+        .map_err(|_| error("List backing is borrowed", span))?;
+    let slot = data
+        .get_mut(index)
+        .ok_or_else(|| error("invalid List backing", span))?;
+    *slot = value;
+    Ok(())
+}
+#[cfg(feature = "llvm-jit")]
+pub(crate) fn native_list_push(list: &HeapList, value: Value) -> Result<(), Diagnostic> {
+    let mut budget = native_budget();
+    budget.push(list, value, Span::default())
 }
 fn string_allocation_bytes(capacity: usize, span: Span) -> Result<usize, Diagnostic> {
     capacity
@@ -4250,7 +4333,7 @@ fn execute_inner(
                     let Value::List(list) = frame.get(*base, span)? else {
                         return Err(error("push requires List", span));
                     };
-                    budget.push(list, value, span)?;
+                    budget.push(&**list, value, span)?;
                     frame.set(*dst, Value::Unit, span)?;
                 }
                 Op::Clone { dst, src } => {

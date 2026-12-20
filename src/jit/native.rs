@@ -1,7 +1,7 @@
-use super::emit;
+use super::emit::{self, ListElementKind};
 use crate::ast::{Diagnostic, Span};
 use crate::vm::{
-    execute::{self, Execution, HeapString, NativeDispatcher, Options, Value},
+    execute::{self, Execution, HeapList, HeapString, NativeDispatcher, Options, Value},
     ir::{Function, FunctionId, Module, Op, ValueType},
 };
 use libloading::Library;
@@ -38,14 +38,16 @@ fn shared_api(path: &Path) -> Result<std::sync::Arc<Api>, Diagnostic> {
     Ok(api)
 }
 static TARGET_INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
-// Host runtime wrappers for floating-point math, remainder and immutable
-// native String ownership/operations. The JIT registers these as absolute
-// symbols (@yuz_rt_*) in the main JITDylib so emitted kernels never need
-// dynamic libm symbol lookup. String handles are raw `Rc<HeapString>`
-// pointers: retain/release adjust one strong count and are null-safe, while
-// allocating helpers return a new owned pointer. Native string allocation
-// uses Rust's allocator policy and is not charged to the VM's heap/string
-// budget in this increment.
+// Host runtime wrappers for floating-point math, remainder, immutable native
+// String ownership/operations and supported native List ownership/operations.
+// The JIT registers these as absolute symbols (@yuz_rt_*) in the main JITDylib
+// so emitted kernels never need dynamic libm symbol lookup. String and List
+// handles are raw `Rc<HeapString>`/`Rc<HeapList>` pointers: retain/release
+// adjust one strong count and are null-safe, while allocating helpers return a
+// new owned pointer. Native String/List allocation uses Rust's allocator
+// policy and detached default budgets; it is not charged to the VM's
+// heap/string budget in this increment. List element slots use the
+// deterministic kind codes defined in `emit::list_kind`.
 extern "C" fn yuz_rt_sin_f64(x: f64) -> f64 {
     x.sin()
 }
@@ -283,11 +285,190 @@ extern "C" fn yuz_rt_string_replace(
     }
     owned_string(out)
 }
+// Slot codec: borrowed input bits become an owned Value for storage (String
+// slots retain one strong reference); owned Values become output slot bits
+// (String slots transfer one owned Rc reference via into_raw).
+fn decode_list_slot(bits: u64, kind: i32) -> Option<Value> {
+    Some(match emit::list_kind_spec(kind)? {
+        ListElementKind::Unit => Value::Unit,
+        ListElementKind::Bool => Value::Bool(bits != 0),
+        ListElementKind::Char => Value::Char(u32::try_from(bits).ok().and_then(char::from_u32)?),
+        ListElementKind::Int {
+            bits: width,
+            signed,
+        } => {
+            let mask = if width == 64 {
+                u64::MAX
+            } else {
+                (1u64 << width) - 1
+            };
+            Value::Int {
+                value: bits & mask,
+                bits: width,
+                signed,
+            }
+        }
+        ListElementKind::Float32 => Value::Float32(f32::from_bits(bits as u32)),
+        ListElementKind::Float64 => Value::Float64(f64::from_bits(bits)),
+        ListElementKind::String => {
+            if bits == 0 {
+                return None;
+            }
+            let pointer = bits as usize as *const HeapString;
+            unsafe { Rc::increment_strong_count(pointer) };
+            Value::String(unsafe { Rc::from_raw(pointer) })
+        }
+    })
+}
+fn encode_list_slot(value: Value, kind: i32) -> Option<u64> {
+    Some(match emit::list_kind_spec(kind)? {
+        ListElementKind::Unit => match value {
+            Value::Unit => 0,
+            _ => return None,
+        },
+        ListElementKind::Bool => match value {
+            Value::Bool(value) => u64::from(value),
+            _ => return None,
+        },
+        ListElementKind::Char => match value {
+            Value::Char(value) => u64::from(value as u32),
+            _ => return None,
+        },
+        ListElementKind::Int {
+            bits: width,
+            signed,
+        } => match value {
+            Value::Int {
+                value,
+                bits,
+                signed: is_signed,
+            } if bits == width && is_signed == signed => {
+                let mask = if width == 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << width) - 1
+                };
+                value & mask
+            }
+            _ => return None,
+        },
+        ListElementKind::Float32 => match value {
+            Value::Float32(value) => u64::from(value.to_bits()),
+            _ => return None,
+        },
+        ListElementKind::Float64 => match value {
+            Value::Float64(value) => value.to_bits(),
+            _ => return None,
+        },
+        ListElementKind::String => match value {
+            Value::String(value) => Rc::into_raw(value) as usize as u64,
+            _ => return None,
+        },
+    })
+}
+extern "C" fn yuz_rt_list_retain(ptr: *const c_void) -> *const c_void {
+    if !ptr.is_null() {
+        unsafe { Rc::increment_strong_count(ptr as *const HeapList) };
+    }
+    ptr
+}
+extern "C" fn yuz_rt_list_release(ptr: *const c_void) {
+    if !ptr.is_null() {
+        unsafe { drop(Rc::from_raw(ptr as *const HeapList)) };
+    }
+}
+extern "C" fn yuz_rt_list_new(slots: *const c_void, len: i64, kind: i32) -> *mut c_void {
+    if emit::list_kind_spec(kind).is_none() {
+        return ptr::null_mut();
+    }
+    let Ok(len) = usize::try_from(len) else {
+        return ptr::null_mut();
+    };
+    let mut values = Vec::new();
+    if values.try_reserve_exact(len).is_err() {
+        return ptr::null_mut();
+    }
+    if len > 0 {
+        if slots.is_null() {
+            return ptr::null_mut();
+        }
+        let raw = unsafe { std::slice::from_raw_parts(slots as *const i64, len) };
+        for &bits in raw {
+            let Some(value) = decode_list_slot(bits as u64, kind) else {
+                return ptr::null_mut();
+            };
+            values.push(value);
+        }
+    }
+    match execute::native_list_new(values) {
+        Ok(Value::List(list)) => Rc::into_raw(list) as *mut c_void,
+        _ => ptr::null_mut(),
+    }
+}
+extern "C" fn yuz_rt_list_len(ptr: *const c_void) -> i64 {
+    if ptr.is_null() {
+        return 0;
+    }
+    let list = unsafe { &*(ptr as *const HeapList) };
+    i64::try_from(execute::native_list_len(list)).unwrap_or(i64::MAX)
+}
+extern "C" fn yuz_rt_list_get(
+    ptr: *const c_void,
+    index: i64,
+    out_slot: *mut c_void,
+    kind: i32,
+) -> i32 {
+    if ptr.is_null() || out_slot.is_null() || emit::list_kind_spec(kind).is_none() {
+        return 1;
+    }
+    let Ok(index) = usize::try_from(index) else {
+        return 1;
+    };
+    let list = unsafe { &*(ptr as *const HeapList) };
+    let Ok(value) = execute::native_list_get(list, index) else {
+        return 1;
+    };
+    let Some(bits) = encode_list_slot(value, kind) else {
+        return 1;
+    };
+    unsafe { *(out_slot as *mut i64) = bits as i64 };
+    0
+}
+extern "C" fn yuz_rt_list_set(ptr: *const c_void, index: i64, value_slot: i64, kind: i32) -> i32 {
+    if ptr.is_null() || emit::list_kind_spec(kind).is_none() {
+        return 1;
+    }
+    let Ok(index) = usize::try_from(index) else {
+        return 1;
+    };
+    let Some(value) = decode_list_slot(value_slot as u64, kind) else {
+        return 1;
+    };
+    let list = unsafe { &*(ptr as *const HeapList) };
+    if execute::native_list_set(list, index, value).is_err() {
+        return 1;
+    }
+    0
+}
+extern "C" fn yuz_rt_list_push(ptr: *const c_void, value_slot: i64, kind: i32) -> i32 {
+    if ptr.is_null() || emit::list_kind_spec(kind).is_none() {
+        return 1;
+    }
+    let Some(value) = decode_list_slot(value_slot as u64, kind) else {
+        return 1;
+    };
+    let list = unsafe { &*(ptr as *const HeapList) };
+    if execute::native_list_push(list, value).is_err() {
+        return 1;
+    }
+    0
+}
 // Status: 0 success, 2 division by zero, 3 invalid Unicode scalar cast,
 // 4 assertion failed, 5 assert_eq failed, 6 terminal trap diagnostic whose
 // message is read from the trap instruction at the reported PC, 7 invalid or
-// out-of-bounds String index, 8 invalid or overflowed String slice bounds.
-// On nonzero status `out` receives the failing PC.
+// out-of-bounds String/List index, 8 invalid or overflowed String slice
+// bounds and 9 List construction/mutation failure. On nonzero status `out`
+// receives the failing PC.
 type Kernel = unsafe extern "C" fn(*const u64, *mut u64, *mut u64) -> u32;
 fn error(message: impl Into<String>) -> Diagnostic {
     Diagnostic::new(format!("LLVM: {}", message.into()), Span::default())
@@ -534,6 +715,36 @@ fn register_runtime_symbols(api: &Api, jit: Handle) -> Result<(), Diagnostic> {
                 as extern "C" fn(*const c_void, *const c_void, *const c_void) -> *mut c_void
                 as usize as u64,
         ),
+        (
+            c"yuz_rt_list_retain",
+            yuz_rt_list_retain as extern "C" fn(*const c_void) -> *const c_void as usize as u64,
+        ),
+        (
+            c"yuz_rt_list_release",
+            yuz_rt_list_release as extern "C" fn(*const c_void) as usize as u64,
+        ),
+        (
+            c"yuz_rt_list_new",
+            yuz_rt_list_new as extern "C" fn(*const c_void, i64, i32) -> *mut c_void as usize
+                as u64,
+        ),
+        (
+            c"yuz_rt_list_len",
+            yuz_rt_list_len as extern "C" fn(*const c_void) -> i64 as usize as u64,
+        ),
+        (
+            c"yuz_rt_list_get",
+            yuz_rt_list_get as extern "C" fn(*const c_void, i64, *mut c_void, i32) -> i32 as usize
+                as u64,
+        ),
+        (
+            c"yuz_rt_list_set",
+            yuz_rt_list_set as extern "C" fn(*const c_void, i64, i64, i32) -> i32 as usize as u64,
+        ),
+        (
+            c"yuz_rt_list_push",
+            yuz_rt_list_push as extern "C" fn(*const c_void, i64, i32) -> i32 as usize as u64,
+        ),
     ];
     let mut pairs = Vec::with_capacity(entries.len());
     for (name, address) in entries {
@@ -593,7 +804,7 @@ impl Drop for IrOwner<'_> {
         }
     }
 }
-/// Fully materialized LLVM JIT instance and its resolved scalar/String kernels.
+/// Fully materialized LLVM JIT instance and its resolved scalar/String/List kernels.
 /// This has no borrow of the source module, so a background worker can build
 /// one from an owned module clone and transfer it to the main thread.
 struct CompiledJit {
@@ -623,7 +834,7 @@ impl CompiledJit {
             return Err(error("only x64 is supported"));
         }
         if emitted.functions.is_empty() {
-            return Err(error("no eligible scalar or string functions"));
+            return Err(error("no eligible scalar, string or list functions"));
         }
         let api = shared_api(path)?;
         {
@@ -854,6 +1065,7 @@ fn value_matches(value: &Value, ty: &ValueType) -> bool {
         | (Value::Bool(_), ValueType::Bool)
         | (Value::Char(_), ValueType::Char)
         | (Value::String(_), ValueType::String)
+        | (Value::List(_), ValueType::List { .. })
         | (Value::Float32(_), ValueType::Float { bits: 32 })
         | (Value::Float64(_), ValueType::Float { bits: 64 }) => true,
         (
@@ -878,7 +1090,8 @@ fn encode(value: &Value) -> Result<u64, Diagnostic> {
         // Borrowed pointer bits: the callee entry retains its own handle, so
         // encoding never changes the argument's strong count.
         Value::String(v) => Rc::as_ptr(v) as usize as u64,
-        _ => return Err(error("native arguments must be scalar or string")),
+        Value::List(v) => Rc::as_ptr(v) as usize as u64,
+        _ => return Err(error("native arguments must be scalar, string or list")),
     })
 }
 fn decode(bits: u64, ty: &ValueType) -> Result<Value, Diagnostic> {
@@ -913,7 +1126,15 @@ fn decode(bits: u64, ty: &ValueType) -> Result<Value, Diagnostic> {
             let pointer = bits as usize as *const HeapString;
             Value::String(unsafe { Rc::from_raw(pointer) })
         }
-        _ => return Err(error("native result must be scalar or string")),
+        ValueType::List { .. } => {
+            if bits == 0 {
+                return Err(error("native list result is null"));
+            }
+            // `%out` transfers exactly one owned strong reference to us.
+            let pointer = bits as usize as *const HeapList;
+            Value::List(unsafe { Rc::from_raw(pointer) })
+        }
+        _ => return Err(error("native result must be scalar, string or list")),
     })
 }
 impl NativeDispatcher for Dispatcher<'_> {
@@ -1024,6 +1245,10 @@ fn kernel_value(f: &Function, status: u32, out: u64) -> Result<Value, Diagnostic
         8 => {
             let span = f.code.get(out as usize).map(|i| i.span).unwrap_or(f.span);
             Err(Diagnostic::new("LLVM: slice bounds out of range", span))
+        }
+        9 => {
+            let span = f.code.get(out as usize).map(|i| i.span).unwrap_or(f.span);
+            Err(Diagnostic::new("LLVM: list operation failed", span))
         }
         _ => Err(error(format!("unexpected kernel status {status}"))),
     }

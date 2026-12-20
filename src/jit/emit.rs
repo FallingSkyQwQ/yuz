@@ -1,6 +1,7 @@
-//! Verified, bounded LLVM text for scalar and immutable String bytecode
-//! kernels. Eligible scalar/string functions may make direct native calls to
-//! other eligible scalar/string functions in an acyclic call graph. Native
+//! Verified, bounded LLVM text for scalar, immutable String and supported
+//! scalar/String List bytecode kernels. Eligible scalar/string/list functions
+//! may make direct native calls to other eligible scalar/string/list functions
+//! in an acyclic call graph. Native
 //! scalar builtins are Abs, Sqrt, Min, Max, IsFinite, IsNaN, Assert,
 //! AssertEq, the rounding family Floor, Ceil, Round and Trunc, and the math
 //! builtins Pow, Sin, Cos, Tan, Asin, Acos, Atan, Atan2, Exp, Log, Log10,
@@ -10,22 +11,29 @@
 //! inclusive Unicode scalar substring), String concatenation and
 //! ordering/equality, `assert_eq`, and the string builtins Contains,
 //! StartsWith, EndsWith, IndexOf, LastIndexOf, Trim, TrimStart, TrimEnd,
-//! ToLower, ToUpper and Replace. Each String register owns one strong
-//! `Rc<HeapString>` reference: entries retain borrowed argument handles,
-//! register writes release the previous pointer, returns move ownership into
-//! `%out`, and every return/error exit releases still-owned registers.
-//! Transcendental math, float remainder and String helpers call host runtime
-//! wrapper symbols (`@yuz_rt_*`) registered as absolute symbols in the
+//! ToLower, ToUpper and Replace. Native List support covers List handles whose
+//! element type is a native scalar or String: parameters, returns, registers,
+//! List literals, `len`, `index`, `store index` and `push`. Each String or List
+//! register owns one strong managed reference: entries retain borrowed
+//! argument handles, register writes release the previous pointer, returns
+//! move ownership into `%out`, and every return/error exit releases
+//! still-owned registers. List element handles are borrowed pointer bits in
+//! slot arrays and `%out`; List allocations use detached default budgets and
+//! are not charged to VM runtime budgets yet.
+//! Transcendental math, float remainder and String/List helpers call host
+//! runtime wrapper symbols (`@yuz_rt_*`) registered as absolute symbols in the
 //! JITDylib; no direct dynamic libm lookup occurs. Trap emits terminal status
 //! 6 without embedding its message in IR: the call reads the diagnostic from
 //! the trap instruction at the reported PC, so direct native calls to
 //! trap-containing functions are declined. Print, Println, collection
-//! List/View/Array/Slice/Index/Get/Push/Clone/Join and other managed or
-//! effectful operations stay VM-executed. No execution, loader, dispatcher
-//! fallback, target selection or LLVM binding. OSR emission adds one
+//! List/View/Array/Slice/Index/Get/Push/Clone/Join operations outside the
+//! supported List subset and other managed or effectful operations stay
+//! VM-executed. No execution, loader, dispatcher fallback, target selection or
+//! LLVM binding. OSR emission adds one
 //! `@yuz_osr_{id}_{target}` entry symbol per static backward branch target of
 //! an explicitly selected function, using the same kernel ABI with every
-//! register slot decoded from `%args` and String slots retained on entry.
+//! register slot decoded from `%args` and String and List slots retained on
+//! entry.
 use crate::{
     ast::{BinaryOp, Diagnostic, Span, UnaryOp},
     vm::{ir::*, verify},
@@ -83,32 +91,181 @@ fn scalar(ty: &ValueType) -> bool {
             | ValueType::Float { bits: 32 | 64 }
     )
 }
-fn native_type(ty: &ValueType) -> bool {
+/// Deterministic kind codes shared with the native List runtime helpers.
+#[cfg(feature = "llvm-jit")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ListElementKind {
+    Unit,
+    Bool,
+    Char,
+    Int { bits: u8, signed: bool },
+    Float32,
+    Float64,
+    String,
+}
+pub(crate) fn list_kind(ty: &ValueType) -> Option<i32> {
+    Some(match ty {
+        ValueType::Unit => 0,
+        ValueType::Bool => 1,
+        ValueType::Char => 2,
+        ValueType::Int {
+            bits: 8,
+            signed: true,
+        } => 3,
+        ValueType::Int {
+            bits: 8,
+            signed: false,
+        } => 4,
+        ValueType::Int {
+            bits: 16,
+            signed: true,
+        } => 5,
+        ValueType::Int {
+            bits: 16,
+            signed: false,
+        } => 6,
+        ValueType::Int {
+            bits: 32,
+            signed: true,
+        } => 7,
+        ValueType::Int {
+            bits: 32,
+            signed: false,
+        } => 8,
+        ValueType::Int {
+            bits: 64,
+            signed: true,
+        } => 9,
+        ValueType::Int {
+            bits: 64,
+            signed: false,
+        } => 10,
+        ValueType::Float { bits: 32 } => 11,
+        ValueType::Float { bits: 64 } => 12,
+        ValueType::String => 13,
+        _ => return None,
+    })
+}
+#[cfg(feature = "llvm-jit")]
+pub(crate) fn list_kind_spec(kind: i32) -> Option<ListElementKind> {
+    Some(match kind {
+        0 => ListElementKind::Unit,
+        1 => ListElementKind::Bool,
+        2 => ListElementKind::Char,
+        3 => ListElementKind::Int {
+            bits: 8,
+            signed: true,
+        },
+        4 => ListElementKind::Int {
+            bits: 8,
+            signed: false,
+        },
+        5 => ListElementKind::Int {
+            bits: 16,
+            signed: true,
+        },
+        6 => ListElementKind::Int {
+            bits: 16,
+            signed: false,
+        },
+        7 => ListElementKind::Int {
+            bits: 32,
+            signed: true,
+        },
+        8 => ListElementKind::Int {
+            bits: 32,
+            signed: false,
+        },
+        9 => ListElementKind::Int {
+            bits: 64,
+            signed: true,
+        },
+        10 => ListElementKind::Int {
+            bits: 64,
+            signed: false,
+        },
+        11 => ListElementKind::Float32,
+        12 => ListElementKind::Float64,
+        13 => ListElementKind::String,
+        _ => return None,
+    })
+}
+fn native_element(ty: &ValueType) -> bool {
     scalar(ty) || matches!(ty, ValueType::String)
+}
+fn native_list(ty: &ValueType) -> bool {
+    matches!(ty, ValueType::List { element } if native_element(element))
+}
+fn native_collection(ty: &ValueType) -> bool {
+    matches!(ty, ValueType::String) || native_list(ty)
+}
+fn native_type(ty: &ValueType) -> bool {
+    native_element(ty) || native_list(ty)
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HandleKind {
+    String,
+    List,
+}
+impl HandleKind {
+    fn retain(self) -> &'static str {
+        match self {
+            Self::String => "yuz_rt_string_retain",
+            Self::List => "yuz_rt_list_retain",
+        }
+    }
+    fn release(self) -> &'static str {
+        match self {
+            Self::String => "yuz_rt_string_release",
+            Self::List => "yuz_rt_list_release",
+        }
+    }
+}
+fn handle_kind(ty: &ValueType) -> Option<HandleKind> {
+    match ty {
+        ValueType::String => Some(HandleKind::String),
+        ValueType::List { element } if native_element(element) => Some(HandleKind::List),
+        _ => None,
+    }
+}
+fn list_element(ty: &ValueType) -> Option<&ValueType> {
+    match ty {
+        ValueType::List { element } if native_element(element) => Some(element),
+        _ => None,
+    }
 }
 fn native_candidate(f: &Function) -> bool {
     native_type(&f.return_type)
         && f.params.iter().all(|p| native_type(&p.ty))
         && f.registers.iter().all(native_type)
         && f.code.iter().all(|i| {
-            matches!(
-                i.op,
+            let register = |r: Register| &f.registers[r as usize];
+            match &i.op {
                 Op::Drop { .. }
-                    | Op::Constant { .. }
-                    | Op::Copy { .. }
-                    | Op::Unary { .. }
-                    | Op::Binary { .. }
-                    | Op::Cast { .. }
-                    | Op::Jump { .. }
-                    | Op::Branch { .. }
-                    | Op::Call { .. }
-                    | Op::Return { .. }
-                    | Op::Len { .. }
-                    | Op::Index { .. }
-                    | Op::Slice { .. }
-                    | Op::Trap { .. }
-                    | Op::Builtin {
-                        builtin: Builtin::Abs
+                | Op::Constant { .. }
+                | Op::Copy { .. }
+                | Op::Unary { .. }
+                | Op::Cast { .. }
+                | Op::Jump { .. }
+                | Op::Branch { .. }
+                | Op::Call { .. }
+                | Op::Return { .. }
+                | Op::Trap { .. } => true,
+                Op::Binary { left, .. } => !matches!(register(*left), ValueType::List { .. }),
+                Op::Len { base, .. } => native_collection(register(*base)),
+                Op::List { dst, .. } => native_list(register(*dst)),
+                Op::Index { base, .. } => native_collection(register(*base)),
+                Op::StoreIndex { base, .. } => native_list(register(*base)),
+                Op::Push { dst, base, .. } => {
+                    native_list(register(*base)) && register(*dst) == &ValueType::Unit
+                }
+                Op::Slice { base, dst, .. } => {
+                    register(*base) == &ValueType::String && register(*dst) == &ValueType::String
+                }
+                Op::Builtin { builtin, args, .. } => {
+                    matches!(
+                        builtin,
+                        Builtin::Abs
                             | Builtin::Sqrt
                             | Builtin::Min
                             | Builtin::Max
@@ -146,9 +303,11 @@ fn native_candidate(f: &Function) -> bool {
                             | Builtin::ToLower
                             | Builtin::ToUpper
                             | Builtin::Replace,
-                        ..
-                    }
-            )
+                    ) && (*builtin != Builtin::AssertEq
+                        || !matches!(register(args[0]), ValueType::List { .. }))
+                }
+                _ => false,
+            }
         })
 }
 fn ty(ty: &ValueType) -> String {
@@ -160,17 +319,18 @@ fn ty(ty: &ValueType) -> String {
         ValueType::Float { bits: 32 } => "float".into(),
         ValueType::Float { bits: 64 } => "double".into(),
         ValueType::String => "ptr".into(),
-        _ => unreachable!("only verified scalar/string functions are emitted"),
+        ValueType::List { element } if native_element(element) => "ptr".into(),
+        _ => unreachable!("only verified scalar/string/list functions are emitted"),
     }
 }
 
 /// Verify every function before eligibility selection. Skipped functions have
 /// no kernel symbol: the parent's dispatcher may decline them with None.
-/// A scalar or immutable-String function is eligible only when every
-/// transitive direct call target is also an eligible scalar/String function
-/// and the call graph is acyclic. Calls to other types/unsupported targets and
-/// direct/indirect recursion decline the whole calling chain, keeping VM
-/// call-depth/stack safety intact. Supported native scalar builtins are Abs,
+/// A scalar, immutable-String or supported-List function is eligible only when
+/// every transitive direct call target is also an eligible scalar/String/List
+/// function and the call graph is acyclic. Calls to other types/unsupported
+/// targets and direct/indirect recursion decline the whole calling chain,
+/// keeping VM call-depth/stack safety intact. Supported native scalar builtins are Abs,
 /// Sqrt, Min, Max, IsFinite, IsNaN, Assert, AssertEq, Floor, Ceil, Round,
 /// Trunc, Pow, Sin, Cos, Tan, Asin, Acos, Atan, Atan2, Exp, Log, Log10, Log2,
 /// Sinh, Cosh and Tanh. Native String support covers String constants, `len`
@@ -179,14 +339,17 @@ fn ty(ty: &ValueType) -> String {
 /// concatenation and content equality/ordering, string `assert_eq`, and the
 /// string builtins Contains, StartsWith, EndsWith, IndexOf, LastIndexOf,
 /// Trim, TrimStart, TrimEnd, ToLower, ToUpper and Replace, backed by
-/// immutable `Rc<HeapString>` ownership helpers. The String index/slice
-/// helpers report invalid or out-of-range bounds through terminal statuses 7
-/// and 8 instead of returning a partial value. Print/Println, collection
-/// List/View/Array/Slice/Index/Get/Clone, Split/Chars/Join and other managed
-/// or effectful operations stay VM-executed. Float remainder, transcendental
-/// math and String helpers call host runtime wrappers registered as absolute
-/// symbols in the JITDylib. Trap instructions are emitted as terminal status
-/// 6.
+/// immutable `Rc<HeapString>` ownership helpers. Native List support covers
+/// List handles whose element type is a native scalar or String, List
+/// literals, `len`, `index`, `store index` and `push`, backed by
+/// `Rc<HeapList>` ownership and element-slot helpers. The String/List index,
+/// slice and list-operation helpers report invalid or out-of-range bounds
+/// through terminal statuses 7, 8 and 9 instead of returning partial values.
+/// Print/Println, collection List/View/Array/Slice/Get/Clone/Map/Filter,
+/// Split/Chars/Join and other managed or effectful operations stay
+/// VM-executed. Float remainder, transcendental math and String/List helpers
+/// call host runtime wrappers registered as absolute symbols in the JITDylib.
+/// Trap instructions are emitted as terminal status 6.
 /// A function that
 /// directly calls a trap-containing function is declined so the dispatcher can
 /// map status 6 back to the trap instruction's own PC and message; that also
@@ -196,14 +359,16 @@ fn ty(ty: &ValueType) -> String {
 /// trap-containing function remain eligible as dispatcher-called targets, and
 /// they may still directly call ordinary eligible helpers.
 /// Kernel ABI: char values use i32 Unicode scalar code points in u64 bit
-/// slots; String handles are borrowed `Rc<HeapString>` pointer bits in u64
-/// slots and `%out` (entry retains, return transfers ownership); u64 arguments
+/// slots; String handles and supported List handles are borrowed
+/// `Rc<HeapString>`/`Rc<HeapList>` pointer bits in u64 slots and `%out` (entry
+/// retains, return transfers ownership); u64 arguments
 /// carry accumulated saturating steps; i32 status is 0 success, 2 division by
 /// zero, 3 invalid Unicode scalar cast, 4 assertion failed, 5 assert_eq failed,
 /// 6 terminal trap diagnostic whose message is read from the trap instruction
-/// at the reported PC, 7 invalid or out-of-bounds String index, or 8 invalid
-/// or overflowed String slice bounds. On error out contains the failing PC and
-/// all still-owned String registers have been released.
+/// at the reported PC, 7 invalid or out-of-bounds String/List index, 8 invalid
+/// or overflowed String slice bounds, or 9 List construction/mutation failure.
+/// On error out contains the failing PC and all still-owned String and List
+/// registers have been released.
 pub fn eligible_functions(module: &Module) -> Result<Vec<FunctionId>, Diagnostic> {
     verify::verify(module)?;
     let count = module.functions.len();
@@ -424,7 +589,7 @@ fn render(
 struct Kernel<'a> {
     // Each kernel maps char registers to i32 code points and exposes the u64
     // slot ABI documented on eligible_functions, including terminal statuses.
-    // String registers hold owned Rc<HeapString> pointers; prologue/assign/
+    // String and List registers hold owned managed pointers; prologue/assign/
     // return/error paths maintain one strong reference per live register.
     f: &'a Function,
     text: &'a mut Text,
@@ -452,32 +617,35 @@ impl Kernel<'_> {
         self.text
             .line(format_args!("  store {t} {value}, ptr %r{r}"))
     }
-    fn call_release(&mut self, ptr: &str) -> Result<(), Diagnostic> {
-        self.declare("declare void @yuz_rt_string_release(ptr)");
-        self.text.line(format_args!(
-            "  call void @yuz_rt_string_release(ptr {ptr})"
-        ))?;
+    fn call_release(&mut self, ty: &ValueType, ptr: &str) -> Result<(), Diagnostic> {
+        let symbol = handle_kind(ty).expect("managed handle register").release();
+        self.declare(&format!("declare void @{symbol}(ptr)"));
+        self.text
+            .line(format_args!("  call void @{symbol}(ptr {ptr})"))?;
         Ok(())
     }
-    fn retain(&mut self, ptr: &str) -> Result<String, Diagnostic> {
-        self.declare("declare ptr @yuz_rt_string_retain(ptr)");
-        self.value(format_args!("call ptr @yuz_rt_string_retain(ptr {ptr})"))
+    fn retain(&mut self, ty: &ValueType, ptr: &str) -> Result<String, Diagnostic> {
+        let symbol = handle_kind(ty).expect("managed handle register").retain();
+        self.declare(&format!("declare ptr @{symbol}(ptr)"));
+        self.value(format_args!("call ptr @{symbol}(ptr {ptr})"))
     }
-    fn release_all_strings(&mut self, except: Option<Register>) -> Result<(), Diagnostic> {
+    fn release_all_handles(&mut self, except: Option<Register>) -> Result<(), Diagnostic> {
         for (r, register) in self.f.registers.iter().enumerate() {
-            if *register == ValueType::String && Some(r as Register) != except {
+            if handle_kind(register).is_some() && Some(r as Register) != except {
+                let register = register.clone();
                 let ptr = self.value(format_args!("load ptr, ptr %r{r}"))?;
-                self.call_release(&ptr)?;
+                self.call_release(&register, &ptr)?;
             }
         }
         Ok(())
     }
     fn release_register(&mut self, r: Register) -> Result<(), Diagnostic> {
+        let register = self.f.registers[r as usize].clone();
         let ptr = self.value(format_args!("load ptr, ptr %r{r}"))?;
-        self.call_release(&ptr)
+        self.call_release(&register, &ptr)
     }
     fn assign(&mut self, r: Register, value: &str) -> Result<(), Diagnostic> {
-        if self.f.registers[r as usize] == ValueType::String {
+        if handle_kind(&self.f.registers[r as usize]).is_some() {
             self.release_register(r)?;
         }
         self.raw_store(r, value)
@@ -545,33 +713,50 @@ impl Kernel<'_> {
         for (r, register) in self.f.registers.iter().enumerate() {
             self.text
                 .line(format_args!("  %r{r} = alloca {}", ty(register)))?;
-            if *register == ValueType::String {
-                // Every String register starts as an owned null handle so any
+            if handle_kind(register).is_some() {
+                // Every managed register starts as an owned null handle so any
                 // path that assigns, releases or releases-all never reads an
                 // uninitialized alloca.
                 self.text
                     .line(format_args!("  store ptr null, ptr %r{r}"))?;
             }
         }
-        // Per-callsite argument/result scratch lives in the entry prologue so
-        // direct calls inside loops reuse fixed stack slots instead of growing it.
+        // Per-callsite argument/result scratch and per-pc List scratch live in
+        // the entry prologue so loops reuse fixed stack slots instead of
+        // growing it.
         for (pc, instruction) in self.f.code.iter().enumerate() {
-            if let Op::Call { args, .. } = &instruction.op {
-                let count = args.len().max(1);
-                self.text.line(format_args!(
-                    "  %call_args_{pc} = alloca i64, i64 {count}, align 8"
-                ))?;
-                self.text
-                    .line(format_args!("  %call_out_{pc} = alloca i64, align 8"))?;
+            match &instruction.op {
+                Op::Call { args, .. } => {
+                    let count = args.len().max(1);
+                    self.text.line(format_args!(
+                        "  %call_args_{pc} = alloca i64, i64 {count}, align 8"
+                    ))?;
+                    self.text
+                        .line(format_args!("  %call_out_{pc} = alloca i64, align 8"))?;
+                }
+                Op::List { values, .. } => {
+                    let count = values.len().max(1);
+                    self.text.line(format_args!(
+                        "  %list_values_{pc} = alloca i64, i64 {count}, align 8"
+                    ))?;
+                }
+                Op::Index { base, .. }
+                    if list_element(&self.f.registers[*base as usize]).is_some() =>
+                {
+                    self.text
+                        .line(format_args!("  %list_index_out_{pc} = alloca i64, align 8"))?;
+                }
+                _ => {}
             }
         }
         if let Some(target) = osr_target {
             for (r, register) in self.f.registers.iter().enumerate() {
                 let pointer = self.value(format_args!("getelementptr i64, ptr %args, i64 {r}"))?;
                 let raw = self.value(format_args!("load i64, ptr {pointer}, align 8"))?;
-                if *register == ValueType::String {
+                if handle_kind(register).is_some() {
+                    let register = register.clone();
                     let borrowed = self.value(format_args!("inttoptr i64 {raw} to ptr"))?;
-                    let owned = self.retain(&borrowed)?;
+                    let owned = self.retain(&register, &borrowed)?;
                     self.raw_store(r as Register, &owned)?;
                 } else {
                     let value = self.decode(register, &raw)?;
@@ -582,12 +767,12 @@ impl Kernel<'_> {
         } else {
             for (r, parameter) in self.f.params.iter().enumerate() {
                 let r = r as Register;
-                if parameter.ty == ValueType::String {
+                if handle_kind(&parameter.ty).is_some() {
                     let pointer =
                         self.value(format_args!("getelementptr i64, ptr %args, i64 {r}"))?;
                     let raw = self.value(format_args!("load i64, ptr {pointer}, align 8"))?;
                     let borrowed = self.value(format_args!("inttoptr i64 {raw} to ptr"))?;
-                    let owned = self.retain(&borrowed)?;
+                    let owned = self.retain(&parameter.ty, &borrowed)?;
                     self.raw_store(r, &owned)?;
                 } else {
                     let value = if parameter.ty == ValueType::Unit {
@@ -626,9 +811,9 @@ impl Kernel<'_> {
         self.text.line(format_args!(""))
     }
     fn status(&mut self, pc: usize, status: u8) -> Result<(), Diagnostic> {
-        // Error exits are terminal: every still-owned String register is
+        // Error exits are terminal: every still-owned managed register is
         // released before reporting the failing PC.
-        self.release_all_strings(None)?;
+        self.release_all_handles(None)?;
         self.text
             .line(format_args!("  store i64 {pc}, ptr %out, align 8"))?;
         self.text.line(format_args!("  ret i32 {status}"))
@@ -644,9 +829,10 @@ impl Kernel<'_> {
     fn instruction(&mut self, pc: usize, op: &Op) -> Result<(), Diagnostic> {
         match op {
             Op::Drop { src } => {
-                if self.f.registers[*src as usize] == ValueType::String {
+                if handle_kind(&self.f.registers[*src as usize]).is_some() {
+                    let register = self.f.registers[*src as usize].clone();
                     let ptr = self.load(*src)?;
-                    self.call_release(&ptr)?;
+                    self.call_release(&register, &ptr)?;
                     self.raw_store(*src, "null")?;
                 } else {
                     let zero = if matches!(self.f.registers[*src as usize], ValueType::Float { .. })
@@ -690,9 +876,10 @@ impl Kernel<'_> {
                 self.assign(*dst, &value)?;
             }
             Op::Copy { dst, src } => {
+                let source = self.f.registers[*src as usize].clone();
                 let value = self.load(*src)?;
-                let value = if self.f.registers[*src as usize] == ValueType::String {
-                    self.retain(&value)?
+                let value = if handle_kind(&source).is_some() {
+                    self.retain(&source, &value)?
                 } else {
                     value
                 };
@@ -730,43 +917,165 @@ impl Kernel<'_> {
                 let value = self.cast(pc, &source, &target, &value)?;
                 self.assign(*dst, &value)?;
             }
-            Op::Len { dst, base } => {
-                debug_assert_eq!(self.f.registers[*base as usize], ValueType::String);
-                let base_ptr = self.load(*base)?;
-                self.declare("declare i64 @yuz_rt_string_char_len(ptr)");
-                let len = self.value(format_args!(
-                    "call i64 @yuz_rt_string_char_len(ptr {base_ptr})"
+            Op::List { dst, values } => {
+                let target = self.f.registers[*dst as usize].clone();
+                let element = list_element(&target)
+                    .expect("eligible List destination has a supported element type")
+                    .clone();
+                let kind = list_kind(&element).expect("supported List element kind");
+                for (slot, r) in values.iter().enumerate() {
+                    let source = self.f.registers[*r as usize].clone();
+                    let value = self.load(*r)?;
+                    let raw = self.encode(&source, &value)?;
+                    let pointer = self.value(format_args!(
+                        "getelementptr i64, ptr %list_values_{pc}, i64 {slot}"
+                    ))?;
+                    self.text
+                        .line(format_args!("  store i64 {raw}, ptr {pointer}, align 8"))?;
+                }
+                let len = values.len();
+                self.declare("declare ptr @yuz_rt_list_new(ptr, i64, i32)");
+                let created = self.value(format_args!(
+                    "call ptr @yuz_rt_list_new(ptr %list_values_{pc}, i64 {len}, i32 {kind})"
                 ))?;
-                self.assign(*dst, &len)?;
+                let failed = self.value(format_args!("icmp eq ptr {created}, null"))?;
+                self.text.line(format_args!(
+                    "  br i1 {failed}, label %list_new_failed{pc}, label %list_new_ok{pc}"
+                ))?;
+                self.text.line(format_args!("list_new_failed{pc}:"))?;
+                self.status(pc, 9)?;
+                self.text.line(format_args!("list_new_ok{pc}:"))?;
+                // The helper returns a new owned Rc handle.
+                self.assign(*dst, &created)?;
             }
             Op::Index { dst, base, index } => {
-                debug_assert_eq!(self.f.registers[*base as usize], ValueType::String);
-                debug_assert_eq!(self.f.registers[*dst as usize], ValueType::Char);
-                debug_assert!(matches!(
-                    self.f.registers[*index as usize],
-                    ValueType::Int { .. }
-                ));
+                let base_ty = self.f.registers[*base as usize].clone();
+                if base_ty == ValueType::String {
+                    debug_assert_eq!(self.f.registers[*dst as usize], ValueType::Char);
+                    debug_assert!(matches!(
+                        self.f.registers[*index as usize],
+                        ValueType::Int { .. }
+                    ));
+                    let base_ptr = self.load(*base)?;
+                    let index_value = self.load(*index)?;
+                    let index_ty = self.f.registers[*index as usize].clone();
+                    // Widen the index to i64 like a scalar cast: signed narrow
+                    // types sign-extend, unsigned types zero-extend, and 64-bit
+                    // bit patterns pass through. The helper rejects negative
+                    // signed values and any out-of-range index with a -1 sentinel.
+                    let index_value = self.cast(pc, &index_ty, &ValueType::int(), &index_value)?;
+                    self.declare("declare i64 @yuz_rt_string_char_at(ptr, i64)");
+                    let char_value = self.value(format_args!(
+                        "call i64 @yuz_rt_string_char_at(ptr {base_ptr}, i64 {index_value})"
+                    ))?;
+                    let failed = self.value(format_args!("icmp slt i64 {char_value}, 0"))?;
+                    self.text.line(format_args!(
+                        "  br i1 {failed}, label %string_index_failed{pc}, label %string_index_ok{pc}"
+                    ))?;
+                    self.text.line(format_args!("string_index_failed{pc}:"))?;
+                    self.status(pc, 7)?;
+                    self.text.line(format_args!("string_index_ok{pc}:"))?;
+                    let value = self.value(format_args!("trunc i64 {char_value} to i32"))?;
+                    self.assign(*dst, &value)?;
+                } else if let Some(element) = list_element(&base_ty).cloned() {
+                    debug_assert_eq!(self.f.registers[*dst as usize], element);
+                    debug_assert!(matches!(
+                        self.f.registers[*index as usize],
+                        ValueType::Int { .. }
+                    ));
+                    let base_ptr = self.load(*base)?;
+                    let index_value = self.load(*index)?;
+                    let index_ty = self.f.registers[*index as usize].clone();
+                    let index_value = self.cast(pc, &index_ty, &ValueType::int(), &index_value)?;
+                    let kind = list_kind(&element).expect("supported List element kind");
+                    self.declare("declare i32 @yuz_rt_list_get(ptr, i64, ptr, i32)");
+                    let status = self.value(format_args!(
+                        "call i32 @yuz_rt_list_get(ptr {base_ptr}, i64 {index_value}, ptr %list_index_out_{pc}, i32 {kind})"
+                    ))?;
+                    let failed = self.value(format_args!("icmp ne i32 {status}, 0"))?;
+                    self.text.line(format_args!(
+                        "  br i1 {failed}, label %list_index_failed{pc}, label %list_index_ok{pc}"
+                    ))?;
+                    self.text.line(format_args!("list_index_failed{pc}:"))?;
+                    self.status(pc, 7)?;
+                    self.text.line(format_args!("list_index_ok{pc}:"))?;
+                    let raw =
+                        self.value(format_args!("load i64, ptr %list_index_out_{pc}, align 8"))?;
+                    let value = self.decode(&element, &raw)?;
+                    self.assign(*dst, &value)?;
+                } else {
+                    unreachable!("eligible index base is String or List")
+                }
+            }
+            Op::StoreIndex { base, index, value } => {
+                let base_ty = self.f.registers[*base as usize].clone();
+                let element = list_element(&base_ty)
+                    .expect("eligible store base is List")
+                    .clone();
+                let kind = list_kind(&element).expect("supported List element kind");
+                debug_assert_eq!(self.f.registers[*value as usize], element);
                 let base_ptr = self.load(*base)?;
                 let index_value = self.load(*index)?;
                 let index_ty = self.f.registers[*index as usize].clone();
-                // Widen the index to i64 like a scalar cast: signed narrow
-                // types sign-extend, unsigned types zero-extend, and 64-bit
-                // bit patterns pass through. The helper rejects negative
-                // signed values and any out-of-range index with a -1 sentinel.
                 let index_value = self.cast(pc, &index_ty, &ValueType::int(), &index_value)?;
-                self.declare("declare i64 @yuz_rt_string_char_at(ptr, i64)");
-                let char_value = self.value(format_args!(
-                    "call i64 @yuz_rt_string_char_at(ptr {base_ptr}, i64 {index_value})"
+                let value_ty = self.f.registers[*value as usize].clone();
+                let source_value = self.load(*value)?;
+                let encoded = self.encode(&value_ty, &source_value)?;
+                self.declare("declare i32 @yuz_rt_list_set(ptr, i64, i64, i32)");
+                let status = self.value(format_args!(
+                    "call i32 @yuz_rt_list_set(ptr {base_ptr}, i64 {index_value}, i64 {encoded}, i32 {kind})"
                 ))?;
-                let failed = self.value(format_args!("icmp slt i64 {char_value}, 0"))?;
+                let failed = self.value(format_args!("icmp ne i32 {status}, 0"))?;
                 self.text.line(format_args!(
-                    "  br i1 {failed}, label %string_index_failed{pc}, label %string_index_ok{pc}"
+                    "  br i1 {failed}, label %list_store_failed{pc}, label %list_store_ok{pc}"
                 ))?;
-                self.text.line(format_args!("string_index_failed{pc}:"))?;
+                self.text.line(format_args!("list_store_failed{pc}:"))?;
                 self.status(pc, 7)?;
-                self.text.line(format_args!("string_index_ok{pc}:"))?;
-                let value = self.value(format_args!("trunc i64 {char_value} to i32"))?;
-                self.assign(*dst, &value)?;
+                self.text.line(format_args!("list_store_ok{pc}:"))?;
+            }
+            Op::Push { dst, base, value } => {
+                let base_ty = self.f.registers[*base as usize].clone();
+                let element = list_element(&base_ty)
+                    .expect("eligible push base is List")
+                    .clone();
+                let kind = list_kind(&element).expect("supported List element kind");
+                debug_assert_eq!(self.f.registers[*dst as usize], ValueType::Unit);
+                debug_assert_eq!(self.f.registers[*value as usize], element);
+                let base_ptr = self.load(*base)?;
+                let value_ty = self.f.registers[*value as usize].clone();
+                let source_value = self.load(*value)?;
+                let encoded = self.encode(&value_ty, &source_value)?;
+                self.declare("declare i32 @yuz_rt_list_push(ptr, i64, i32)");
+                let status = self.value(format_args!(
+                    "call i32 @yuz_rt_list_push(ptr {base_ptr}, i64 {encoded}, i32 {kind})"
+                ))?;
+                let failed = self.value(format_args!("icmp ne i32 {status}, 0"))?;
+                self.text.line(format_args!(
+                    "  br i1 {failed}, label %list_push_failed{pc}, label %list_push_ok{pc}"
+                ))?;
+                self.text.line(format_args!("list_push_failed{pc}:"))?;
+                self.status(pc, 9)?;
+                self.text.line(format_args!("list_push_ok{pc}:"))?;
+                self.assign(*dst, "0")?;
+            }
+            Op::Len { dst, base } => {
+                let base_ty = self.f.registers[*base as usize].clone();
+                if base_ty == ValueType::String {
+                    let base_ptr = self.load(*base)?;
+                    self.declare("declare i64 @yuz_rt_string_char_len(ptr)");
+                    let len = self.value(format_args!(
+                        "call i64 @yuz_rt_string_char_len(ptr {base_ptr})"
+                    ))?;
+                    self.assign(*dst, &len)?;
+                } else if list_element(&base_ty).is_some() {
+                    let base_ptr = self.load(*base)?;
+                    self.declare("declare i64 @yuz_rt_list_len(ptr)");
+                    let len =
+                        self.value(format_args!("call i64 @yuz_rt_list_len(ptr {base_ptr})"))?;
+                    self.assign(*dst, &len)?;
+                } else {
+                    unreachable!("eligible len base is String or List")
+                }
             }
             Op::Slice {
                 dst,
@@ -857,7 +1166,7 @@ impl Kernel<'_> {
                 self.text.line(format_args!("call_failed{pc}:"))?;
                 // The callee released its own registers before returning a
                 // nonzero status; release all still-owned caller registers too.
-                self.release_all_strings(None)?;
+                self.release_all_handles(None)?;
                 // Propagate any callee terminal status unchanged; the caller's
                 // call PC determines the diagnostic span at this boundary.
                 self.text
@@ -875,15 +1184,15 @@ impl Kernel<'_> {
                 let raw = self.encode(&source, &value)?;
                 self.text
                     .line(format_args!("  store i64 {raw}, ptr %out, align 8"))?;
-                let moved = if matches!(source, ValueType::String) {
+                let moved = if handle_kind(&source).is_some() {
                     // Move ownership out: clear the source slot without
-                    // releasing it, then release every other String register.
+                    // releasing it, then release every other managed register.
                     self.raw_store(*src, "null")?;
                     Some(*src)
                 } else {
                     None
                 };
-                self.release_all_strings(moved)?;
+                self.release_all_handles(moved)?;
                 return self.text.line(format_args!("  ret i32 0"));
             }
             Op::Trap { .. } => return self.status(pc, 6),
@@ -1088,7 +1397,9 @@ impl Kernel<'_> {
             ValueType::Float { bits: 64 } => {
                 self.value(format_args!("bitcast double {value} to i64"))
             }
-            ValueType::String => self.value(format_args!("ptrtoint ptr {value} to i64")),
+            ValueType::String | ValueType::List { .. } => {
+                self.value(format_args!("ptrtoint ptr {value} to i64"))
+            }
             _ => unreachable!(),
         }
     }
@@ -1106,8 +1417,10 @@ impl Kernel<'_> {
             ValueType::Float { bits: 64 } => {
                 self.value(format_args!("bitcast i64 {raw} to double"))
             }
-            ValueType::String => self.value(format_args!("inttoptr i64 {raw} to ptr")),
-            _ => unreachable!("only verified scalar/string result types are decoded"),
+            ValueType::String | ValueType::List { .. } => {
+                self.value(format_args!("inttoptr i64 {raw} to ptr"))
+            }
+            _ => unreachable!("only verified scalar/string/list result types are decoded"),
         }
     }
     fn cast(
@@ -1118,10 +1431,11 @@ impl Kernel<'_> {
         value: &str,
     ) -> Result<String, Diagnostic> {
         if source == target {
-            if matches!(source, ValueType::String) {
-                // Same-type String casts copy the handle like Op::Copy:
-                // retain produces the destination's own reference.
-                return self.retain(value);
+            if handle_kind(source).is_some() {
+                // Same-type managed casts copy the handle like Op::Copy:
+                // retain produces the destination's own reference. List copies
+                // are shallow Rc clones of the same heap header.
+                return self.retain(source, value);
             }
             return Ok(value.into());
         }

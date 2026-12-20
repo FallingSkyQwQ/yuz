@@ -3416,16 +3416,17 @@ fn print_list_view_alias_and_list_string_functions_stay_vm_ineligible() {
             Op::Return { src: 2 },
         ],
     );
-    let list = function(
+    let list_alias = function(
         vec![],
-        vec![integer_list.clone()],
+        vec![integer_list.clone(), integer_list.clone()],
         integer_list.clone(),
         vec![
             Op::List {
                 dst: 0,
                 values: vec![],
             },
-            Op::Return { src: 0 },
+            Op::Alias { dst: 1, src: 0 },
+            Op::Return { src: 1 },
         ],
     );
     let slice_view = function(
@@ -3451,7 +3452,7 @@ fn print_list_view_alias_and_list_string_functions_stay_vm_ineligible() {
         ],
     );
     let m = module(vec![
-        println, print, alias, split, chars, clone_list, join, list, slice_view,
+        println, print, alias, split, chars, clone_list, join, list_alias, slice_view,
     ]);
     assert!(emitter::eligible_functions(&m).unwrap().is_empty());
     let emission = emitter::emit(&m).unwrap();
@@ -3698,4 +3699,580 @@ fn string_index_and_slice_emit_pointer_helpers_and_status_paths() {
         release < store && alias_ok[store..].contains("ptr %r0"),
         "in-place slice assignment releases the old base pointer only after the helper returns"
     );
+}
+
+#[test]
+fn list_kind_codes_and_empty_literal_emit_managed_pointer_abi() {
+    let kinds = vec![
+        (ValueType::Unit, 0),
+        (ValueType::Bool, 1),
+        (ValueType::Char, 2),
+        (int(8, true), 3),
+        (int(8, false), 4),
+        (int(16, true), 5),
+        (int(16, false), 6),
+        (int(32, true), 7),
+        (int(32, false), 8),
+        (int(64, true), 9),
+        (int(64, false), 10),
+        (ValueType::Float { bits: 32 }, 11),
+        (ValueType::Float { bits: 64 }, 12),
+        (ValueType::String, 13),
+    ];
+    let mut functions = vec![unit_function()];
+    let first = functions.len() as FunctionId;
+    for (element, _) in &kinds {
+        let list = ValueType::List {
+            element: Box::new(element.clone()),
+        };
+        functions.push(function(
+            vec![],
+            vec![list.clone()],
+            list,
+            vec![
+                Op::List {
+                    dst: 0,
+                    values: vec![],
+                },
+                Op::Return { src: 0 },
+            ],
+        ));
+    }
+    let m = module(functions);
+    let mut expected = vec![0];
+    expected.extend(first..first + kinds.len() as FunctionId);
+    assert_eq!(emitter::eligible_functions(&m).unwrap(), expected);
+    let emission = emitter::emit(&m).unwrap();
+    assert_eq!(emission.functions, expected);
+    for declaration in [
+        "declare ptr @yuz_rt_list_new(ptr, i64, i32)",
+        "declare void @yuz_rt_list_release(ptr)",
+    ] {
+        assert_eq!(
+            emission.ir.matches(declaration).count(),
+            1,
+            "missing or duplicate {declaration}"
+        );
+    }
+    for (offset, (_, code)) in kinds.iter().enumerate() {
+        let body = kernel(&emission.ir, first as usize + offset);
+        assert!(body.contains("%r0 = alloca ptr"));
+        assert!(body.contains("store ptr null, ptr %r0"));
+        assert!(body.contains("%list_values_0 = alloca i64, i64 1, align 8"));
+        assert!(body.contains(&format!(
+            "call ptr @yuz_rt_list_new(ptr %list_values_0, i64 0, i32 {code})"
+        )));
+        let failed = body
+            .split("list_new_failed0:")
+            .nth(1)
+            .unwrap()
+            .split("list_new_ok0:")
+            .next()
+            .unwrap();
+        assert!(failed.contains("call void @yuz_rt_list_release(ptr "));
+        assert!(failed.contains("store i64 0, ptr %out, align 8\n  ret i32 9"));
+        let ok = body.split("list_new_ok0:").nth(1).unwrap();
+        let release = ok.find("call void @yuz_rt_list_release(ptr ").unwrap();
+        let store = ok.find("store ptr ").unwrap();
+        assert!(
+            release < store && ok[store..].contains("ptr %r0"),
+            "List literal assignment releases the previous pointer before storing the new owned handle"
+        );
+        assert!(body.contains("store ptr null, ptr %r0"));
+        assert!(body.contains("ret i32 0"));
+    }
+}
+
+#[test]
+fn list_operations_emit_slots_helpers_kinds_and_combined_ownership_exits() {
+    let int_ty = int(64, true);
+    let int_list = ValueType::List {
+        element: Box::new(int_ty.clone()),
+    };
+    let string = ValueType::String;
+    let unit = ValueType::Unit;
+    let list_ops = function(
+        vec![
+            int_list.clone(),
+            int_ty.clone(),
+            int_ty.clone(),
+            string.clone(),
+        ],
+        vec![
+            int_list.clone(),
+            int_ty.clone(),
+            int_ty.clone(),
+            string.clone(),
+            int_list.clone(),
+            int_ty.clone(),
+            int_ty.clone(),
+            unit.clone(),
+            string.clone(),
+            int_list.clone(),
+        ],
+        int_list.clone(),
+        vec![
+            Op::List {
+                dst: 4,
+                values: vec![1, 2],
+            },
+            Op::Len { dst: 5, base: 4 },
+            Op::Index {
+                dst: 6,
+                base: 4,
+                index: 1,
+            },
+            Op::StoreIndex {
+                base: 4,
+                index: 1,
+                value: 2,
+            },
+            Op::Push {
+                dst: 7,
+                base: 4,
+                value: 2,
+            },
+            Op::Builtin {
+                dst: 8,
+                builtin: Builtin::ToUpper,
+                args: vec![3],
+            },
+            Op::Cast { dst: 9, src: 4 },
+            Op::Drop { src: 9 },
+            Op::Return { src: 4 },
+        ],
+    );
+    let list_copy = function(
+        vec![int_list.clone()],
+        vec![int_list.clone(), int_list.clone()],
+        int_list.clone(),
+        vec![Op::Copy { dst: 1, src: 0 }, Op::Return { src: 1 }],
+    );
+    let mut m = module(vec![list_ops, list_copy, unit_function()]);
+    m.entry = 2;
+    assert_eq!(emitter::eligible_functions(&m).unwrap(), vec![0, 1, 2]);
+    let emission = emitter::emit(&m).unwrap();
+    for declaration in [
+        "declare ptr @yuz_rt_list_retain(ptr)",
+        "declare void @yuz_rt_list_release(ptr)",
+        "declare ptr @yuz_rt_list_new(ptr, i64, i32)",
+        "declare i64 @yuz_rt_list_len(ptr)",
+        "declare i32 @yuz_rt_list_get(ptr, i64, ptr, i32)",
+        "declare i32 @yuz_rt_list_set(ptr, i64, i64, i32)",
+        "declare i32 @yuz_rt_list_push(ptr, i64, i32)",
+        "declare ptr @yuz_rt_string_retain(ptr)",
+        "declare void @yuz_rt_string_release(ptr)",
+        "declare ptr @yuz_rt_string_to_upper(ptr)",
+    ] {
+        assert_eq!(
+            emission.ir.matches(declaration).count(),
+            1,
+            "missing or duplicate {declaration}"
+        );
+    }
+    let body = kernel(&emission.ir, 0);
+    for r in [0, 3, 4, 8, 9] {
+        assert!(body.contains(&format!("%r{r} = alloca ptr")));
+        assert!(body.contains(&format!("store ptr null, ptr %r{r}")));
+    }
+    assert_eq!(
+        body.matches("call ptr @yuz_rt_list_retain(ptr ").count(),
+        2,
+        "entry retains the List parameter and same-type Cast retains for the alias"
+    );
+    assert_eq!(
+        body.matches("call ptr @yuz_rt_string_retain(ptr ").count(),
+        1,
+        "entry retains the String parameter"
+    );
+    assert!(body.contains("%list_values_0 = alloca i64, i64 2, align 8"));
+    assert!(body.contains("%list_index_out_2 = alloca i64, align 8"));
+    assert!(
+        body.find("%list_index_out_2 = alloca").unwrap() < body.find("br label %bb0").unwrap(),
+        "List scratch slots are allocated in the entry prologue"
+    );
+    assert!(body.contains("call ptr @yuz_rt_list_new(ptr %list_values_0, i64 2, i32 9)"));
+    assert!(body.contains("getelementptr i64, ptr %list_values_0, i64 0"));
+    assert!(body.contains("getelementptr i64, ptr %list_values_0, i64 1"));
+    assert!(body.contains("call i64 @yuz_rt_list_len(ptr "));
+    assert!(body.contains("call i32 @yuz_rt_list_get(ptr "));
+    assert!(body.contains("ptr %list_index_out_2, i32 9)"));
+    assert!(body.contains("load i64, ptr %list_index_out_2, align 8"));
+    assert!(body.contains("call i32 @yuz_rt_list_set(ptr "));
+    assert!(body.contains("call i32 @yuz_rt_list_push(ptr "));
+
+    let failed_new = body
+        .split("list_new_failed0:")
+        .nth(1)
+        .unwrap()
+        .split("list_new_ok0:")
+        .next()
+        .unwrap();
+    assert_eq!(
+        failed_new
+            .matches("call void @yuz_rt_list_release(ptr ")
+            .count(),
+        3
+    );
+    assert_eq!(
+        failed_new
+            .matches("call void @yuz_rt_string_release(ptr ")
+            .count(),
+        2
+    );
+    assert!(failed_new.contains("store i64 0, ptr %out, align 8\n  ret i32 9"));
+    let failed_index = body
+        .split("list_index_failed2:")
+        .nth(1)
+        .unwrap()
+        .split("list_index_ok2:")
+        .next()
+        .unwrap();
+    assert_eq!(
+        failed_index
+            .matches("call void @yuz_rt_list_release(ptr ")
+            .count(),
+        3
+    );
+    assert_eq!(
+        failed_index
+            .matches("call void @yuz_rt_string_release(ptr ")
+            .count(),
+        2
+    );
+    assert!(
+        failed_index.rfind("call void @yuz_rt_").unwrap()
+            < failed_index.find("store i64 2, ptr %out").unwrap()
+    );
+    assert!(failed_index.contains("ret i32 7"));
+    let failed_store = body
+        .split("list_store_failed3:")
+        .nth(1)
+        .unwrap()
+        .split("list_store_ok3:")
+        .next()
+        .unwrap();
+    assert_eq!(
+        failed_store
+            .matches("call void @yuz_rt_list_release(ptr ")
+            .count(),
+        3
+    );
+    assert_eq!(
+        failed_store
+            .matches("call void @yuz_rt_string_release(ptr ")
+            .count(),
+        2
+    );
+    assert!(failed_store.contains("store i64 3, ptr %out, align 8\n  ret i32 7"));
+    let failed_push = body
+        .split("list_push_failed4:")
+        .nth(1)
+        .unwrap()
+        .split("list_push_ok4:")
+        .next()
+        .unwrap();
+    assert_eq!(
+        failed_push
+            .matches("call void @yuz_rt_list_release(ptr ")
+            .count(),
+        3
+    );
+    assert_eq!(
+        failed_push
+            .matches("call void @yuz_rt_string_release(ptr ")
+            .count(),
+        2
+    );
+    assert!(failed_push.contains("store i64 4, ptr %out, align 8\n  ret i32 9"));
+    let ok_push = body.split("list_push_ok4:").nth(1).unwrap();
+    assert!(ok_push.contains("store i8 0, ptr %r7"));
+
+    let drop = body
+        .split("bb7:")
+        .nth(1)
+        .unwrap()
+        .split("bb8:")
+        .next()
+        .unwrap();
+    assert!(drop.contains("call void @yuz_rt_list_release(ptr "));
+    assert!(drop.contains("store ptr null, ptr %r9"));
+    let ret = body.split("bb8:").nth(1).unwrap();
+    assert!(ret.contains("store ptr null, ptr %r4"));
+    assert_eq!(
+        ret.matches("call void @yuz_rt_list_release(ptr ").count(),
+        2,
+        "Return releases all other List registers"
+    );
+    assert_eq!(
+        ret.matches("call void @yuz_rt_string_release(ptr ").count(),
+        2,
+        "Return releases all String registers"
+    );
+    assert!(
+        ret.rfind("call void @yuz_rt_").unwrap() < ret.find("ret i32 0").unwrap(),
+        "Return releases every other live managed handle before returning"
+    );
+    let copy_body = kernel(&emission.ir, 1);
+    assert_eq!(
+        copy_body
+            .matches("call ptr @yuz_rt_list_retain(ptr ")
+            .count(),
+        2,
+        "entry and Copy both retain List handles"
+    );
+    assert!(copy_body.contains("call void @yuz_rt_list_release(ptr "));
+}
+
+#[test]
+fn list_osr_entry_retains_list_and_string_register_slots() {
+    let int_ty = int(64, true);
+    let int_list = ValueType::List {
+        element: Box::new(int_ty.clone()),
+    };
+    let string = ValueType::String;
+    let loop_function = function(
+        vec![int_list.clone(), string.clone(), int_ty.clone()],
+        vec![
+            int_list.clone(),
+            string.clone(),
+            int_ty.clone(),
+            int_ty.clone(),
+            int_ty.clone(),
+            ValueType::Bool,
+            int_ty.clone(),
+        ],
+        int_ty.clone(),
+        vec![
+            Op::Constant {
+                dst: 3,
+                value: Constant::Int(0),
+            },
+            Op::Constant {
+                dst: 4,
+                value: Constant::Int(1),
+            },
+            Op::Binary {
+                dst: 5,
+                op: B::Lt,
+                left: 3,
+                right: 2,
+            },
+            Op::Branch {
+                condition: 5,
+                if_true: 4,
+                if_false: 7,
+            },
+            Op::Binary {
+                dst: 3,
+                op: B::Add,
+                left: 3,
+                right: 4,
+            },
+            Op::Len { dst: 6, base: 0 },
+            Op::Jump { target: 2 },
+            Op::Return { src: 3 },
+        ],
+    );
+    let mut m = module(vec![loop_function, unit_function()]);
+    m.entry = 1;
+    let emission = emitter::emit_function_with_osr(&m, 0).unwrap();
+    assert_eq!(emission.functions, vec![0]);
+    assert_eq!(emission.osr, vec![(0, 2)]);
+    for declaration in [
+        "declare ptr @yuz_rt_list_retain(ptr)",
+        "declare void @yuz_rt_list_release(ptr)",
+        "declare ptr @yuz_rt_string_retain(ptr)",
+        "declare void @yuz_rt_string_release(ptr)",
+        "declare i64 @yuz_rt_list_len(ptr)",
+    ] {
+        assert_eq!(
+            emission.ir.matches(declaration).count(),
+            1,
+            "missing or duplicate {declaration}"
+        );
+    }
+    let body = kernel(&emission.ir, 0);
+    assert!(body.contains("call ptr @yuz_rt_list_retain(ptr "));
+    assert!(body.contains("call ptr @yuz_rt_string_retain(ptr "));
+    assert!(body.contains("call i64 @yuz_rt_list_len(ptr "));
+    let osr_body = emission
+        .ir
+        .split("define i32 @yuz_osr_0_2(")
+        .nth(1)
+        .unwrap()
+        .split("}\n")
+        .next()
+        .unwrap();
+    assert_eq!(
+        osr_body
+            .matches("getelementptr i64, ptr %args, i64 ")
+            .count(),
+        7,
+        "every register slot is decoded at OSR entry"
+    );
+    assert_eq!(
+        osr_body.matches("inttoptr i64 ").count(),
+        2,
+        "List and String OSR slots both decode borrowed handles"
+    );
+    assert_eq!(
+        osr_body
+            .matches("call ptr @yuz_rt_list_retain(ptr ")
+            .count(),
+        1
+    );
+    assert_eq!(
+        osr_body
+            .matches("call ptr @yuz_rt_string_retain(ptr ")
+            .count(),
+        1
+    );
+    assert!(osr_body.contains("%r0 = alloca ptr"));
+    assert!(osr_body.contains("store ptr null, ptr %r0"));
+    assert!(osr_body.contains("store ptr null, ptr %r1"));
+    assert!(osr_body.contains("  br label %bb2\n"));
+}
+
+#[test]
+fn unsupported_list_ops_element_types_and_assert_eq_stay_vm_ineligible() {
+    let int_ty = int(64, true);
+    let int_list = ValueType::List {
+        element: Box::new(int_ty.clone()),
+    };
+    let nullable_int = ValueType::Nullable(Box::new(int_ty.clone()));
+    let int_slice = ValueType::Slice {
+        element: Box::new(int_ty.clone()),
+    };
+    let weak_list = ValueType::Weak {
+        target: Box::new(int_list.clone()),
+    };
+    let nested_list = ValueType::List {
+        element: Box::new(int_list.clone()),
+    };
+    let nullable_element_list = ValueType::List {
+        element: Box::new(nullable_int.clone()),
+    };
+    let array_element_list = ValueType::List {
+        element: Box::new(ValueType::Array {
+            element: Box::new(int_ty.clone()),
+            len: 1,
+        }),
+    };
+    let unit = ValueType::Unit;
+    let list_pop = function(
+        vec![int_list.clone()],
+        vec![int_list.clone(), nullable_int.clone()],
+        nullable_int.clone(),
+        vec![Op::Pop { dst: 1, base: 0 }, Op::Return { src: 1 }],
+    );
+    let list_get = function(
+        vec![int_list.clone(), int_ty.clone()],
+        vec![int_list.clone(), int_ty.clone(), nullable_int.clone()],
+        nullable_int,
+        vec![
+            Op::Get {
+                dst: 2,
+                base: 0,
+                index: 1,
+            },
+            Op::Return { src: 2 },
+        ],
+    );
+    let list_slice = function(
+        vec![int_list.clone()],
+        vec![int_list.clone(), int_slice.clone()],
+        int_slice.clone(),
+        vec![
+            Op::Slice {
+                dst: 1,
+                base: 0,
+                start: None,
+                end: None,
+                inclusive: false,
+            },
+            Op::Return { src: 1 },
+        ],
+    );
+    let list_clone = function(
+        vec![int_list.clone()],
+        vec![int_list.clone(), int_list.clone()],
+        int_list.clone(),
+        vec![Op::Clone { dst: 1, src: 0 }, Op::Return { src: 1 }],
+    );
+    let list_snapshot = function(
+        vec![int_list.clone()],
+        vec![int_list.clone(), int_slice.clone()],
+        int_slice,
+        vec![Op::Snapshot { dst: 1, src: 0 }, Op::Return { src: 1 }],
+    );
+    let list_weak = function(
+        vec![int_list.clone()],
+        vec![int_list.clone(), weak_list.clone()],
+        weak_list,
+        vec![Op::WeakNew { dst: 1, src: 0 }, Op::Return { src: 1 }],
+    );
+    let list_assert_eq = function(
+        vec![int_list.clone(), int_list.clone()],
+        vec![int_list.clone(), int_list.clone(), unit.clone()],
+        unit,
+        vec![
+            Op::Builtin {
+                dst: 2,
+                builtin: Builtin::AssertEq,
+                args: vec![0, 1],
+            },
+            Op::Return { src: 2 },
+        ],
+    );
+    let list_eq = function(
+        vec![int_list.clone(), int_list.clone()],
+        vec![int_list.clone(), int_list.clone(), ValueType::Bool],
+        ValueType::Bool,
+        vec![
+            Op::Binary {
+                dst: 2,
+                op: B::Eq,
+                left: 0,
+                right: 1,
+            },
+            Op::Return { src: 2 },
+        ],
+    );
+    let nested_list_copy = function(
+        vec![nested_list.clone()],
+        vec![nested_list.clone(), nested_list.clone()],
+        nested_list,
+        vec![Op::Copy { dst: 1, src: 0 }, Op::Return { src: 1 }],
+    );
+    let nullable_element_copy = function(
+        vec![nullable_element_list.clone()],
+        vec![nullable_element_list.clone(), nullable_element_list.clone()],
+        nullable_element_list,
+        vec![Op::Copy { dst: 1, src: 0 }, Op::Return { src: 1 }],
+    );
+    let array_element_copy = function(
+        vec![array_element_list.clone()],
+        vec![array_element_list.clone(), array_element_list.clone()],
+        array_element_list,
+        vec![Op::Copy { dst: 1, src: 0 }, Op::Return { src: 1 }],
+    );
+    let m = module(vec![
+        unit_function(),
+        list_pop,
+        list_get,
+        list_slice,
+        list_clone,
+        list_snapshot,
+        list_weak,
+        list_assert_eq,
+        list_eq,
+        nested_list_copy,
+        nullable_element_copy,
+        array_element_copy,
+    ]);
+    assert_eq!(emitter::eligible_functions(&m).unwrap(), vec![0]);
+    let emission = emitter::emit(&m).unwrap();
+    assert_eq!(emission.functions, vec![0]);
+    assert_eq!(emission.ir.matches("define i32 @yuz_kernel_").count(), 1);
 }
