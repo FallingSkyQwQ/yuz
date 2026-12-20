@@ -1,7 +1,10 @@
 //! Verified, bounded LLVM text for scalar, immutable String and supported
 //! scalar/String List bytecode kernels. Eligible scalar/string/list functions
-//! may make direct native calls to other eligible scalar/string/list functions
-//! in an acyclic call graph. Native
+//! may make direct native calls to other eligible scalar/string/list functions,
+//! including direct and mutual recursion. Every native call site checks the
+//! configured VM call-depth limit and a fixed native call-depth safety limit
+//! before entering a callee, so recursion has explicit terminal diagnostics
+//! instead of an unchecked machine stack. Native
 //! scalar builtins are Abs, Sqrt, Min, Max, IsFinite, IsNaN, Assert,
 //! AssertEq, the rounding family Floor, Ceil, Round and Trunc, and the math
 //! builtins Pow, Sin, Cos, Tan, Asin, Acos, Atan, Atan2, Exp, Log, Log10,
@@ -44,6 +47,10 @@ use std::{
 };
 
 const MAX_IR_BYTES: usize = 32 * 1024 * 1024;
+/// Hard bound on nested native kernel activations, independent of VM frames.
+/// Direct recursion still uses machine stack frames, so even with no configured
+/// VM call-depth limit the generated call sites stop cleanly at this depth.
+pub const NATIVE_CALL_DEPTH_LIMIT: u64 = 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Emission {
@@ -328,9 +335,11 @@ fn ty(ty: &ValueType) -> String {
 /// no kernel symbol: the parent's dispatcher may decline them with None.
 /// A scalar, immutable-String or supported-List function is eligible only when
 /// every transitive direct call target is also an eligible scalar/String/List
-/// function and the call graph is acyclic. Calls to other types/unsupported
-/// targets and direct/indirect recursion decline the whole calling chain,
-/// keeping VM call-depth/stack safety intact. Supported native scalar builtins are Abs,
+/// function. Direct and mutual recursion among eligible functions is allowed;
+/// calls to other types or unsupported targets decline the whole calling chain.
+/// Native calls enforce the configured VM call-depth limit (combined with the
+/// enclosing VM frame depth) and the fixed `NATIVE_CALL_DEPTH_LIMIT` safety cap
+/// at each call site. Supported native scalar builtins are Abs,
 /// Sqrt, Min, Max, IsFinite, IsNaN, Assert, AssertEq, Floor, Ceil, Round,
 /// Trunc, Pow, Sin, Cos, Tan, Asin, Acos, Atan, Atan2, Exp, Log, Log10, Log2,
 /// Sinh, Cosh and Tanh. Native String support covers String constants, `len`
@@ -361,14 +370,19 @@ fn ty(ty: &ValueType) -> String {
 /// Kernel ABI: char values use i32 Unicode scalar code points in u64 bit
 /// slots; String handles and supported List handles are borrowed
 /// `Rc<HeapString>`/`Rc<HeapList>` pointer bits in u64 slots and `%out` (entry
-/// retains, return transfers ownership); u64 arguments
-/// carry accumulated saturating steps; i32 status is 0 success, 2 division by
-/// zero, 3 invalid Unicode scalar cast, 4 assertion failed, 5 assert_eq failed,
-/// 6 terminal trap diagnostic whose message is read from the trap instruction
-/// at the reported PC, 7 invalid or out-of-bounds String/List index, 8 invalid
-/// or overflowed String slice bounds, or 9 List construction/mutation failure.
-/// On error out contains the failing PC and all still-owned String and List
-/// registers have been released.
+/// retains, return transfers ownership). The third pointer addresses a
+/// four-u64 runtime state: offset 0 accumulated saturating steps, offset 8 base
+/// VM frame depth enclosing the kernel invocation, offset 16 configured VM
+/// call-depth limit (0 means none), and offset 24 current native call depth.
+/// The dispatcher initializes this state; direct native calls share it and
+/// update/restore the native depth around each callee. i32 status is 0 success,
+/// 2 division by zero, 3 invalid Unicode scalar cast, 4 assertion failed,
+/// 5 assert_eq failed, 6 terminal trap diagnostic whose message is read from
+/// the trap instruction at the reported PC, 7 invalid or out-of-bounds
+/// String/List index, 8 invalid or overflowed String slice bounds, 9 List
+/// construction/mutation failure, 10 configured call-depth limit exceeded, or
+/// 11 native call-depth safety limit exceeded. On error out contains the
+/// failing PC and all still-owned String and List registers have been released.
 pub fn eligible_functions(module: &Module) -> Result<Vec<FunctionId>, Diagnostic> {
     verify::verify(module)?;
     let count = module.functions.len();
@@ -395,68 +409,50 @@ pub fn eligible_functions(module: &Module) -> Result<Vec<FunctionId>, Diagnostic
                 .collect()
         })
         .collect();
-    // 0 unseen, 1 on the DFS stack, 2 eligible, 3 ineligible.
-    let mut state = vec![0u8; count];
-    for start in 0..count {
-        if state[start] != 0 {
+    // Greatest fixed point over the direct-call graph: start with every
+    // locally candidate function and drop any function whose direct callee is
+    // missing, locally ineligible, or trap-containing. A reverse call-edge
+    // worklist cascades removal to callers, declining every transitive caller
+    // of an unsupported/trap target while preserving cycles of ordinary
+    // eligible functions (direct and mutual recursion).
+    let mut eligible = base;
+    let mut callers = vec![Vec::new(); count];
+    let mut queue = Vec::new();
+    for id in 0..count {
+        if !eligible[id] {
             continue;
         }
-        if !base[start] {
-            state[start] = 3;
-            continue;
+        for &dependency in &dependencies[id] {
+            let dependency = dependency as usize;
+            if dependency < count {
+                callers[dependency].push(id);
+            }
         }
-        state[start] = 1;
-        let mut stack = vec![(start, 0usize)];
-        while !stack.is_empty() {
-            let (id, next) = *stack.last().unwrap();
-            if next >= dependencies[id].len() {
-                stack.pop();
-                state[id] = 2;
-                continue;
-            }
-            stack.last_mut().unwrap().1 = next + 1;
-            let dependency = dependencies[id][next] as usize;
-            if dependency >= count || !base[dependency] {
-                if dependency < count {
-                    state[dependency] = 3;
-                }
-                for (node, _) in stack.drain(..) {
-                    state[node] = 3;
-                }
-                break;
-            }
-            if trap[dependency] {
-                // A direct native call into a trap-containing kernel would
-                // report status 6 at this caller's call PC, hiding the callee
-                // trap PC. Decline the caller chain (and any trap-containing
-                // caller too); the callee itself may still become eligible as
-                // a dispatcher-called target.
-                for (node, _) in stack.drain(..) {
-                    state[node] = 3;
-                }
-                break;
-            }
-            match state[dependency] {
-                0 => {
-                    state[dependency] = 1;
-                    stack.push((dependency, 0));
-                }
-                1 | 3 => {
-                    // A back edge is a direct or mutual recursion cycle. Every
-                    // caller reaching an already declined callee is declined too.
-                    for (node, _) in stack.drain(..) {
-                        state[node] = 3;
-                    }
-                    break;
-                }
-                2 => {}
-                _ => unreachable!(),
-            }
+        let bad_dependency = dependencies[id].iter().any(|&dependency| {
+            let dependency = dependency as usize;
+            dependency >= count || !eligible[dependency] || trap[dependency]
+        });
+        if bad_dependency {
+            queue.push(id);
         }
     }
-    Ok((0..count)
-        .filter(|id| state[*id] == 2)
-        .map(|id| id as FunctionId)
+    while let Some(id) = queue.pop() {
+        if !eligible[id] {
+            continue;
+        }
+        eligible[id] = false;
+        queue.extend(
+            callers[id]
+                .iter()
+                .copied()
+                .filter(|caller| eligible[*caller]),
+        );
+    }
+    Ok(eligible
+        .iter()
+        .enumerate()
+        .filter(|(_, keep)| **keep)
+        .map(|(id, _)| id as FunctionId)
         .collect())
 }
 pub fn emit(module: &Module) -> Result<Emission, Diagnostic> {
@@ -724,9 +720,11 @@ impl Kernel<'_> {
         // Per-callsite argument/result scratch and per-pc List scratch live in
         // the entry prologue so loops reuse fixed stack slots instead of
         // growing it.
+        let mut has_call = false;
         for (pc, instruction) in self.f.code.iter().enumerate() {
             match &instruction.op {
                 Op::Call { args, .. } => {
+                    has_call = true;
                     let count = args.len().max(1);
                     self.text.line(format_args!(
                         "  %call_args_{pc} = alloca i64, i64 {count}, align 8"
@@ -748,6 +746,19 @@ impl Kernel<'_> {
                 }
                 _ => {}
             }
+        }
+        if has_call {
+            // The dispatcher and every direct call pass the same four-u64
+            // runtime state through %steps; field 0 is the step counter.
+            self.text.line(format_args!(
+                "  %depth_base_ptr = getelementptr i64, ptr %steps, i64 1"
+            ))?;
+            self.text.line(format_args!(
+                "  %depth_limit_ptr = getelementptr i64, ptr %steps, i64 2"
+            ))?;
+            self.text.line(format_args!(
+                "  %depth_native_ptr = getelementptr i64, ptr %steps, i64 3"
+            ))?;
         }
         if let Some(target) = osr_target {
             for (r, register) in self.f.registers.iter().enumerate() {
@@ -1146,6 +1157,40 @@ impl Kernel<'_> {
                 function,
                 args,
             } => {
+                let base_depth =
+                    self.value(format_args!("load i64, ptr %depth_base_ptr, align 8"))?;
+                let configured_limit =
+                    self.value(format_args!("load i64, ptr %depth_limit_ptr, align 8"))?;
+                let native_depth =
+                    self.value(format_args!("load i64, ptr %depth_native_ptr, align 8"))?;
+                let next_native = self.value(format_args!("add i64 {native_depth}, 1"))?;
+                let has_limit = self.value(format_args!("icmp ne i64 {configured_limit}, 0"))?;
+                let total_depth =
+                    self.value(format_args!("add i64 {base_depth}, {next_native}"))?;
+                let over_configured = self.value(format_args!(
+                    "icmp ugt i64 {total_depth}, {configured_limit}"
+                ))?;
+                let configured_exceeded =
+                    self.value(format_args!("and i1 {has_limit}, {over_configured}"))?;
+                self.text.line(format_args!(
+                    "  br i1 {configured_exceeded}, label %call_depth_limit{pc}, label %call_depth_native_check{pc}"
+                ))?;
+                self.text.line(format_args!("call_depth_limit{pc}:"))?;
+                self.status(pc, 10)?;
+                self.text
+                    .line(format_args!("call_depth_native_check{pc}:"))?;
+                let over_native = self.value(format_args!(
+                    "icmp ugt i64 {next_native}, {NATIVE_CALL_DEPTH_LIMIT}"
+                ))?;
+                self.text.line(format_args!(
+                    "  br i1 {over_native}, label %call_depth_native{pc}, label %call_ready{pc}"
+                ))?;
+                self.text.line(format_args!("call_depth_native{pc}:"))?;
+                self.status(pc, 11)?;
+                self.text.line(format_args!("call_ready{pc}:"))?;
+                self.text.line(format_args!(
+                    "  store i64 {next_native}, ptr %depth_native_ptr, align 8"
+                ))?;
                 for (index, r) in args.iter().enumerate() {
                     let source = self.f.registers[*r as usize].clone();
                     let value = self.load(*r)?;
@@ -1173,6 +1218,10 @@ impl Kernel<'_> {
                     .line(format_args!("  store i64 {pc}, ptr %out, align 8"))?;
                 self.text.line(format_args!("  ret i32 {status}"))?;
                 self.text.line(format_args!("call_ok{pc}:"))?;
+                // Restore the caller's native depth before continuing its body.
+                self.text.line(format_args!(
+                    "  store i64 {native_depth}, ptr %depth_native_ptr, align 8"
+                ))?;
                 let raw = self.value(format_args!("load i64, ptr %call_out_{pc}, align 8"))?;
                 let target = self.f.registers[*dst as usize].clone();
                 let value = self.decode(&target, &raw)?;

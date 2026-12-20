@@ -990,7 +990,7 @@ fn osr_list_index_failure_releases_live_lists_and_reports_exact_span() {
 
 #[test]
 #[ignore = "requires YUZ_LLVM_LIBRARY"]
-fn mixed_direct_calls_with_list_scalar_and_string_params_keep_recursion_vm() {
+fn mixed_direct_calls_with_list_scalar_and_string_params_allow_list_recursion() {
     let m = module(
         r#"
         use std.io;
@@ -1026,16 +1026,12 @@ fn mixed_direct_calls_with_list_scalar_and_string_params_keep_recursion_vm() {
         .iter()
         .map(|id| m.functions[*id as usize].name.as_str())
         .collect();
-    for expected in ["label", "makePair", "describe", "relay"] {
+    for expected in ["label", "makePair", "describe", "relay", "recursive"] {
         assert!(
             names.contains(&expected),
             "mixed helper {expected} should be native eligible"
         );
     }
-    assert!(
-        !names.contains(&"recursive"),
-        "direct recursion must stay VM-ineligible with List parameters"
-    );
     assert!(!names.contains(&"main"));
     let expected = execute::execute(&m).unwrap();
     let report = native::execute_report(&m, &Options::default()).unwrap();

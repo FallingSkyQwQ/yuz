@@ -213,7 +213,7 @@ fn tiered_string_hot_loop_osr_matches_vm_sync_and_async() {
 
 #[test]
 #[ignore = "requires YUZ_LLVM_LIBRARY"]
-fn direct_native_calls_mix_scalar_and_string_while_recursion_stays_vm() {
+fn direct_native_calls_mix_scalar_and_string_and_allow_string_recursion() {
     let m = module(
         r#"
         use std.io;
@@ -245,16 +245,12 @@ fn direct_native_calls_mix_scalar_and_string_while_recursion_stays_vm() {
         .iter()
         .map(|id| m.functions[*id as usize].name.as_str())
         .collect();
-    for expected in ["label", "count", "combine", "mixed"] {
+    for expected in ["label", "count", "combine", "mixed", "recursive"] {
         assert!(
             names.contains(&expected),
             "mixed scalar/String helper {expected} should be native eligible"
         );
     }
-    assert!(
-        !names.contains(&"recursive"),
-        "direct recursion must stay VM-ineligible even with String signatures"
-    );
     assert!(!names.contains(&"main"));
     let expected = execute::execute(&m).unwrap();
     let report = native::execute_report(&m, &Options::default()).unwrap();

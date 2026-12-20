@@ -47,7 +47,11 @@ static TARGET_INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
 // new owned pointer. Native String/List allocation uses Rust's allocator
 // policy and detached default budgets; it is not charged to the VM's
 // heap/string budget in this increment. List element slots use the
-// deterministic kind codes defined in `emit::list_kind`.
+// deterministic kind codes defined in `emit::list_kind`. Direct native calls
+// include recursion: every kernel invocation receives a four-u64 `NativeState`
+// through the third ABI pointer (steps, base VM depth, configured VM limit,
+// current native depth), and call sites enforce both the configured logical
+// call-depth limit and `emit::NATIVE_CALL_DEPTH_LIMIT` before entering a callee.
 extern "C" fn yuz_rt_sin_f64(x: f64) -> f64 {
     x.sin()
 }
@@ -467,8 +471,17 @@ extern "C" fn yuz_rt_list_push(ptr: *const c_void, value_slot: i64, kind: i32) -
 // 4 assertion failed, 5 assert_eq failed, 6 terminal trap diagnostic whose
 // message is read from the trap instruction at the reported PC, 7 invalid or
 // out-of-bounds String/List index, 8 invalid or overflowed String slice
-// bounds and 9 List construction/mutation failure. On nonzero status `out`
-// receives the failing PC.
+// bounds, 9 List construction/mutation failure, 10 configured VM call-depth
+// limit exceeded and 11 native call-depth safety limit exceeded. On nonzero
+// status `out` receives the failing PC. The third kernel pointer addresses the
+// C-layout NativeState below (field 0 is the accumulated step counter).
+#[repr(C)]
+struct NativeState {
+    steps: u64,
+    base_depth: u64,
+    limit: u64,
+    native_depth: u64,
+}
 type Kernel = unsafe extern "C" fn(*const u64, *mut u64, *mut u64) -> u32;
 fn error(message: impl Into<String>) -> Diagnostic {
     Diagnostic::new(format!("LLVM: {}", message.into()), Span::default())
@@ -957,6 +970,11 @@ pub struct Dispatcher<'m> {
     // identity, while never retaining an actual borrow in worker results.
     module_id: usize,
     compiled: CompiledJit,
+    // Configured logical VM call-depth limit and number of VM frames enclosing
+    // the next invocation; direct callers start at depth 0, while the VM sets
+    // these through NativeDispatcher::set_vm_depth before each dispatch.
+    call_depth_limit: Option<usize>,
+    vm_depth: usize,
     pub native_calls: u64,
     _module: PhantomData<&'m Module>,
 }
@@ -975,6 +993,15 @@ impl<'m> Dispatcher<'m> {
             emit::emit_function_with_osr(module, function)?,
         )
     }
+    /// Configure the logical VM call-depth limit used by direct dispatcher
+    /// invocations (the VM supplies its options automatically when dispatching).
+    pub fn with_call_depth_limit(mut self, limit: Option<usize>) -> Self {
+        self.call_depth_limit = limit;
+        self
+    }
+    pub fn set_call_depth_limit(&mut self, limit: Option<usize>) {
+        self.call_depth_limit = limit;
+    }
     fn with_emission(
         module: &'m Module,
         path: &Path,
@@ -989,9 +1016,34 @@ impl<'m> Dispatcher<'m> {
         Self {
             module_id: module as *const Module as usize,
             compiled,
+            call_depth_limit: None,
+            vm_depth: 0,
             native_calls: 0,
             _module: PhantomData,
         }
+    }
+    fn begin_invocation(&self, f: &Function) -> Result<NativeState, Diagnostic> {
+        let base_depth = u64::try_from(self.vm_depth).map_err(|_| error("call depth overflow"))?;
+        let depth = base_depth
+            .checked_add(1)
+            .ok_or_else(|| error("call depth overflow"))?;
+        if let Some(limit) = self.call_depth_limit {
+            let limit = u64::try_from(limit).map_err(|_| error("call depth limit overflow"))?;
+            if depth > limit {
+                let message = if limit == 0 {
+                    "call depth limit reached before entry".to_string()
+                } else {
+                    format!("call depth exceeds configured limit {limit}")
+                };
+                return Err(Diagnostic::new(format!("LLVM: {message}"), f.span));
+            }
+        }
+        Ok(NativeState {
+            steps: 0,
+            base_depth,
+            limit: self.call_depth_limit.map_or(0, |limit| limit as u64),
+            native_depth: 1,
+        })
     }
     fn has_osr(&self, function: FunctionId, target: u32) -> bool {
         self.compiled.osr.contains_key(&(function, target))
@@ -1034,6 +1086,7 @@ impl<'m> Dispatcher<'m> {
                 return Err(error("native register type mismatch"));
             }
         }
+        let mut state = self.begin_invocation(f)?;
         self.compiled.osr_arguments.clear();
         self.compiled
             .osr_arguments
@@ -1047,16 +1100,19 @@ impl<'m> Dispatcher<'m> {
         }
         let mut out = 0;
         // Counts actual dispatcher-to-kernel invocations. Direct calls between
-        // eligible kernels stay inside this single native invocation.
+        // eligible kernels (including recursive calls) stay inside this single
+        // native invocation.
         self.native_calls = self.native_calls.saturating_add(1);
+        let limit = self.call_depth_limit;
         let status = unsafe {
             kernel(
                 self.compiled.osr_arguments.as_ptr(),
                 &mut out,
-                executed_steps,
+                &mut state as *mut NativeState as *mut u64,
             )
         };
-        Ok(Some(kernel_value(f, status, out)?))
+        *executed_steps = executed_steps.saturating_add(state.steps);
+        Ok(Some(kernel_value(f, status, out, limit)?))
     }
 }
 fn value_matches(value: &Value, ty: &ValueType) -> bool {
@@ -1163,6 +1219,7 @@ impl NativeDispatcher for Dispatcher<'_> {
                 return Err(error("native argument type mismatch"));
             }
         }
+        let mut state = self.begin_invocation(f)?;
         // Reuse one argument buffer across native calls; the kernel only reads
         // it during this synchronous invocation.
         self.compiled.arguments.clear();
@@ -1175,10 +1232,19 @@ impl NativeDispatcher for Dispatcher<'_> {
         }
         let mut out = 0;
         // Counts actual dispatcher-to-kernel invocations. Direct calls between
-        // eligible kernels stay inside this single native invocation.
+        // eligible kernels (including recursive calls) stay inside this single
+        // native invocation.
         self.native_calls = self.native_calls.saturating_add(1);
-        let status = unsafe { kernel(self.compiled.arguments.as_ptr(), &mut out, executed_steps) };
-        Ok(Some(kernel_value(f, status, out)?))
+        let limit = self.call_depth_limit;
+        let status = unsafe {
+            kernel(
+                self.compiled.arguments.as_ptr(),
+                &mut out,
+                &mut state as *mut NativeState as *mut u64,
+            )
+        };
+        *executed_steps = executed_steps.saturating_add(state.steps);
+        Ok(Some(kernel_value(f, status, out, limit)?))
     }
     fn osr(
         &mut self,
@@ -1189,6 +1255,13 @@ impl NativeDispatcher for Dispatcher<'_> {
         executed_steps: &mut u64,
     ) -> Result<Option<Value>, Diagnostic> {
         self.invoke_osr(module, function, target, registers, executed_steps)
+    }
+    fn set_vm_depth(&mut self, base_depth: usize, call_depth_limit: Option<usize>) {
+        self.vm_depth = base_depth;
+        self.call_depth_limit = call_depth_limit;
+    }
+    fn enforces_call_depth(&self) -> bool {
+        true
     }
 }
 fn is_backward_target(f: &Function, target: u32) -> bool {
@@ -1206,7 +1279,12 @@ fn is_backward_target(f: &Function, target: u32) -> bool {
             _ => false,
         })
 }
-fn kernel_value(f: &Function, status: u32, out: u64) -> Result<Value, Diagnostic> {
+fn kernel_value(
+    f: &Function,
+    status: u32,
+    out: u64,
+    call_depth_limit: Option<usize>,
+) -> Result<Value, Diagnostic> {
     match status {
         0 => decode(out, &f.return_type),
         2 => {
@@ -1249,6 +1327,24 @@ fn kernel_value(f: &Function, status: u32, out: u64) -> Result<Value, Diagnostic
         9 => {
             let span = f.code.get(out as usize).map(|i| i.span).unwrap_or(f.span);
             Err(Diagnostic::new("LLVM: list operation failed", span))
+        }
+        10 => {
+            let span = f.code.get(out as usize).map(|i| i.span).unwrap_or(f.span);
+            let message = match call_depth_limit {
+                Some(limit) => format!("LLVM: call depth exceeds configured limit {limit}"),
+                None => "LLVM: call depth exceeds configured limit".into(),
+            };
+            Err(Diagnostic::new(message, span))
+        }
+        11 => {
+            let span = f.code.get(out as usize).map(|i| i.span).unwrap_or(f.span);
+            Err(Diagnostic::new(
+                format!(
+                    "LLVM: native call depth exceeds limit {}",
+                    emit::NATIVE_CALL_DEPTH_LIMIT
+                ),
+                span,
+            ))
         }
         _ => Err(error(format!("unexpected kernel status {status}"))),
     }
@@ -1293,6 +1389,9 @@ pub fn execute_report_with_resources(
 ) -> Result<RunReport, Diagnostic> {
     crate::vm::verify::verify(module)?;
     let mut dispatcher = Dispatcher::new(module, &library_path()?)?;
+    // The direct entry invocation below bypasses VM frame creation, so enforce
+    // the configured call-depth limit from the top-level entry depth of one.
+    dispatcher.call_depth_limit = options.call_depth_limit;
     let compiled_functions = dispatcher.compiled.kernels.len();
     let mut executed_steps = 0;
     let execution =
@@ -1408,6 +1507,8 @@ pub struct TieredDispatcher<'m> {
     compiled: BTreeMap<FunctionId, Dispatcher<'m>>,
     pending: BTreeMap<FunctionId, PendingJob>,
     disabled: BTreeSet<FunctionId>,
+    call_depth_limit: Option<usize>,
+    vm_depth: usize,
     pub native_calls: u64,
     pub vm_calls: u64,
     pub compilation_failures: usize,
@@ -1453,6 +1554,8 @@ impl<'m> TieredDispatcher<'m> {
             compiled: BTreeMap::new(),
             pending: BTreeMap::new(),
             disabled: BTreeSet::new(),
+            call_depth_limit: None,
+            vm_depth: 0,
             native_calls: 0,
             vm_calls: 0,
             compilation_failures: 0,
@@ -1464,6 +1567,15 @@ impl<'m> TieredDispatcher<'m> {
     pub fn with_async_compilation(mut self, enabled: bool) -> Self {
         self.async_compilation = enabled;
         self
+    }
+    /// Configure the logical VM call-depth limit used by direct dispatcher
+    /// invocations (the VM supplies its options automatically when dispatching).
+    pub fn with_call_depth_limit(mut self, limit: Option<usize>) -> Self {
+        self.call_depth_limit = limit;
+        self
+    }
+    pub fn set_call_depth_limit(&mut self, limit: Option<usize>) {
+        self.call_depth_limit = limit;
     }
     pub fn compiled_functions(&self) -> usize {
         self.compiled.len()
@@ -1572,7 +1684,11 @@ impl<'m> TieredDispatcher<'m> {
             *count = count.saturating_add(1);
             *count
         };
+        let vm_depth = self.vm_depth;
+        let call_depth_limit = self.call_depth_limit;
         if let Some(compiled) = self.compiled.get_mut(&function) {
+            compiled.vm_depth = vm_depth;
+            compiled.call_depth_limit = call_depth_limit;
             self.native_calls = self.native_calls.saturating_add(1);
             return compiled.call(module, function, args, executed_steps);
         }
@@ -1591,6 +1707,8 @@ impl<'m> TieredDispatcher<'m> {
             }
             match Dispatcher::new_function(self.module, function, &self.path) {
                 Ok(mut compiled) => {
+                    compiled.vm_depth = vm_depth;
+                    compiled.call_depth_limit = call_depth_limit;
                     self.native_calls = self.native_calls.saturating_add(1);
                     let result = compiled.call(module, function, args, executed_steps);
                     self.compiled.insert(function, compiled);
@@ -1616,6 +1734,8 @@ impl<'m> TieredDispatcher<'m> {
         if target as usize >= code_len {
             return Ok(None);
         }
+        let vm_depth = self.vm_depth;
+        let call_depth_limit = self.call_depth_limit;
         if self.compiled.contains_key(&function) {
             let has_osr = match self.compiled.get(&function) {
                 Some(compiled) => compiled.has_osr(function, target),
@@ -1625,6 +1745,8 @@ impl<'m> TieredDispatcher<'m> {
                 return Ok(None);
             }
             if let Some(compiled) = self.compiled.get_mut(&function) {
+                compiled.vm_depth = vm_depth;
+                compiled.call_depth_limit = call_depth_limit;
                 self.native_calls = self.native_calls.saturating_add(1);
                 return compiled.invoke_osr(module, function, target, registers, executed_steps);
             }
@@ -1653,6 +1775,8 @@ impl<'m> TieredDispatcher<'m> {
         }
         match Dispatcher::new_function(self.module, function, &self.path) {
             Ok(mut compiled) => {
+                compiled.vm_depth = vm_depth;
+                compiled.call_depth_limit = call_depth_limit;
                 let result = if compiled.has_osr(function, target) {
                     self.native_calls = self.native_calls.saturating_add(1);
                     compiled.invoke_osr(module, function, target, registers, executed_steps)
@@ -1716,6 +1840,13 @@ impl NativeDispatcher for TieredDispatcher<'_> {
     }
     fn on_vm_entry(&mut self, _module: &Module, _function: FunctionId) {
         self.vm_calls = self.vm_calls.saturating_add(1);
+    }
+    fn set_vm_depth(&mut self, base_depth: usize, call_depth_limit: Option<usize>) {
+        self.vm_depth = base_depth;
+        self.call_depth_limit = call_depth_limit;
+    }
+    fn enforces_call_depth(&self) -> bool {
+        true
     }
 }
 pub fn execute_tiered(

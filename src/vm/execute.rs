@@ -774,6 +774,20 @@ pub trait NativeDispatcher {
     ) -> Result<Option<Value>, Diagnostic> {
         Ok(None)
     }
+    /// Notify a native dispatcher of the number of VM frames enclosing the
+    /// function it is about to invoke, plus the execution's configured logical
+    /// call-depth limit. Built-in LLVM dispatchers use this to enforce the same
+    /// limit across native recursive calls. The default implementation is a
+    /// no-op for trusted custom dispatchers.
+    fn set_vm_depth(&mut self, _base_depth: usize, _call_depth_limit: Option<usize>) {}
+    /// Whether this dispatcher's native invocations represent logical VM frames
+    /// for the configured call-depth limit. When true the VM performs the
+    /// ordinary call-depth check before offering a Call even if it succeeds
+    /// natively. Custom dispatchers default to false so existing trusted native
+    /// hooks keep their own depth policy.
+    fn enforces_call_depth(&self) -> bool {
+        false
+    }
 }
 
 // Count native work even on error; terminal failures must not replay the callee.
@@ -812,6 +826,8 @@ fn try_osr(
     target: u32,
     current_pc: usize,
     steps: &mut u64,
+    frame_depth: usize,
+    call_depth_limit: Option<usize>,
 ) -> Result<Option<Value>, Diagnostic> {
     if target as usize > current_pc
         || !frame.controls.is_empty()
@@ -823,6 +839,9 @@ fn try_osr(
     let Some(native) = dispatcher.as_deref_mut() else {
         return Ok(None);
     };
+    // OSR continues the existing VM frame at depth frame_depth, so its native
+    // kernel's base depth is the number of frames enclosing that frame.
+    native.set_vm_depth(frame_depth.saturating_sub(1), call_depth_limit);
     dispatch_osr(
         native,
         module,
@@ -3010,6 +3029,7 @@ fn execute_inner(
             }
         }
         let result = (|| -> Result<(), Diagnostic> {
+            let frame_depth = frames.len();
             let frame = frames
                 .last_mut()
                 .ok_or_else(|| error("missing call frame", span))?;
@@ -4011,6 +4031,8 @@ fn execute_inner(
                         *target,
                         current_pc,
                         &mut steps,
+                        frame_depth,
+                        options.call_depth_limit,
                     )? {
                         if !value_matches_type(module, &value, &function.return_type) {
                             return Err(error(
@@ -4042,6 +4064,8 @@ fn execute_inner(
                         target,
                         current_pc,
                         &mut steps,
+                        frame_depth,
+                        options.call_depth_limit,
                     )? {
                         if !value_matches_type(module, &value, &function.return_type) {
                             return Err(error(
@@ -4073,6 +4097,23 @@ fn execute_inner(
                     };
                     let id = *id as usize;
                     let callee = &module.functions[id];
+                    if let Some(native) = dispatcher.as_deref_mut() {
+                        native.set_vm_depth(frames.len(), options.call_depth_limit);
+                    }
+                    if dispatcher
+                        .as_deref()
+                        .is_some_and(|native| native.enforces_call_depth())
+                    {
+                        check_limit(
+                            frames
+                                .len()
+                                .checked_add(1)
+                                .ok_or_else(|| error("call depth overflow", span))?,
+                            options.call_depth_limit,
+                            "call depth",
+                            span,
+                        )?;
+                    }
                     let next_slots = live_slots
                         .checked_add(callee.registers.len())
                         .ok_or_else(|| error("live register count overflow", span))?;

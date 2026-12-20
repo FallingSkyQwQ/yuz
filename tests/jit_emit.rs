@@ -873,7 +873,7 @@ fn scalar_call_abi_preserves_narrow_int_bool_float_and_unit_bits() {
 }
 
 #[test]
-fn recursive_and_mutual_scalar_call_graphs_stay_vm_ineligible() {
+fn recursive_and_mutual_scalar_call_graphs_emit_depth_checked_direct_calls() {
     let i64ty = int(64, true);
     let recursive = |callee: FunctionId| {
         function(
@@ -926,17 +926,45 @@ fn recursive_and_mutual_scalar_call_graphs_stay_vm_ineligible() {
         leaf,
         calls_leaf,
     ]);
-    assert_eq!(emitter::eligible_functions(&m).unwrap(), vec![0, 7, 8]);
+    assert_eq!(
+        emitter::eligible_functions(&m).unwrap(),
+        (0..9).collect::<Vec<_>>()
+    );
     let emission = emitter::emit(&m).unwrap();
-    assert_eq!(emission.functions, vec![0, 7, 8]);
-    assert_eq!(emission.ir.matches("define i32").count(), 3);
-    for id in 1..7 {
-        assert!(!emission.ir.contains(&format!("@yuz_kernel_{id}(")));
-    }
-    assert!(emission.ir.contains("@yuz_kernel_7("));
+    assert_eq!(emission.functions, (0..9).collect::<Vec<_>>());
+    assert_eq!(emission.ir.matches("define i32").count(), 9);
+    let recursive_body = kernel(&emission.ir, 1);
+    assert!(recursive_body.contains("%depth_base_ptr = getelementptr i64, ptr %steps, i64 1"));
+    assert!(recursive_body.contains("%depth_limit_ptr = getelementptr i64, ptr %steps, i64 2"));
+    assert!(recursive_body.contains("%depth_native_ptr = getelementptr i64, ptr %steps, i64 3"));
+    assert!(recursive_body.contains("call_depth_limit0:"));
+    assert!(recursive_body.contains("call_depth_native0:"));
+    assert!(recursive_body.contains("store i64 0, ptr %out, align 8\n  ret i32 10"));
+    assert!(recursive_body.contains("store i64 0, ptr %out, align 8\n  ret i32 11"));
     assert!(
-        emission
-            .ir
+        recursive_body
+            .contains("call i32 @yuz_kernel_1(ptr %call_args_0, ptr %call_out_0, ptr %steps)")
+    );
+    let mutual_body = kernel(&emission.ir, 2);
+    assert!(
+        mutual_body
+            .contains("call i32 @yuz_kernel_3(ptr %call_args_0, ptr %call_out_0, ptr %steps)")
+    );
+    let transitive_body = kernel(&emission.ir, 6);
+    assert!(
+        transitive_body
+            .contains("call i32 @yuz_kernel_4(ptr %call_args_0, ptr %call_out_0, ptr %steps)")
+    );
+    let leaf_body = kernel(&emission.ir, 7);
+    assert!(
+        !leaf_body.contains("%depth_base_ptr")
+            && !leaf_body.contains("call_depth_limit")
+            && !leaf_body.contains("call_depth_native"),
+        "functions without calls need no call-depth state"
+    );
+    let caller_body = kernel(&emission.ir, 8);
+    assert!(
+        caller_body
             .contains("call i32 @yuz_kernel_7(ptr %call_args_0, ptr %call_out_0, ptr %steps)")
     );
 }
@@ -1231,7 +1259,7 @@ fn osr_emission_targets_only_static_backward_jump_and_branch_edges() {
 }
 
 #[test]
-fn osr_emission_keeps_callees_unique_and_recursive_functions_declined() {
+fn osr_emission_keeps_callees_unique_and_emits_recursive_self_calls() {
     let i64ty = int(64, true);
     let leaf = function(
         vec![],
@@ -1316,8 +1344,8 @@ fn osr_emission_keeps_callees_unique_and_recursive_functions_declined() {
     let m = module(vec![unit_function(), leaf, top, recursive]);
     assert_eq!(
         emitter::eligible_functions(&m).unwrap(),
-        vec![0, 1, 2],
-        "acyclic call eligibility is unchanged and recursion remains declined"
+        vec![0, 1, 2, 3],
+        "recursive self-calls stay eligible alongside acyclic helpers"
     );
     let emission = emitter::emit_function_with_osr(&m, 2).unwrap();
     assert_eq!(emission.functions, vec![1, 2]);
@@ -1332,10 +1360,18 @@ fn osr_emission_keeps_callees_unique_and_recursive_functions_declined() {
             .ir
             .contains("call i32 @yuz_kernel_1(ptr %call_args_3, ptr %call_out_3, ptr %steps)")
     );
-    let declined = emitter::emit_function_with_osr(&m, 3).unwrap();
-    assert!(declined.functions.is_empty());
-    assert!(declined.osr.is_empty());
-    assert!(declined.ir.is_empty());
+    let recursive = emitter::emit_function_with_osr(&m, 3).unwrap();
+    assert_eq!(recursive.functions, vec![3]);
+    assert!(recursive.osr.is_empty());
+    assert_eq!(recursive.ir.matches("define i32 @yuz_kernel_3(").count(), 1);
+    assert_eq!(
+        recursive
+            .ir
+            .matches("call i32 @yuz_kernel_3(ptr %call_args_0, ptr %call_out_0, ptr %steps)")
+            .count(),
+        1,
+        "recursive selection emits one kernel with one direct self-call"
+    );
 }
 
 #[test]
