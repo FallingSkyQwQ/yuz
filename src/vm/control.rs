@@ -331,6 +331,14 @@ pub(crate) fn analyze(module: &Module, f: &Function) -> Result<Flow, Diagnostic>
                         Some(Op::Throws)
                     )
                 }
+                Op::InterfaceCall { candidates, .. } => candidates.iter().any(|candidate| {
+                    module
+                        .functions
+                        .get(candidate.function as usize)
+                        .is_some_and(|function| {
+                            matches!(function.code.first().map(|i| &i.op), Some(Op::Throws))
+                        })
+                }),
                 Op::CallValue { callee, .. } => matches!(
                     f.registers.get(*callee as usize),
                     Some(ValueType::Function(signature)) if signature.throws

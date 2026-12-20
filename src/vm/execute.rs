@@ -745,6 +745,61 @@ fn index(value: &Value, span: Span) -> Result<usize, Diagnostic> {
     }
     usize::try_from(*value).map_err(|_| error("index exceeds platform range", span))
 }
+fn value_concrete_type(value: &Value) -> Option<&ValueType> {
+    match value {
+        Value::Struct(value) => Some(&value.layout.ty),
+        Value::Enum(value) => Some(value.layout.as_ref()),
+        _ => None,
+    }
+}
+fn interface_candidate<'a>(
+    value: &Value,
+    candidates: &'a [InterfaceCandidate],
+    span: Span,
+) -> Result<&'a InterfaceCandidate, Diagnostic> {
+    let Some(concrete) = value_concrete_type(value) else {
+        return Err(error(
+            "interface dispatch requires a concrete struct or enum value",
+            span,
+        ));
+    };
+    candidates
+        .iter()
+        .find(|candidate| &candidate.concrete == concrete)
+        .ok_or_else(|| {
+            error(
+                "interface dispatch has no matching concrete implementation",
+                span,
+            )
+        })
+}
+fn coerce_interface_value(
+    value: &Value,
+    source: &ValueType,
+    target: &ValueType,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<Value, Diagnostic> {
+    match (source, target) {
+        (ValueType::Nullable(source), ValueType::Nullable(target)) => {
+            if matches!(value, Value::Null) {
+                Ok(Value::Null)
+            } else {
+                coerce_interface_value(value, source, target, budget, span)
+            }
+        }
+        (ValueType::Struct { .. } | ValueType::Enum { .. }, ValueType::Interface { .. }) => {
+            if matches!(value, Value::Place(_) | Value::Null) {
+                return Err(error("interface coercion requires a concrete value", span));
+            }
+            if value_concrete_type(value) != Some(source) {
+                return Err(error("interface coercion source layout mismatch", span));
+            }
+            budget.copy(value, span)
+        }
+        _ => Err(error("invalid interface coercion", span)),
+    }
+}
 fn place_handle(value: &Value, operation: &str, span: Span) -> Result<PlaceValue, Diagnostic> {
     match value {
         Value::Place(place) => Ok(place.clone()),
@@ -2267,6 +2322,7 @@ fn contains_aggregate(ty: &ValueType) -> bool {
     match ty {
         ValueType::Struct { .. }
         | ValueType::Enum { .. }
+        | ValueType::Interface { .. }
         | ValueType::Weak { .. }
         | ValueType::Function(_)
         | ValueType::Place(_) => true,
@@ -2344,7 +2400,11 @@ fn execute_inner(
                             | Op::BindMethod { .. }
                             | Op::MakeClosure { .. }
                             | Op::CoerceCallable { .. }
+                            | Op::CoerceInterface { .. }
+                            | Op::CoerceInterfaceCollection { .. }
                             | Op::CallValue { .. }
+                            | Op::InterfaceCall { .. }
+                            | Op::BindInterfaceMethod { .. }
                             | Op::CollectionMap { .. }
                             | Op::CollectionFilter { .. }
                     )
@@ -2612,6 +2672,56 @@ fn execute_inner(
                     });
                     frame.set(*dst, Value::Function(callable), span)?;
                 }
+                Op::BindInterfaceMethod {
+                    dst,
+                    receiver,
+                    place,
+                    candidates,
+                } => {
+                    let ValueType::Function(signature) = function.registers[*dst as usize].clone()
+                    else {
+                        return Err(error(
+                            "bound interface method destination is not callable",
+                            span,
+                        ));
+                    };
+                    let (selected_value, handle) = if *place {
+                        let handle = place_handle(
+                            frame.get(*receiver, span)?,
+                            "interface method binding",
+                            span,
+                        )?;
+                        let value = resolve_place(&handle, span)?;
+                        (value, Some(handle))
+                    } else {
+                        (frame.get(*receiver, span)?.clone(), None)
+                    };
+                    let candidate = interface_candidate(&selected_value, candidates, span)?;
+                    let target = module
+                        .functions
+                        .get(candidate.function as usize)
+                        .ok_or_else(|| error("bound interface target ID out of bounds", span))?;
+                    let snapshot = if handle.is_some() {
+                        budget.shallow_copy(&selected_value, span)?
+                    } else {
+                        selected_value
+                    };
+                    let receiver_value = BoundReceiver {
+                        snapshot,
+                        place: handle,
+                    };
+                    let receipt = budget.callable_receipt(0, span)?;
+                    let callable = Rc::new(CallableValue {
+                        kind: CallableKind::Named {
+                            function: candidate.function,
+                            name: function_display_name(&target.name),
+                            receiver: Some(receiver_value),
+                        },
+                        signature,
+                        _receipt: receipt,
+                    });
+                    frame.set(*dst, Value::Function(callable), span)?;
+                }
                 Op::MakeClosure {
                     dst,
                     function: id,
@@ -2700,6 +2810,37 @@ fn execute_inner(
                         })
                     };
                     frame.set(*dst, Value::Function(value), span)?;
+                }
+                Op::CoerceInterface { dst, src } => {
+                    let source = function.registers[*src as usize].clone();
+                    let target = function.registers[*dst as usize].clone();
+                    let value = frame.get(*src, span)?;
+                    let value = coerce_interface_value(value, &source, &target, &mut budget, span)?;
+                    frame.set(*dst, value, span)?;
+                }
+                Op::CoerceInterfaceCollection { dst, src } => {
+                    let source = function.registers[*src as usize].clone();
+                    let target = function.registers[*dst as usize].clone();
+                    let value = frame.get(*src, span)?;
+                    if matches!(value, Value::Place(_) | Value::Null) {
+                        return Err(error(
+                            "interface collection coercion requires a concrete collection value",
+                            span,
+                        ));
+                    }
+                    let value = match (&source, &target, value) {
+                        (ValueType::List { .. }, ValueType::List { .. }, Value::List(list)) => {
+                            Value::List(Rc::clone(list))
+                        }
+                        (ValueType::Slice { .. }, ValueType::Slice { .. }, Value::Slice(slice)) => {
+                            Value::Slice(slice.clone())
+                        }
+                        (ValueType::Array { .. }, ValueType::Array { .. }, Value::Array(_)) => {
+                            budget.copy(value, span)?
+                        }
+                        _ => return Err(error("invalid interface collection coercion", span)),
+                    };
+                    frame.set(*dst, value, span)?;
                 }
                 Op::CallValue {
                     dst,
@@ -3297,6 +3438,95 @@ fn execute_inner(
                         native.on_vm_entry(module, id as FunctionId);
                     }
                 }
+                Op::InterfaceCall {
+                    dst,
+                    receiver,
+                    dispatch,
+                    args,
+                    candidates,
+                } => {
+                    let (receiver_place, candidate_function) = {
+                        let caller = frames
+                            .last()
+                            .ok_or_else(|| error("missing call frame", span))?;
+                        let dispatch_value = caller.get(*dispatch, span)?;
+                        let candidate = interface_candidate(dispatch_value, candidates, span)?;
+                        let handle = place_handle(
+                            caller.get(*receiver, span)?,
+                            "interface method call",
+                            span,
+                        )?;
+                        let current = resolve_place(&handle, span)?;
+                        if value_concrete_type(&current) != Some(&candidate.concrete) {
+                            return Err(error(
+                                "interface receiver storage changed concrete type",
+                                span,
+                            ));
+                        }
+                        (handle, candidate.function)
+                    };
+                    let id = candidate_function as usize;
+                    let callee = module
+                        .functions
+                        .get(id)
+                        .ok_or_else(|| error("interface target function ID out of bounds", span))?;
+                    let next_slots = live_slots
+                        .checked_add(callee.registers.len())
+                        .ok_or_else(|| error("live register count overflow", span))?;
+                    check_limit(
+                        frames
+                            .len()
+                            .checked_add(1)
+                            .ok_or_else(|| error("call depth overflow", span))?,
+                        options.call_depth_limit,
+                        "call depth",
+                        span,
+                    )?;
+                    check_limit(
+                        next_slots,
+                        options.limits.live_slots,
+                        "live register count",
+                        span,
+                    )?;
+                    let count = args
+                        .len()
+                        .checked_add(1)
+                        .ok_or_else(|| error("call argument count overflow", span))?;
+                    if count != callee.params.len() || count > callee.registers.len() {
+                        return Err(error("interface callee parameter ABI mismatch", span));
+                    }
+                    let mut registers = frame_pool.pop().unwrap_or_default();
+                    registers.clear();
+                    if registers.capacity() < callee.registers.len() {
+                        registers
+                            .try_reserve_exact(callee.registers.len())
+                            .map_err(|_| error("register allocation failed", span))?;
+                    }
+                    {
+                        let caller = frames.last().ok_or_else(|| error("missing caller", span))?;
+                        registers.push(Some(Value::Place(receiver_place)));
+                        for r in args {
+                            registers.push(Some(budget.copy(caller.get(*r, span)?, span)?));
+                        }
+                    }
+                    registers.resize_with(callee.registers.len(), || None);
+                    let next = Frame {
+                        function: id,
+                        pc: 0,
+                        registers,
+                        return_target: FrameReturn::Register(*dst),
+                        controls: Vec::new(),
+                        host_operation: None,
+                    };
+                    frames
+                        .try_reserve(1)
+                        .map_err(|_| error("call frame allocation failed", span))?;
+                    frames.push(next);
+                    live_slots = next_slots;
+                    if let Some(native) = dispatcher.as_deref_mut() {
+                        native.on_vm_entry(module, id as FunctionId);
+                    }
+                }
                 Op::Return { src } => {
                     let value = budget.copy(frame.get(*src, span)?, span)?;
                     pending = Some(Pending::Return(value));
@@ -3590,6 +3820,7 @@ fn value_matches_type(value: &Value, ty: &ValueType) -> bool {
         (Value::Float32(_), ValueType::Float { bits: 32 })
         | (Value::Float64(_), ValueType::Float { bits: 64 }) => true,
         (Value::String(_), ValueType::String) | (Value::Error(_), ValueType::Error) => true,
+        (Value::Struct(_) | Value::Enum(_), ValueType::Interface { .. }) => true,
         (Value::Function(value), ValueType::Function(callable)) => {
             &value.signature == callable
                 || super::ir::callable_compatible(&value.signature, callable)

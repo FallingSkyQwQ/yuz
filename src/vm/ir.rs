@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 pub type Register = u32;
 pub type FunctionId = u32;
-pub const FORMAT_VERSION: u32 = 9;
+pub const FORMAT_VERSION: u32 = 10;
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct CallableParameter {
     pub ty: ValueType,
@@ -40,6 +40,20 @@ pub(crate) fn callable_compatible(source: &CallableType, target: &CallableType) 
         && callable_return_compatible(&target.return_type, &source.return_type)
         && (target.throws || !source.throws)
 }
+pub(crate) fn interface_coercible(source: &ValueType, target: &ValueType) -> bool {
+    match (source, target) {
+        (ValueType::Nullable(source), ValueType::Nullable(target)) => {
+            interface_coercible(source, target)
+        }
+        (ValueType::Struct { .. } | ValueType::Enum { .. }, ValueType::Interface { .. }) => true,
+        _ => false,
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct InterfaceCandidate {
+    pub concrete: ValueType,
+    pub function: FunctionId,
+}
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ValueType {
     Unit,
@@ -66,6 +80,14 @@ pub enum ValueType {
         name: String,
         arguments: Vec<ValueType>,
         variants: Vec<EnumVariant>,
+    },
+    /// Erased interface value. Runtime values retain their concrete struct/enum
+    /// representation; dispatch selects the concrete implementor statically
+    /// verified at the use site.
+    Interface {
+        symbol: u32,
+        name: String,
+        arguments: Vec<ValueType>,
     },
     List {
         element: Box<ValueType>,
@@ -119,6 +141,7 @@ impl ValueType {
                     | Self::Function(_)
                     | Self::Struct { .. }
                     | Self::Enum { .. }
+                    | Self::Interface { .. }
             )
     }
     pub fn element(&self) -> Option<&Self> {
@@ -199,6 +222,16 @@ pub enum Op {
         dst: Register,
         src: Register,
     },
+    /// Erase a concrete struct/enum value into an interface-typed value.
+    CoerceInterface {
+        dst: Register,
+        src: Register,
+    },
+    /// Erase a collection's element type to an interface element type.
+    CoerceInterfaceCollection {
+        dst: Register,
+        src: Register,
+    },
     /// Indirect managed call through a callable value register.
     CallValue {
         dst: Register,
@@ -210,6 +243,21 @@ pub enum Op {
         function: FunctionId,
         receiver: Register,
         args: Vec<Register>,
+    },
+    /// Dynamic interface method dispatch through a receiver location.
+    InterfaceCall {
+        dst: Register,
+        receiver: Register,
+        dispatch: Register,
+        args: Vec<Register>,
+        candidates: Vec<InterfaceCandidate>,
+    },
+    /// Bind an interface method value to a receiver location or value snapshot.
+    BindInterfaceMethod {
+        dst: Register,
+        receiver: Register,
+        place: bool,
+        candidates: Vec<InterfaceCandidate>,
     },
     /// Construct the selected declaration-order discriminant and typed payload.
     Enum {

@@ -1,6 +1,8 @@
 //! Lower the reachable first-order subset to typed register bytecode.
 //! Unsupported is safe for fallback; Invalid identifies malformed compiler state.
-use super::ir::{self, Builtin, Constant, Instruction, LowerError, Op, Register, ValueType};
+use super::ir::{
+    self, Builtin, Constant, Instruction, InterfaceCandidate, LowerError, Op, Register, ValueType,
+};
 use crate::ast::{self, BinaryOp, Expr, ExprKind, Span, Stmt, StmtKind, Type, UnaryOp};
 use crate::hir::{BindingId, BindingMode, CaptureMode, Resolution, SymbolId};
 use std::collections::{BTreeMap, BTreeSet};
@@ -59,6 +61,11 @@ fn lower_inner<'a>(
         instance_closures: Vec::new(),
         closure_ids: BTreeMap::new(),
         captured_place_bindings,
+        interfaces: BTreeMap::new(),
+        implementation_templates: Vec::new(),
+        interface_concrete: BTreeMap::new(),
+        interface_fixups: Vec::new(),
+        active_function: 0,
     };
     for item in &program.items {
         match item {
@@ -95,11 +102,19 @@ fn lower_inner<'a>(
             }
             ast::Item::Interface(i) => {
                 cx.unsupported_names.insert(i.name.clone());
+                cx.interfaces.insert(i.name.clone(), i);
             }
             ast::Item::Impl(owner) => {
                 let Type::Named(name, _) = &owner.target else {
                     continue;
                 };
+                if let Some(interface) = &owner.interface {
+                    cx.implementation_templates.push(ImplementationTemplate {
+                        target: owner.target.clone(),
+                        interface: interface.clone(),
+                        generics: owner.generics.clone(),
+                    });
+                }
                 for source in &owner.methods {
                     let mut method = source.clone();
                     method.name = format!("{name}::{}", source.name);
@@ -125,16 +140,53 @@ fn lower_inner<'a>(
         ));
     }
     let mut functions = Vec::new();
-    while functions.len() < cx.pending.len() {
-        let id = functions.len();
-        let source = cx.pending[id]
-            .take()
-            .ok_or_else(|| LowerError::invalid("missing pending function", Span::default()))?;
-        let signature = cx.signatures[id].clone();
-        let closure = cx.instance_closures[id].take();
-        cx.active_bindings = std::mem::take(&mut cx.instance_bindings[id]);
-        cx.active_symbol = cx.instance_symbols[id];
-        functions.push(Builder::new(&mut cx, &source, signature, closure)?.build(&source)?);
+    loop {
+        while functions.len() < cx.pending.len() {
+            let id = functions.len();
+            let source = cx.pending[id]
+                .take()
+                .ok_or_else(|| LowerError::invalid("missing pending function", Span::default()))?;
+            let signature = cx.signatures[id].clone();
+            let closure = cx.instance_closures[id].take();
+            cx.active_bindings = std::mem::take(&mut cx.instance_bindings[id]);
+            cx.active_symbol = cx.instance_symbols[id];
+            cx.active_function = ir::FunctionId::try_from(id)
+                .map_err(|_| LowerError::invalid("function ID overflow", Span::default()))?;
+            functions.push(Builder::new(&mut cx, &source, signature, closure)?.build(&source)?);
+        }
+        let before_pending = cx.pending.len();
+        let fixups = cx.interface_fixups.clone();
+        let mut patches = BTreeMap::new();
+        for fixup in &fixups {
+            let candidates = cx.resolve_interface_fixup(fixup)?;
+            patches.insert((fixup.function, fixup.instruction), candidates);
+        }
+        if cx.pending.len() > before_pending {
+            continue;
+        }
+        for ((function, instruction), candidates) in patches {
+            let function = functions.get_mut(function as usize).ok_or_else(|| {
+                LowerError::invalid("interface fixup function out of bounds", Span::default())
+            })?;
+            let instruction = function.code.get_mut(instruction).ok_or_else(|| {
+                LowerError::invalid("interface fixup instruction out of bounds", function.span)
+            })?;
+            match &mut instruction.op {
+                Op::InterfaceCall {
+                    candidates: slot, ..
+                }
+                | Op::BindInterfaceMethod {
+                    candidates: slot, ..
+                } => *slot = candidates,
+                _ => {
+                    return Err(LowerError::invalid(
+                        "interface fixup target mismatch",
+                        instruction.span,
+                    ));
+                }
+            }
+        }
+        break;
     }
     let mut module = ir::Module {
         version: ir::FORMAT_VERSION,
@@ -188,6 +240,32 @@ impl Deref for PendingFunction<'_> {
         }
     }
 }
+#[derive(Clone)]
+struct ImplementationTemplate {
+    target: Type,
+    interface: Type,
+    generics: Vec<ast::GenericParam>,
+}
+#[derive(Clone)]
+enum InterfaceFixupKind {
+    Call {
+        interface_ty: ValueType,
+        method_name: String,
+        method_args: Vec<Type>,
+    },
+    Bind {
+        receiver_ty: ValueType,
+        method_name: String,
+        expected_function: ValueType,
+    },
+}
+#[derive(Clone)]
+struct InterfaceFixup {
+    function: ir::FunctionId,
+    instruction: usize,
+    kind: InterfaceFixupKind,
+    span: Span,
+}
 struct Context<'a> {
     checked: bool,
     active_symbol: Option<SymbolId>,
@@ -204,6 +282,11 @@ struct Context<'a> {
     instance_closures: Vec<Option<ClosureInfo>>,
     closure_ids: BTreeMap<(u32, Vec<(String, Type)>), ir::FunctionId>,
     captured_place_bindings: BTreeSet<BindingId>,
+    interfaces: BTreeMap<String, &'a ast::InterfaceDef>,
+    implementation_templates: Vec<ImplementationTemplate>,
+    interface_concrete: BTreeMap<ValueType, BTreeSet<ValueType>>,
+    interface_fixups: Vec<InterfaceFixup>,
+    active_function: ir::FunctionId,
 }
 impl<'a> Context<'a> {
     fn function(&mut self, name: &str, span: Span) -> Result<ir::FunctionId> {
@@ -464,6 +547,38 @@ impl<'a> Context<'a> {
                     target: Box::new(target),
                 }
             }
+            Type::Named(n, args) if self.resolve_interface_name(n).is_some() => {
+                let interface_name = self
+                    .resolve_interface_name(n)
+                    .expect("checked interface name");
+                let declaration = self
+                    .interfaces
+                    .get(&interface_name)
+                    .copied()
+                    .ok_or_else(|| LowerError::unsupported("type has no VM layout", span))?;
+                if args.len() != declaration.generics.len() {
+                    return Err(LowerError::invalid(
+                        "checked interface type argument count mismatch",
+                        span,
+                    ));
+                }
+                let symbol = self
+                    .semantics
+                    .type_symbol(&interface_name)
+                    .or_else(|| self.semantics.type_symbol(n))
+                    .ok_or_else(|| {
+                        LowerError::unsupported("interface has no checked symbol", span)
+                    })?;
+                let arguments = args
+                    .iter()
+                    .map(|arg| self.convert_type(arg, span, depth + 1, path))
+                    .collect::<Result<Vec<_>>>()?;
+                ValueType::Interface {
+                    symbol: symbol.0,
+                    name: interface_name,
+                    arguments,
+                }
+            }
             Type::Named(n, args) if value_type(ty, span).is_err() => {
                 let symbol = self
                     .semantics
@@ -574,6 +689,610 @@ impl<'a> Context<'a> {
         let name = expanded.join("::");
         name.strip_prefix("std::").unwrap_or(&name).to_owned()
     }
+    fn resolve_interface_name(&self, name: &str) -> Option<String> {
+        if self.interfaces.contains_key(name) {
+            return Some(name.to_owned());
+        }
+        let path: Vec<String> = name.split("::").map(str::to_owned).collect();
+        let canonical = self.canonical(&path);
+        self.interfaces
+            .contains_key(&canonical)
+            .then_some(canonical)
+    }
+    fn interface_ref(&self, name: &str) -> Option<&'a ast::InterfaceDef> {
+        let key = self.resolve_interface_name(name)?;
+        self.interfaces.get(&key).copied()
+    }
+    fn record_interface_coercion(&mut self, source: &ValueType, target: &ValueType) {
+        match (source, target) {
+            (ValueType::Nullable(source), ValueType::Nullable(target)) => {
+                self.record_interface_coercion(source, target)
+            }
+            (ValueType::Struct { .. } | ValueType::Enum { .. }, ValueType::Interface { .. }) => {
+                self.interface_concrete
+                    .entry(target.clone())
+                    .or_default()
+                    .insert(source.clone());
+            }
+            _ => {}
+        }
+    }
+    fn concrete_types_for_interface(
+        &self,
+        iface: &ValueType,
+        span: Span,
+    ) -> Result<BTreeSet<ValueType>> {
+        let ValueType::Interface { .. } = iface else {
+            return Err(LowerError::invalid(
+                "interface implementation lookup requires interface type",
+                span,
+            ));
+        };
+        let mut types = self
+            .interface_concrete
+            .get(iface)
+            .cloned()
+            .unwrap_or_default();
+        let iface_ast = source_type(iface);
+        for template in &self.implementation_templates {
+            let names: BTreeSet<String> = template
+                .generics
+                .iter()
+                .map(|g| normalize_type_name(&g.name).to_owned())
+                .collect();
+            let mut bindings = BTreeMap::new();
+            if !match_implementation_type(&template.interface, &iface_ast, &names, &mut bindings) {
+                continue;
+            }
+            let concrete_ast = substitute_type_pattern(&template.target, &bindings, 0);
+            if type_has_bound_generic(&concrete_ast, &names) {
+                continue;
+            }
+            let bounds_ok = template.generics.iter().all(|generic| {
+                let Some(actual) = bindings.get(normalize_type_name(&generic.name)) else {
+                    return false;
+                };
+                generic.bounds.iter().all(|bound| {
+                    let bound = substitute_type_pattern(bound, &bindings, 0);
+                    self.type_satisfies(actual, &bound, 0)
+                })
+            });
+            if !bounds_ok {
+                continue;
+            }
+            if let Ok(concrete) = self.value_type(&concrete_ast, span)
+                && matches!(&concrete, ValueType::Struct { .. } | ValueType::Enum { .. })
+            {
+                types.insert(concrete);
+            }
+        }
+        Ok(types)
+    }
+    fn type_satisfies(&self, actual: &Type, interface: &Type, depth: usize) -> bool {
+        if depth > 32 {
+            return false;
+        }
+        if ast_type_same(actual, interface) {
+            return true;
+        }
+        self.implementation_templates.iter().any(|template| {
+            let names: BTreeSet<String> = template
+                .generics
+                .iter()
+                .map(|g| normalize_type_name(&g.name).to_owned())
+                .collect();
+            let mut bindings = BTreeMap::new();
+            if !match_implementation_type(&template.target, actual, &names, &mut bindings) {
+                return false;
+            }
+            let implemented = substitute_type_pattern(&template.interface, &bindings, 0);
+            if !ast_type_same(&implemented, interface) {
+                return false;
+            }
+            template.generics.iter().all(|generic| {
+                let Some(bound_actual) = bindings.get(normalize_type_name(&generic.name)) else {
+                    return false;
+                };
+                generic.bounds.iter().all(|bound| {
+                    let bound = substitute_type_pattern(bound, &bindings, 0);
+                    self.type_satisfies(bound_actual, &bound, depth + 1)
+                })
+            })
+        })
+    }
+    fn method_owner_bindings(
+        &self,
+        concrete: &ValueType,
+        declaration: &ast::Function,
+        owner_count: usize,
+        method_args: &[Type],
+        span: Span,
+    ) -> Result<BTreeMap<String, Type>> {
+        let ValueType::Struct { arguments, .. } = concrete else {
+            return Err(LowerError::unsupported(
+                "interface implementor needs a concrete struct layout",
+                span,
+            ));
+        };
+        if arguments.len() != owner_count {
+            return Err(LowerError::unsupported(
+                "generic interface implementor specialization mismatch",
+                span,
+            ));
+        }
+        let mut bindings = BTreeMap::new();
+        for (generic, argument) in declaration.generics.iter().take(owner_count).zip(arguments) {
+            bindings.insert(generic.name.clone(), source_type(argument));
+        }
+        let local = declaration.generics.len().saturating_sub(owner_count);
+        if local != method_args.len() {
+            return Err(LowerError::invalid(
+                "interface method generic argument count mismatch",
+                span,
+            ));
+        }
+        for (generic, argument) in declaration
+            .generics
+            .iter()
+            .skip(owner_count)
+            .zip(method_args)
+        {
+            bindings.insert(generic.name.clone(), argument.clone());
+        }
+        Ok(bindings)
+    }
+    fn concrete_method_parts(
+        &self,
+        concrete: &ValueType,
+        method_name: &str,
+        span: Span,
+    ) -> Result<(String, Declaration<'a>, usize)> {
+        let ValueType::Struct { name, .. } = concrete else {
+            return Err(LowerError::unsupported(
+                "interface method dispatch requires a concrete struct",
+                span,
+            ));
+        };
+        let key = format!("{name}::{method_name}");
+        let declaration = self.declarations.get(&key).cloned().ok_or_else(|| {
+            LowerError::unsupported(
+                format!("interface method `{key}` is not supported by bytecode"),
+                span,
+            )
+        })?;
+        let symbol = self
+            .semantics
+            .symbol(&key)
+            .ok_or_else(|| LowerError::invalid("interface method has no checked symbol", span))?;
+        let method =
+            self.semantics.methods.get(&symbol).ok_or_else(|| {
+                LowerError::invalid("interface method has no checked metadata", span)
+            })?;
+        Ok((key, declaration, method.owner_generics.len()))
+    }
+    fn instantiate_concrete_method(
+        &mut self,
+        concrete: &ValueType,
+        method_name: &str,
+        method_args: &[Type],
+        span: Span,
+    ) -> Result<InterfaceCandidate> {
+        let (key, declaration, owner_count) =
+            self.concrete_method_parts(concrete, method_name, span)?;
+        let bindings =
+            self.method_owner_bindings(concrete, &declaration, owner_count, method_args, span)?;
+        let function = self.instance(&key, &bindings, span)?;
+        Ok(InterfaceCandidate {
+            concrete: concrete.clone(),
+            function,
+        })
+    }
+    fn infer_type_pattern_ctx(
+        &self,
+        pattern: &Type,
+        actual: &Type,
+        names: &BTreeSet<String>,
+        bindings: &mut BTreeMap<String, Type>,
+        span: Span,
+    ) -> Result<()> {
+        let canonical = |actual: &Type| -> Result<Type> {
+            let concrete = self.value_type(actual, span).map_err(|_| {
+                LowerError::unsupported(
+                    "generic function value needs a concrete function type context",
+                    span,
+                )
+            })?;
+            Ok(source_type(&concrete))
+        };
+        match (pattern, actual) {
+            (Type::Named(name, args), actual) if args.is_empty() && names.contains(name) => {
+                if matches!(actual, Type::Infer) {
+                    return Err(LowerError::unsupported(
+                        "generic function value needs a concrete function type context",
+                        span,
+                    ));
+                }
+                let actual = canonical(actual)?;
+                if let Some(existing) = bindings.get(name) {
+                    let existing = canonical(existing)?;
+                    if existing != actual {
+                        return Err(LowerError::invalid(
+                            "conflicting generic instance types",
+                            span,
+                        ));
+                    }
+                } else {
+                    bindings.insert(name.clone(), actual);
+                }
+            }
+            (Type::Named(pattern_name, pattern_args), Type::Named(actual_name, actual_args))
+                if pattern_name == actual_name && pattern_args.len() == actual_args.len() =>
+            {
+                for (pattern, actual) in pattern_args.iter().zip(actual_args) {
+                    self.infer_type_pattern_ctx(pattern, actual, names, bindings, span)?;
+                }
+            }
+            (Type::Function(pattern), Type::Function(actual))
+                if pattern.params.len() == actual.params.len() =>
+            {
+                for (pattern, actual) in pattern.params.iter().zip(&actual.params) {
+                    self.infer_type_pattern_ctx(&pattern.ty, &actual.ty, names, bindings, span)?;
+                }
+                self.infer_type_pattern_ctx(
+                    &pattern.return_type,
+                    &actual.return_type,
+                    names,
+                    bindings,
+                    span,
+                )?;
+            }
+            (Type::Nullable(pattern), Type::Nullable(actual)) => {
+                self.infer_type_pattern_ctx(pattern, actual, names, bindings, span)?
+            }
+            (Type::Nullable(pattern), actual) if !matches!(actual, Type::Infer) => {
+                self.infer_type_pattern_ctx(pattern, actual, names, bindings, span)?
+            }
+            (Type::Slice(pattern), Type::Slice(actual) | Type::Array(actual, _))
+            | (Type::Array(pattern, _), Type::Array(actual, _)) => {
+                self.infer_type_pattern_ctx(pattern, actual, names, bindings, span)?
+            }
+            (Type::Slice(pattern), Type::Named(name, args))
+                if name == "List" && args.len() == 1 =>
+            {
+                self.infer_type_pattern_ctx(pattern, &args[0], names, bindings, span)?
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    fn infer_concrete_method_args(
+        &self,
+        concrete: &ValueType,
+        method_name: &str,
+        expected_function: &ValueType,
+        span: Span,
+    ) -> Result<Vec<Type>> {
+        let ValueType::Function(callable) = expected_function else {
+            return Err(LowerError::invalid(
+                "bound interface method destination is not callable",
+                span,
+            ));
+        };
+        let (_, declaration, owner_count) =
+            self.concrete_method_parts(concrete, method_name, span)?;
+        let skip = usize::from(
+            declaration
+                .params
+                .first()
+                .is_some_and(|parameter| parameter.name == "this"),
+        );
+        if declaration.params.len().saturating_sub(skip) != callable.params.len() {
+            return Err(LowerError::invalid(
+                "bound interface method parameter count mismatch",
+                span,
+            ));
+        }
+        let local_generics: Vec<_> = declaration.generics.iter().skip(owner_count).collect();
+        if local_generics.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ValueType::Struct { arguments, .. } = concrete else {
+            return Err(LowerError::unsupported(
+                "interface implementor needs a concrete struct layout",
+                span,
+            ));
+        };
+        if arguments.len() != owner_count {
+            return Err(LowerError::unsupported(
+                "generic interface implementor specialization mismatch",
+                span,
+            ));
+        }
+        let mut pattern_bindings = BTreeMap::new();
+        for (generic, argument) in declaration.generics.iter().take(owner_count).zip(arguments) {
+            pattern_bindings.insert(generic.name.clone(), source_type(argument));
+        }
+        pattern_bindings.insert("Self".into(), source_type(concrete));
+        let names: BTreeSet<String> = local_generics
+            .iter()
+            .map(|generic| generic.name.clone())
+            .collect();
+        let mut bindings = BTreeMap::new();
+        for (parameter, expected) in declaration.params[skip..].iter().zip(&callable.params) {
+            if parameter.mutable != expected.mutable {
+                return Err(LowerError::invalid(
+                    "bound interface method parameter ref mode mismatch",
+                    span,
+                ));
+            }
+            let pattern = super::specialize::ty(&parameter.ty, &pattern_bindings);
+            let actual = source_type(&expected.ty);
+            self.infer_type_pattern_ctx(&pattern, &actual, &names, &mut bindings, span)?;
+        }
+        let pattern = super::specialize::ty(&declaration.return_type, &pattern_bindings);
+        let actual = source_type(callable.return_type.as_ref());
+        self.infer_type_pattern_ctx(&pattern, &actual, &names, &mut bindings, span)?;
+        let mut result = Vec::new();
+        for generic in local_generics {
+            let actual = bindings.get(&generic.name).ok_or_else(|| {
+                LowerError::unsupported(
+                    "generic function value requires a concrete function type context",
+                    span,
+                )
+            })?;
+            result.push(source_type(&self.value_type(actual, span)?));
+        }
+        Ok(result)
+    }
+    fn resolve_interface_fixup(
+        &mut self,
+        fixup: &InterfaceFixup,
+    ) -> Result<Vec<InterfaceCandidate>> {
+        match &fixup.kind {
+            InterfaceFixupKind::Call {
+                interface_ty,
+                method_name,
+                method_args,
+            } => {
+                let concretes = self.concrete_types_for_interface(interface_ty, fixup.span)?;
+                if concretes.is_empty() {
+                    return Err(LowerError::unsupported(
+                        format!("interface method `{method_name}` has no bytecode implementors"),
+                        fixup.span,
+                    ));
+                }
+                let mut candidates = Vec::with_capacity(concretes.len());
+                for concrete in concretes {
+                    candidates.push(self.instantiate_concrete_method(
+                        &concrete,
+                        method_name,
+                        method_args,
+                        fixup.span,
+                    )?);
+                }
+                Ok(candidates)
+            }
+            InterfaceFixupKind::Bind {
+                receiver_ty,
+                method_name,
+                expected_function,
+            } => {
+                let concretes: Vec<ValueType> = match receiver_ty {
+                    ValueType::Interface { .. } => self
+                        .concrete_types_for_interface(receiver_ty, fixup.span)?
+                        .into_iter()
+                        .collect(),
+                    ValueType::Struct { .. } => vec![(*receiver_ty).clone()],
+                    _ => {
+                        return Err(LowerError::unsupported(
+                            "bound interface method receiver needs a concrete or interface value",
+                            fixup.span,
+                        ));
+                    }
+                };
+                if concretes.is_empty() {
+                    return Err(LowerError::unsupported(
+                        format!("interface method `{method_name}` has no bytecode implementors"),
+                        fixup.span,
+                    ));
+                }
+                let mut candidates = Vec::with_capacity(concretes.len());
+                for concrete in concretes {
+                    let method_args = self.infer_concrete_method_args(
+                        &concrete,
+                        method_name,
+                        expected_function,
+                        fixup.span,
+                    )?;
+                    candidates.push(self.instantiate_concrete_method(
+                        &concrete,
+                        method_name,
+                        &method_args,
+                        fixup.span,
+                    )?);
+                }
+                Ok(candidates)
+            }
+        }
+    }
+}
+fn normalize_type_name(name: &str) -> &str {
+    match name {
+        "int" | "int64" => "i64",
+        "int8" => "i8",
+        "int16" => "i16",
+        "int32" => "i32",
+        "uint8" => "u8",
+        "uint16" => "u16",
+        "uint32" => "u32",
+        "uint64" => "u64",
+        "float32" => "f32",
+        "float64" | "float" => "f64",
+        _ => name,
+    }
+}
+fn ast_type_same(left: &Type, right: &Type) -> bool {
+    match (left, right) {
+        (Type::Named(a, aa), Type::Named(b, bb)) => {
+            normalize_type_name(a) == normalize_type_name(b)
+                && aa.len() == bb.len()
+                && aa.iter().zip(bb).all(|(a, b)| ast_type_same(a, b))
+        }
+        (Type::Nullable(a), Type::Nullable(b)) | (Type::Slice(a), Type::Slice(b)) => {
+            ast_type_same(a, b)
+        }
+        (Type::Array(a, n), Type::Array(b, m)) => n == m && ast_type_same(a, b),
+        (Type::Function(a), Type::Function(b)) => {
+            a.throws == b.throws
+                && a.params.len() == b.params.len()
+                && a.params
+                    .iter()
+                    .zip(&b.params)
+                    .all(|(a, b)| a.mutable == b.mutable && ast_type_same(&a.ty, &b.ty))
+                && ast_type_same(&a.return_type, &b.return_type)
+        }
+        (Type::Unit, Type::Unit) | (Type::Infer, Type::Infer) => true,
+        (Type::Dyn(a), Type::Dyn(b)) => a == b,
+        _ => false,
+    }
+}
+fn match_implementation_type(
+    pattern: &Type,
+    actual: &Type,
+    names: &BTreeSet<String>,
+    bindings: &mut BTreeMap<String, Type>,
+) -> bool {
+    match (pattern, actual) {
+        (Type::Named(name, args), actual)
+            if args.is_empty() && names.contains(normalize_type_name(name)) =>
+        {
+            let key = normalize_type_name(name);
+            if let Some(existing) = bindings.get(key) {
+                ast_type_same(existing, actual)
+            } else {
+                bindings.insert(key.to_owned(), actual.clone());
+                true
+            }
+        }
+        (Type::Named(a, aa), Type::Named(b, bb)) => {
+            normalize_type_name(a) == normalize_type_name(b)
+                && aa.len() == bb.len()
+                && aa
+                    .iter()
+                    .zip(bb)
+                    .all(|(a, b)| match_implementation_type(a, b, names, bindings))
+        }
+        (Type::Nullable(a), Type::Nullable(b)) | (Type::Slice(a), Type::Slice(b)) => {
+            match_implementation_type(a, b, names, bindings)
+        }
+        (Type::Array(a, n), Type::Array(b, m)) => {
+            n == m && match_implementation_type(a, b, names, bindings)
+        }
+        (Type::Function(a), Type::Function(b)) => {
+            a.throws == b.throws
+                && a.params.len() == b.params.len()
+                && a.params.iter().zip(&b.params).all(|(a, b)| {
+                    a.mutable == b.mutable
+                        && match_implementation_type(&a.ty, &b.ty, names, bindings)
+                })
+                && match_implementation_type(&a.return_type, &b.return_type, names, bindings)
+        }
+        _ => ast_type_same(pattern, actual),
+    }
+}
+fn substitute_type_pattern(ty: &Type, bindings: &BTreeMap<String, Type>, depth: usize) -> Type {
+    if depth > 32 {
+        return Type::Infer;
+    }
+    match ty {
+        Type::Named(name, args) if args.is_empty() => bindings
+            .get(normalize_type_name(name))
+            .cloned()
+            .unwrap_or_else(|| ty.clone()),
+        Type::Named(name, args) => Type::Named(
+            name.clone(),
+            args.iter()
+                .map(|arg| substitute_type_pattern(arg, bindings, depth + 1))
+                .collect(),
+        ),
+        Type::Nullable(inner) => Type::Nullable(Box::new(substitute_type_pattern(
+            inner,
+            bindings,
+            depth + 1,
+        ))),
+        Type::Slice(inner) => Type::Slice(Box::new(substitute_type_pattern(
+            inner,
+            bindings,
+            depth + 1,
+        ))),
+        Type::Array(inner, len) => Type::Array(
+            Box::new(substitute_type_pattern(inner, bindings, depth + 1)),
+            *len,
+        ),
+        Type::Function(function) => Type::Function(
+            function.map_types(|arg| substitute_type_pattern(arg, bindings, depth + 1)),
+        ),
+        other => other.clone(),
+    }
+}
+fn type_has_bound_generic(ty: &Type, names: &BTreeSet<String>) -> bool {
+    match ty {
+        Type::Named(name, args) if args.is_empty() => names.contains(normalize_type_name(name)),
+        Type::Named(_, args) => args.iter().any(|arg| type_has_bound_generic(arg, names)),
+        Type::Nullable(inner) | Type::Slice(inner) | Type::Array(inner, _) => {
+            type_has_bound_generic(inner, names)
+        }
+        Type::Function(function) => {
+            function
+                .params
+                .iter()
+                .any(|parameter| type_has_bound_generic(&parameter.ty, names))
+                || type_has_bound_generic(&function.return_type, names)
+        }
+        _ => false,
+    }
+}
+fn is_builtin_type_name(name: &str) -> bool {
+    matches!(
+        name,
+        "int"
+            | "int8"
+            | "int16"
+            | "int32"
+            | "int64"
+            | "uint8"
+            | "uint16"
+            | "uint32"
+            | "uint64"
+            | "float"
+            | "float32"
+            | "float64"
+            | "bool"
+            | "char"
+            | "string"
+            | "List"
+            | "Weak"
+            | "Error"
+            | "Task"
+            | "__taskThrows"
+            | "__null"
+            | "Range"
+            | "View"
+            | "Array"
+    )
+}
+fn is_generic_receiver_type(ty: &Type, semantics: &crate::hir::SemanticModel) -> bool {
+    let mut ty = ty;
+    while let Type::Nullable(inner) = ty {
+        ty = inner;
+    }
+    matches!(
+        ty,
+        Type::Named(name, args)
+            if args.is_empty()
+                && semantics.type_symbol(name).is_none()
+                && !is_builtin_type_name(name)
+    )
 }
 fn source_type(ty: &ValueType) -> Type {
     match ty {
@@ -608,6 +1327,9 @@ fn source_type(ty: &ValueType) -> Type {
         }
         | ValueType::Enum {
             name, arguments, ..
+        }
+        | ValueType::Interface {
+            name, arguments, ..
         } => Type::Named(name.clone(), arguments.iter().map(source_type).collect()),
         ValueType::Place(inner) => source_type(inner),
     }
@@ -622,7 +1344,11 @@ fn infer_instance(
     match (pattern, actual) {
         (Type::Named(name, args), _) if args.is_empty() && names.contains(name) => {
             if let Some(existing) = bindings.get(name) {
-                if value_type(existing, span)? != *actual {
+                let same = match value_type(existing, span) {
+                    Ok(ty) => ty == *actual,
+                    Err(_) => source_type(actual) == *existing,
+                };
+                if !same {
                     return Err(LowerError::invalid(
                         "conflicting generic instance types",
                         span,
@@ -636,6 +1362,20 @@ fn infer_instance(
             infer_instance(inner, actual, names, bindings, span)?
         }
         (Type::Nullable(inner), actual) => infer_instance(inner, actual, names, bindings, span)?,
+        (
+            Type::Named(name, args),
+            ValueType::Interface {
+                name: actual,
+                arguments,
+                ..
+            },
+        ) if normalize_type_name(name) == normalize_type_name(actual)
+            && args.len() == arguments.len() =>
+        {
+            for (pattern, actual) in args.iter().zip(arguments) {
+                infer_instance(pattern, actual, names, bindings, span)?;
+            }
+        }
         (Type::Named(name, args), ValueType::List { element })
             if name == "List" && args.len() == 1 =>
         {
@@ -900,15 +1640,25 @@ fn scan_place_expr(
         ExprKind::Field { base, .. } | ExprKind::SafeField { base, .. } => {
             if checked
                 && matches!(&e.kind, ExprKind::Field { .. })
-                && let Some(checked_expr) = semantics.expressions.get(&e.id)
-                && let Some(Resolution::Symbol(symbol)) = &checked_expr.resolution
-                && semantics
-                    .symbols
-                    .get(symbol.0 as usize)
-                    .is_some_and(|symbol| symbol.kind == crate::hir::SymbolKind::Method)
                 && semantics.expressions.contains_key(&base.id)
             {
-                record_place_root(base.as_ref(), semantics, checked, ids, names);
+                let method_receiver = semantics.expressions.get(&e.id).is_some_and(|checked| {
+                    match &checked.resolution {
+                        Some(Resolution::Symbol(symbol)) => semantics
+                            .symbols
+                            .get(symbol.0 as usize)
+                            .is_some_and(|symbol| symbol.kind == crate::hir::SymbolKind::Method),
+                        Some(Resolution::InterfaceMethod { .. }) => true,
+                        _ => false,
+                    }
+                });
+                let generic_receiver = semantics
+                    .expressions
+                    .get(&base.id)
+                    .is_some_and(|checked| is_generic_receiver_type(&checked.ty, semantics));
+                if method_receiver || generic_receiver {
+                    record_place_root(base.as_ref(), semantics, checked, ids, names);
+                }
             }
             scan_place_expr(base, semantics, checked, ids, names);
         }
@@ -1547,6 +2297,49 @@ impl<'a, 'b> Builder<'a, 'b> {
         if self.ty(src) == expected {
             return Ok(src);
         }
+        let source_ty = self.ty(src).clone();
+        if ir::interface_coercible(&source_ty, expected) {
+            self.cx.record_interface_coercion(&source_ty, expected);
+            let dst = self.alloc(expected.clone(), span)?;
+            self.emit(Op::CoerceInterface { dst, src }, span);
+            return Ok(dst);
+        }
+        if let (ValueType::List { element: a }, ValueType::List { element: b }) =
+            (&source_ty, expected)
+            && ir::interface_coercible(a, b)
+        {
+            self.cx.record_interface_coercion(a, b);
+            let dst = self.alloc(expected.clone(), span)?;
+            self.emit(Op::CoerceInterfaceCollection { dst, src }, span);
+            return Ok(dst);
+        }
+        if let (
+            ValueType::Array {
+                element: a,
+                len: an,
+            },
+            ValueType::Array {
+                element: b,
+                len: bn,
+            },
+        ) = (&source_ty, expected)
+            && an == bn
+            && ir::interface_coercible(a, b)
+        {
+            self.cx.record_interface_coercion(a, b);
+            let dst = self.alloc(expected.clone(), span)?;
+            self.emit(Op::CoerceInterfaceCollection { dst, src }, span);
+            return Ok(dst);
+        }
+        if let (ValueType::Slice { element: a }, ValueType::Slice { element: b }) =
+            (&source_ty, expected)
+            && ir::interface_coercible(a, b)
+        {
+            self.cx.record_interface_coercion(a, b);
+            let dst = self.alloc(expected.clone(), span)?;
+            self.emit(Op::CoerceInterfaceCollection { dst, src }, span);
+            return Ok(dst);
+        }
         if let ValueType::Nullable(inner) = expected {
             let src = self.coerce(src, Some(inner), span)?;
             let dst = self.alloc(expected.clone(), span)?;
@@ -1556,9 +2349,12 @@ impl<'a, 'b> Builder<'a, 'b> {
         if let (
             ValueType::Array { element: a, .. } | ValueType::List { element: a },
             ValueType::Slice { element: b },
-        ) = (self.ty(src), expected)
-            && a == b
+        ) = (&source_ty, expected)
+            && (a == b || ir::interface_coercible(a, b))
         {
+            if a != b {
+                self.cx.record_interface_coercion(a, b);
+            }
             let dst = self.alloc(expected.clone(), span)?;
             self.emit(Op::Cast { dst, src }, span);
             return Ok(dst);
@@ -2088,19 +2884,33 @@ impl<'a, 'b> Builder<'a, 'b> {
         if !matches!(e.kind, ExprKind::Path(_) | ExprKind::Field { .. }) {
             return false;
         }
-        let Some(Resolution::Symbol(symbol)) = checked.resolution else {
+        if let Some(Resolution::Symbol(symbol)) = checked.resolution {
+            return self
+                .cx
+                .semantics
+                .symbols
+                .get(symbol.0 as usize)
+                .is_some_and(|symbol| {
+                    matches!(
+                        symbol.kind,
+                        crate::hir::SymbolKind::Function | crate::hir::SymbolKind::Method
+                    )
+                });
+        }
+        if !matches!(&checked.ty, Type::Function(_)) {
             return false;
-        };
-        self.cx
-            .semantics
-            .symbols
-            .get(symbol.0 as usize)
-            .is_some_and(|symbol| {
-                matches!(
-                    symbol.kind,
-                    crate::hir::SymbolKind::Function | crate::hir::SymbolKind::Method
-                )
-            })
+        }
+        if matches!(
+            &checked.resolution,
+            Some(Resolution::InterfaceMethod { .. })
+        ) {
+            return true;
+        }
+        matches!(&e.kind, ExprKind::Field { base, .. }
+        if checked.resolution.is_none()
+            && self.cx.semantics.expressions.get(&base.id).is_some_and(|base| {
+                is_generic_receiver_type(&base.ty, self.cx.semantics)
+            }))
     }
     fn function_value_expr(&mut self, e: &Expr) -> Result<Register> {
         let checked = self
@@ -2112,11 +2922,9 @@ impl<'a, 'b> Builder<'a, 'b> {
             .ok_or_else(|| {
                 LowerError::unsupported("function value has no checked expression", e.span)
             })?;
-        let Some(Resolution::Symbol(symbol)) = checked.resolution else {
-            return Err(LowerError::invalid(
-                "function value has no checked symbol",
-                e.span,
-            ));
+        let symbol = match checked.resolution.clone() {
+            Some(Resolution::Symbol(symbol)) => symbol,
+            _ => return self.interface_method_value_expr(e, &checked),
         };
         let symbol_name = self
             .cx
@@ -2169,6 +2977,90 @@ impl<'a, 'b> Builder<'a, 'b> {
         } else {
             self.named_function_value(&symbol_name, &declaration, &signature, &callable, e.span)
         }
+    }
+    fn interface_method_value_expr(
+        &mut self,
+        e: &Expr,
+        checked: &crate::hir::CheckedExpression,
+    ) -> Result<Register> {
+        let ExprKind::Field { base, name } = &e.kind else {
+            return Err(LowerError::invalid(
+                "interface method value requires a field expression",
+                e.span,
+            ));
+        };
+        let specialized = super::specialize::ty(&checked.ty, &self.cx.active_bindings);
+        let ValueType::Function(callable) = self.cx.value_type(&specialized, e.span)? else {
+            return Err(LowerError::invalid(
+                "interface method value has a non-callable checked type",
+                e.span,
+            ));
+        };
+        let receiver_type = self.specialized_checked_type(base)?;
+        let receiver_value_ty = self.cx.value_type(&receiver_type, e.span)?;
+        if !matches!(
+            &receiver_value_ty,
+            ValueType::Interface { .. } | ValueType::Struct { .. }
+        ) {
+            return Err(LowerError::unsupported(
+                "bound interface method receiver type is not supported by bytecode",
+                e.span,
+            ));
+        }
+        let rooted = self.rooted_storage(base);
+        let forbidden = checked_root_binding(base, self.cx.semantics)
+            .and_then(|id| self.cx.semantics.bindings.get(id.0 as usize))
+            .is_some_and(|binding| binding.mode == BindingMode::Ref);
+        let receiver = if rooted {
+            self.place(base)?
+        } else {
+            self.expr(base, None)?
+        };
+        if rooted {
+            let expected = ValueType::Place(Box::new(receiver_value_ty.clone()));
+            if self.ty(receiver) != &expected {
+                return Err(LowerError::invalid(
+                    "bound interface method receiver type mismatch",
+                    base.span,
+                ));
+            }
+        } else if self.ty(receiver) != &receiver_value_ty {
+            return Err(LowerError::invalid(
+                "bound interface method receiver type mismatch",
+                base.span,
+            ));
+        }
+        let dst = self.alloc(ValueType::Function(callable.clone()), e.span)?;
+        if forbidden {
+            self.emit(
+                Op::Trap {
+                    message: "ref parameter views must not escape into a method value".into(),
+                },
+                e.span,
+            );
+            return Ok(dst);
+        }
+        let expected_function = ValueType::Function(callable);
+        let instruction = self.emit(
+            Op::BindInterfaceMethod {
+                dst,
+                receiver,
+                place: rooted,
+                candidates: Vec::new(),
+            },
+            e.span,
+        );
+        self.cx.interface_fixups.push(InterfaceFixup {
+            function: self.cx.active_function,
+            instruction,
+            kind: InterfaceFixupKind::Bind {
+                receiver_ty: receiver_value_ty,
+                method_name: name.clone(),
+                expected_function,
+            },
+            span: e.span,
+        });
+        Ok(dst)
     }
     fn named_function_value(
         &mut self,
@@ -2843,7 +3735,20 @@ impl<'a, 'b> Builder<'a, 'b> {
             }
             ExprKind::Cast { expr, ty } => {
                 let ty = self.cx.value_type(ty, span)?;
-                if matches!(ty, ValueType::Array { .. } | ValueType::Function(_)) {
+                let interface_target = matches!(ty.payload(), ValueType::Interface { .. });
+                let collection_interface = matches!(
+                    &ty,
+                    ValueType::List { element }
+                        | ValueType::Array { element, .. }
+                        | ValueType::Slice { element }
+                        if matches!(element.payload(), ValueType::Interface { .. })
+                );
+                if matches!(
+                    ty,
+                    ValueType::Array { .. } | ValueType::Function(_) | ValueType::Slice { .. }
+                ) || interface_target
+                    || collection_interface
+                {
                     self.expr(expr, Some(&ty))?
                 } else {
                     let raw = ValueType::Int {
@@ -2871,6 +3776,8 @@ impl<'a, 'b> Builder<'a, 'b> {
                 if let Some(reg) = self.checked_method_call(e, callee, args)? {
                     reg
                 } else if direct_candidate && let Some(reg) = self.checked_call(e, args)? {
+                    reg
+                } else if let Some(reg) = self.interface_method_call(e, callee, args)? {
                     reg
                 } else if let Some(reg) = self.indirect_call(callee, type_args, args, span)? {
                     reg
@@ -3494,6 +4401,263 @@ impl<'a, 'b> Builder<'a, 'b> {
             _ => None,
         })
     }
+    fn specialized_call_generic_args(
+        &self,
+        checked: &crate::hir::CheckedExpression,
+        span: Span,
+    ) -> Result<Vec<Type>> {
+        let mut method_args = Vec::new();
+        for argument in &checked.generic_args {
+            let specialized = super::specialize::ty(argument, &self.cx.active_bindings);
+            let concrete = self.cx.value_type(&specialized, span)?;
+            method_args.push(source_type(&concrete));
+        }
+        Ok(method_args)
+    }
+    fn checked_call_result_type(&self, e: &Expr) -> Result<ValueType> {
+        let checked = self.cx.semantics.expressions.get(&e.id).ok_or_else(|| {
+            LowerError::invalid("method call has no checked expression type", e.span)
+        })?;
+        let specialized = super::specialize::ty(&checked.ty, &self.cx.active_bindings);
+        self.cx.value_type(&specialized, e.span)
+    }
+    fn interface_method_call(
+        &mut self,
+        e: &Expr,
+        callee: &Expr,
+        args: &[ast::Argument],
+    ) -> Result<Option<Register>> {
+        let ExprKind::Field { base, name } = &callee.kind else {
+            return Ok(None);
+        };
+        let Some(base_checked) = self.cx.semantics.expressions.get(&base.id).cloned() else {
+            return Ok(None);
+        };
+        let callee_resolution = self
+            .cx
+            .semantics
+            .expressions
+            .get(&callee.id)
+            .and_then(|checked| checked.resolution.clone());
+        let interface_resolution =
+            matches!(callee_resolution, Some(Resolution::InterfaceMethod { .. }));
+        let generic_base = is_generic_receiver_type(&base_checked.ty, self.cx.semantics);
+        if !interface_resolution && !generic_base {
+            return Ok(None);
+        }
+        let receiver_type = super::specialize::ty(&base_checked.ty, &self.cx.active_bindings);
+        if let Type::Named(receiver_name, receiver_args) = &receiver_type
+            && let Some(interface_name) = self.cx.resolve_interface_name(receiver_name)
+        {
+            let mut interface_args = Vec::with_capacity(receiver_args.len());
+            for argument in receiver_args {
+                let specialized = super::specialize::ty(argument, &self.cx.active_bindings);
+                let concrete = self.cx.value_type(&specialized, e.span)?;
+                interface_args.push(source_type(&concrete));
+            }
+            return self
+                .interface_dispatch_call(e, base, &interface_name, &interface_args, name, args)
+                .map(Some);
+        }
+        if interface_resolution {
+            return Err(LowerError::unsupported(
+                "interface method receiver has no supported bytecode type",
+                e.span,
+            ));
+        }
+        self.concrete_bound_method_call(e, base, name, args, &receiver_type)
+            .map(Some)
+    }
+    fn concrete_bound_method_call(
+        &mut self,
+        e: &Expr,
+        base: &Expr,
+        method_name: &str,
+        args: &[ast::Argument],
+        receiver_type: &Type,
+    ) -> Result<Register> {
+        let receiver_value_ty = self.cx.value_type(receiver_type, e.span)?;
+        if !matches!(&receiver_value_ty, ValueType::Struct { .. }) {
+            return Err(LowerError::unsupported(
+                "generic bound method receiver needs a concrete struct",
+                e.span,
+            ));
+        }
+        let call_checked = self
+            .cx
+            .semantics
+            .expressions
+            .get(&e.id)
+            .cloned()
+            .ok_or_else(|| {
+                LowerError::invalid("generic method call has no checked expression", e.span)
+            })?;
+        let method_args = self.specialized_call_generic_args(&call_checked, e.span)?;
+        let (key, declaration, owner_count) =
+            self.cx
+                .concrete_method_parts(&receiver_value_ty, method_name, e.span)?;
+        let bindings = self.cx.method_owner_bindings(
+            &receiver_value_ty,
+            &declaration,
+            owner_count,
+            &method_args,
+            e.span,
+        )?;
+        let function = self.cx.instance(&key, &bindings, e.span)?;
+        let signature = self.cx.signatures[function as usize].clone();
+        if args.len().checked_add(1) != Some(signature.params.len()) {
+            return Err(LowerError::invalid(
+                "generic bound method call argument count mismatch",
+                e.span,
+            ));
+        }
+        let receiver = self.place(base)?;
+        if self.ty(receiver) != &signature.params[0] {
+            return Err(LowerError::invalid(
+                "generic bound method receiver type mismatch",
+                base.span,
+            ));
+        }
+        let mut values = Vec::new();
+        for (argument, parameter) in args.iter().zip(&signature.params[1..]) {
+            values.push(self.parameter_argument(argument, parameter)?);
+        }
+        let concrete = self.alloc(signature.ret.clone(), e.span)?;
+        self.emit(
+            Op::MethodCall {
+                dst: concrete,
+                function,
+                receiver,
+                args: values,
+            },
+            e.span,
+        );
+        let expected = self.checked_call_result_type(e)?;
+        self.coerce(concrete, Some(&expected), e.span)
+    }
+    fn interface_dispatch_call(
+        &mut self,
+        e: &Expr,
+        base: &Expr,
+        interface_name: &str,
+        interface_args: &[Type],
+        method_name: &str,
+        args: &[ast::Argument],
+    ) -> Result<Register> {
+        let (iface_generics, method_generics, method_params) = {
+            let interface = self.cx.interface_ref(interface_name).ok_or_else(|| {
+                LowerError::invalid("checked interface declaration is missing", e.span)
+            })?;
+            let method = interface
+                .methods
+                .iter()
+                .find(|method| method.name == method_name)
+                .ok_or_else(|| {
+                    LowerError::invalid("checked interface method declaration is missing", e.span)
+                })?;
+            (
+                interface.generics.clone(),
+                method.generics.clone(),
+                method.params.clone(),
+            )
+        };
+        let call_checked = self
+            .cx
+            .semantics
+            .expressions
+            .get(&e.id)
+            .cloned()
+            .ok_or_else(|| {
+                LowerError::invalid("interface method call has no checked expression", e.span)
+            })?;
+        let method_args = self.specialized_call_generic_args(&call_checked, e.span)?;
+        if method_generics.len() != method_args.len() {
+            return Err(LowerError::invalid(
+                "interface method generic argument count mismatch",
+                e.span,
+            ));
+        }
+        let mut bindings = BTreeMap::new();
+        for (generic, argument) in iface_generics.iter().zip(interface_args) {
+            bindings.insert(generic.name.clone(), argument.clone());
+        }
+        let interface_type = Type::Named(interface_name.to_owned(), interface_args.to_vec());
+        bindings.insert("Self".into(), interface_type.clone());
+        for (generic, argument) in method_generics.iter().zip(&method_args) {
+            bindings.insert(generic.name.clone(), argument.clone());
+        }
+        let skip = usize::from(
+            method_params
+                .first()
+                .is_some_and(|parameter| parameter.name == "this"),
+        );
+        let mut expected_params = Vec::new();
+        for parameter in method_params.iter().skip(skip) {
+            let specialized = super::specialize::ty(&parameter.ty, &bindings);
+            let ty = self.cx.value_type(&specialized, e.span)?;
+            expected_params.push(if parameter.mutable {
+                ValueType::Place(Box::new(ty))
+            } else {
+                ty
+            });
+        }
+        if args.len() != expected_params.len() {
+            return Err(LowerError::invalid(
+                "interface method parameter count mismatch",
+                e.span,
+            ));
+        }
+        let receiver_interface_ty = self.cx.value_type(&interface_type, e.span)?;
+        if !matches!(&receiver_interface_ty, ValueType::Interface { .. }) {
+            return Err(LowerError::invalid(
+                "checked interface method receiver is not an interface",
+                base.span,
+            ));
+        }
+        let receiver = self.place(base)?;
+        let expected_receiver = ValueType::Place(Box::new(receiver_interface_ty.clone()));
+        if self.ty(receiver) != &expected_receiver {
+            return Err(LowerError::invalid(
+                "checked interface method receiver type mismatch",
+                base.span,
+            ));
+        }
+        let dispatch = self.alloc(receiver_interface_ty.clone(), e.span)?;
+        self.emit(
+            Op::LoadPlace {
+                dst: dispatch,
+                place: receiver,
+            },
+            e.span,
+        );
+        let mut values = Vec::new();
+        for (argument, expected) in args.iter().zip(&expected_params) {
+            values.push(self.parameter_argument(argument, expected)?);
+        }
+        let result = self.checked_call_result_type(e)?;
+        let dst = self.alloc(result, e.span)?;
+        let instruction = self.emit(
+            Op::InterfaceCall {
+                dst,
+                receiver,
+                dispatch,
+                args: values,
+                candidates: Vec::new(),
+            },
+            e.span,
+        );
+        self.cx.interface_fixups.push(InterfaceFixup {
+            function: self.cx.active_function,
+            instruction,
+            kind: InterfaceFixupKind::Call {
+                interface_ty: receiver_interface_ty,
+                method_name: method_name.to_owned(),
+                method_args,
+            },
+            span: e.span,
+        });
+        Ok(dst)
+    }
     fn checked_method_call(
         &mut self,
         e: &Expr,
@@ -3883,6 +5047,18 @@ impl<'a, 'b> Builder<'a, 'b> {
                     ));
                 }
                 let hint = self.operand_hint(&args[0].value);
+                if matches!(hint.as_ref(), Some(ValueType::Interface { .. })) {
+                    let src = self.expr(&args[0].value, hint.as_ref())?;
+                    if !matches!(self.ty(src), ValueType::Interface { .. }) {
+                        return Err(LowerError::unsupported(
+                            "clone builtin requires an interface value in bytecode",
+                            span,
+                        ));
+                    }
+                    let dst = self.alloc(self.ty(src).clone(), span)?;
+                    self.emit(Op::Clone { dst, src }, span);
+                    return Ok(dst);
+                }
                 if !matches!(hint.as_ref(), Some(ValueType::Weak { .. })) {
                     return Err(LowerError::unsupported(
                         "clone builtin requires a Weak managed value in bytecode",
@@ -4083,6 +5259,11 @@ impl<'a, 'b> Builder<'a, 'b> {
                 if matches!(self.ty(src), ValueType::Weak { .. }) {
                     let dst = self.alloc(self.ty(src).clone(), span)?;
                     self.emit(Op::Copy { dst, src }, span);
+                    return Ok(dst);
+                }
+                if matches!(self.ty(src), ValueType::Interface { .. }) {
+                    let dst = self.alloc(self.ty(src).clone(), span)?;
+                    self.emit(Op::Clone { dst, src }, span);
                     return Ok(dst);
                 }
                 if self.ty(src).element().is_none() {

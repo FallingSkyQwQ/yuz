@@ -148,6 +148,16 @@ fn validate_type(
                     todo.push((argument, depth + 1, 1, false));
                 }
             }
+            ValueType::Interface {
+                name, arguments, ..
+            } => {
+                if name.is_empty() {
+                    return Err(err("empty interface type name", span));
+                }
+                for argument in arguments {
+                    todo.push((argument, depth + 1, 1, false));
+                }
+            }
             ValueType::Struct {
                 name,
                 arguments,
@@ -326,6 +336,17 @@ pub fn verify(module: &Module) -> Result<(), Diagnostic> {
                     todo.extend(arguments.iter());
                     todo.extend(variants.iter().flat_map(|variant| variant.payload.iter()));
                 }
+                ValueType::Interface {
+                    symbol, arguments, ..
+                } => {
+                    let key = (*symbol, arguments.as_slice());
+                    if let Some(previous) = layouts.insert(key, ty)
+                        && previous != ty
+                    {
+                        return Err(err("inconsistent nominal interface layout", f.span));
+                    }
+                    todo.extend(arguments.iter());
+                }
                 ValueType::Nullable(t)
                 | ValueType::Array { element: t, .. }
                 | ValueType::List { element: t }
@@ -357,6 +378,20 @@ pub fn verify(module: &Module) -> Result<(), Diagnostic> {
                 | Op::HostCall { args, .. } => bound(
                     &mut operands,
                     args.len(),
+                    MAX_TOTAL,
+                    "operand count",
+                    instruction.span,
+                )?,
+                Op::InterfaceCall { args, .. } => bound(
+                    &mut operands,
+                    args.len().saturating_add(2),
+                    MAX_TOTAL,
+                    "operand count",
+                    instruction.span,
+                )?,
+                Op::BindInterfaceMethod { .. } => bound(
+                    &mut operands,
+                    1,
                     MAX_TOTAL,
                     "operand count",
                     instruction.span,
@@ -596,6 +631,30 @@ fn validate_instruction(module: &Module, f: &Function, i: &Instruction) -> Resul
                 "callable coercion signature mismatch",
             )
         }
+        Op::CoerceInterface { dst, src } => require(
+            super::ir::interface_coercible(ty(*src)?, ty(*dst)?),
+            "interface coercion type mismatch",
+        ),
+        Op::CoerceInterfaceCollection { dst, src } => {
+            let valid = match (ty(*src)?, ty(*dst)?) {
+                (T::List { element: source }, T::List { element: target })
+                | (T::Slice { element: source }, T::Slice { element: target }) => {
+                    super::ir::interface_coercible(source, target)
+                }
+                (
+                    T::Array {
+                        element: source,
+                        len: source_len,
+                    },
+                    T::Array {
+                        element: target,
+                        len: target_len,
+                    },
+                ) => source_len == target_len && super::ir::interface_coercible(source, target),
+                _ => false,
+            };
+            require(valid, "interface collection coercion type mismatch")
+        }
         Op::CallValue { dst, callee, args } => {
             let T::Function(signature) = ty(*callee)? else {
                 return Err(err("indirect call source must be callable", span));
@@ -628,6 +687,158 @@ fn validate_instruction(module: &Module, f: &Function, i: &Instruction) -> Resul
             same(ty(*dst)?, &callee.return_type)?;
             for (src, param) in args.iter().zip(&callee.params[1..]) {
                 same(ty(*src)?, &param.ty)?;
+            }
+            Ok(())
+        }
+        Op::InterfaceCall {
+            dst,
+            receiver,
+            dispatch,
+            args,
+            candidates,
+        } => {
+            let T::Place(inner) = ty(*receiver)? else {
+                return Err(err("interface call receiver must be a location", span));
+            };
+            let T::Interface { .. } = inner.as_ref() else {
+                return Err(err(
+                    "interface call receiver must reference an interface",
+                    span,
+                ));
+            };
+            same(ty(*dispatch)?, inner.as_ref())?;
+            ty(*dst)?;
+            require(
+                !candidates.is_empty(),
+                "interface call requires at least one implementation",
+            )?;
+            let mut seen = std::collections::BTreeSet::new();
+            for candidate in candidates {
+                require(
+                    matches!(&candidate.concrete, T::Struct { .. }),
+                    "interface implementation must be a concrete struct",
+                )?;
+                require(
+                    seen.insert(candidate.concrete.clone()),
+                    "duplicate interface implementation candidate",
+                )?;
+                let callee = module
+                    .functions
+                    .get(candidate.function as usize)
+                    .ok_or_else(|| err("interface target function ID out of bounds", span))?;
+                require(is_method(callee), "interface target must use receiver ABI")?;
+                require(
+                    closure_captures(callee).is_none(),
+                    "interface target cannot reference a closure body",
+                )?;
+                let Some(T::Place(actual_receiver)) = callee.params.first().map(|param| &param.ty)
+                else {
+                    return Err(err("interface target must use a receiver parameter", span));
+                };
+                require(
+                    matches!(actual_receiver.as_ref(), T::Struct { .. }),
+                    "interface target receiver must reference a struct",
+                )?;
+                same(actual_receiver.as_ref(), &candidate.concrete)?;
+                require(
+                    args.len().checked_add(1) == Some(callee.params.len()),
+                    "interface call argument count mismatch",
+                )?;
+                for (src, param) in args.iter().zip(&callee.params[1..]) {
+                    same(ty(*src)?, &param.ty)?;
+                }
+                require(
+                    super::ir::callable_return_compatible(ty(*dst)?, &callee.return_type),
+                    "interface call return type mismatch",
+                )?;
+            }
+            Ok(())
+        }
+        Op::BindInterfaceMethod {
+            dst,
+            receiver,
+            place,
+            candidates,
+        } => {
+            let T::Function(signature) = ty(*dst)? else {
+                return Err(err(
+                    "bound interface method destination must be callable",
+                    span,
+                ));
+            };
+            let receiver_ty = if *place {
+                let T::Place(inner) = ty(*receiver)? else {
+                    return Err(err(
+                        "bound interface method place receiver must be a location",
+                        span,
+                    ));
+                };
+                inner.as_ref()
+            } else {
+                ty(*receiver)?
+            };
+            let receiver_is_interface = matches!(receiver_ty, T::Interface { .. });
+            let receiver_is_struct = matches!(receiver_ty, T::Struct { .. });
+            require(
+                receiver_is_interface || receiver_is_struct,
+                "bound interface method receiver type mismatch",
+            )?;
+            require(
+                !candidates.is_empty(),
+                "bound interface method requires at least one implementation",
+            )?;
+            if receiver_is_struct {
+                require(
+                    candidates.len() == 1 && &candidates[0].concrete == receiver_ty,
+                    "bound interface method receiver/implementation mismatch",
+                )?;
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            for candidate in candidates {
+                require(
+                    matches!(&candidate.concrete, T::Struct { .. }),
+                    "interface implementation must be a concrete struct",
+                )?;
+                require(
+                    seen.insert(candidate.concrete.clone()),
+                    "duplicate interface implementation candidate",
+                )?;
+                let callee = module
+                    .functions
+                    .get(candidate.function as usize)
+                    .ok_or_else(|| err("interface target function ID out of bounds", span))?;
+                require(is_method(callee), "interface target must use receiver ABI")?;
+                require(
+                    closure_captures(callee).is_none(),
+                    "interface target cannot reference a closure body",
+                )?;
+                let Some(T::Place(actual_receiver)) = callee.params.first().map(|param| &param.ty)
+                else {
+                    return Err(err("interface target must use a receiver parameter", span));
+                };
+                require(
+                    matches!(actual_receiver.as_ref(), T::Struct { .. }),
+                    "interface target receiver must reference a struct",
+                )?;
+                same(actual_receiver.as_ref(), &candidate.concrete)?;
+                require(
+                    callee.params.len().checked_sub(1) == Some(signature.params.len()),
+                    "bound interface method parameter count mismatch",
+                )?;
+                for (param, expected) in callee.params[1..].iter().zip(&signature.params) {
+                    same(&param.ty, &parameter_type(expected))?;
+                }
+                require(
+                    super::ir::callable_return_compatible(
+                        signature.return_type.as_ref(),
+                        &callee.return_type,
+                    ),
+                    "bound interface method return type mismatch",
+                )?;
+                require(
+                    !is_fallible(callee) || signature.throws,
+                    "bound interface method throws effect mismatch",
+                )?;
             }
             Ok(())
         }
@@ -783,7 +994,8 @@ fn validate_instruction(module: &Module, f: &Function, i: &Instruction) -> Resul
                     || (d.is_numeric() && s.is_numeric())
                     || matches!((s, d), (T::Char, T::Int { .. }) | (T::Int { .. }, T::Char))
                     || matches!((s, d),
-                (T::Array { element: a, .. } | T::List { element: a }, T::Slice { element: b }) if a == b),
+                (T::Array { element: a, .. } | T::List { element: a }, T::Slice { element: b })
+                    if a == b || super::ir::interface_coercible(a, b)),
                 "unsupported cast/type mismatch",
             )
         }
@@ -989,7 +1201,10 @@ fn validate_instruction(module: &Module, f: &Function, i: &Instruction) -> Resul
             same(ty(*dst)?, &T::Unit)
         }
         Op::Clone { dst, src } => {
-            require(ty(*src)?.element().is_some(), "clone requires a collection")?;
+            require(
+                ty(*src)?.element().is_some() || matches!(ty(*src)?, T::Interface { .. }),
+                "clone requires a collection or interface",
+            )?;
             same(ty(*dst)?, ty(*src)?)
         }
         Op::WeakNew { dst, src } => {
@@ -1164,6 +1379,8 @@ pub(crate) fn destination(op: &Op) -> Option<Register> {
         | Op::BindMethod { dst, .. }
         | Op::MakeClosure { dst, .. }
         | Op::CoerceCallable { dst, .. }
+        | Op::CoerceInterface { dst, .. }
+        | Op::CoerceInterfaceCollection { dst, .. }
         | Op::CallValue { dst, .. }
         | Op::CollectionMap { dst, .. }
         | Op::CollectionFilter { dst, .. }
@@ -1181,6 +1398,8 @@ pub(crate) fn destination(op: &Op) -> Option<Register> {
         | Op::Cast { dst, .. }
         | Op::Call { dst, .. }
         | Op::MethodCall { dst, .. }
+        | Op::InterfaceCall { dst, .. }
+        | Op::BindInterfaceMethod { dst, .. }
         | Op::Array { dst, .. }
         | Op::Struct { dst, .. }
         | Op::Enum { dst, .. }
@@ -1216,6 +1435,8 @@ pub(crate) fn reads(op: &Op, mut visit: impl FnMut(Register)) {
         | Op::Throw { src }
         | Op::Panic { src }
         | Op::CoerceCallable { src, .. }
+        | Op::CoerceInterface { src, .. }
+        | Op::CoerceInterfaceCollection { src, .. }
         | Op::Copy { src, .. }
         | Op::Alias { src, .. }
         | Op::Wrap { src, .. }
@@ -1229,7 +1450,9 @@ pub(crate) fn reads(op: &Op, mut visit: impl FnMut(Register)) {
         | Op::WeakNew { src, .. }
         | Op::WeakGet { src, .. }
         | Op::Snapshot { src, .. } => visit(*src),
-        Op::BindMethod { receiver, .. } => visit(*receiver),
+        Op::BindMethod { receiver, .. } | Op::BindInterfaceMethod { receiver, .. } => {
+            visit(*receiver)
+        }
         Op::Binary { left, right, .. } => {
             visit(*left);
             visit(*right);
@@ -1237,6 +1460,18 @@ pub(crate) fn reads(op: &Op, mut visit: impl FnMut(Register)) {
         Op::Branch { condition, .. } => visit(*condition),
         Op::MethodCall { receiver, args, .. } => {
             visit(*receiver);
+            for src in args {
+                visit(*src);
+            }
+        }
+        Op::InterfaceCall {
+            receiver,
+            dispatch,
+            args,
+            ..
+        } => {
+            visit(*receiver);
+            visit(*dispatch);
             for src in args {
                 visit(*src);
             }
