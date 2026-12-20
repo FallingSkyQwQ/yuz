@@ -299,13 +299,13 @@ fn break_and_return_through_parallel_finalize_groups() {
 #[test]
 fn task_handles_expire_when_owner_or_group_exits() {
     let source = r#"
-        func escaped() Task[int] {
-            const task = spawn { return 5; };
-            return task;
-        }
         func main() {
-            const task = escaped();
-            task.wait();
+            var escaped = func() int { return 0; };
+            parallel {
+                const task = spawn { return 5; };
+                escaped = func() int { return task.wait(); };
+            }
+            escaped();
         }
     "#;
     let (checked, module) = compiled(source);
@@ -316,6 +316,59 @@ fn task_handles_expire_when_owner_or_group_exits() {
         reference.message.contains("task handle has expired"),
         "{reference}"
     );
+}
+
+fn rejected_task_escape(source: &str) {
+    let error = yuz::compile_checked(source).unwrap_err();
+    assert!(
+        error
+            .message
+            .contains("task handles cannot escape their owner"),
+        "expected task escape error, got {error}\n{source}"
+    );
+}
+
+#[test]
+fn task_handles_cannot_cross_static_owner_boundaries() {
+    for source in [
+        "func escaped() Task[int] { const task = spawn { return 5; }; return task.wait(); }",
+        "func take(task Task[int]) {}",
+        "struct Holder { task Task[int]; }",
+        "func main() { const f = func() Task[int] { const task = spawn { return 1; }; return task; }; }",
+        "func main() { const f = func(task Task[int]) int { return 0; }; }",
+        "func main() { const task = spawn { return 1; }; const f = func() { return task; }; }",
+        "func main() { const outer = spawn { return spawn { return 1; }; }; }",
+        "func main() { const tasks List[Task[int]] = []; }",
+        "func main() { const xs = Array[Task[int], 1]([]); }",
+        "enum Holder { task(Task[int]); }",
+        "interface Holder { func task() Task[int]; }",
+        "func id[T](x T) T { return x; } func main() { const task = spawn { return 1; }; const held = id[Task[int]](task); }",
+    ] {
+        rejected_task_escape(source);
+    }
+}
+
+#[test]
+fn local_inferred_tasks_and_wait_results_remain_allowed() {
+    yuz::compile_checked(
+        r#"
+        func fail() int throws { throw Error("boom"); }
+        func work() int throws {
+            const task = spawn { return try fail(); };
+            return try task.wait();
+        }
+        func main() {
+            const task = spawn { return 5; };
+            assert_eq(task.wait(), 5);
+            const grouped = spawn { return 7; };
+            parallel {
+                const nested = spawn { return 8; };
+                assert_eq(grouped.wait() + nested.wait(), 15);
+            }
+        }
+        "#,
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
 }
 
 #[test]

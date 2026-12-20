@@ -104,6 +104,19 @@ fn normalized_name(ty: &Type) -> &str {
         _ => name(ty),
     }
 }
+fn carries_task(ty: &Type) -> bool {
+    match ty {
+        Type::Named(name, args) => {
+            name == "Task" || name == "__taskThrows" || args.iter().any(carries_task)
+        }
+        Type::Slice(inner) | Type::Array(inner, _) | Type::Nullable(inner) => carries_task(inner),
+        Type::Function(function) => {
+            function.params.iter().any(|p| carries_task(&p.ty))
+                || carries_task(&function.return_type)
+        }
+        Type::Unit | Type::Infer | Type::Dyn(_) => false,
+    }
+}
 fn norm_eq(a: &Type, b: &Type) -> bool {
     match (a, b) {
         (Type::Named(an, aa), Type::Named(bn, ba)) => {
@@ -660,7 +673,7 @@ impl Checker<'_> {
             .collect();
         self.finish_generics(&declaration.generics, &bindings, span)?;
         let ty = Type::Named(declaration.name.clone(), args);
-        self.valid_type(&ty, span)?;
+        self.valid_type_allowing_tasks(&ty, span)?;
         Ok(ty)
     }
     fn value_function(&self, path: &[String]) -> Option<Function> {
@@ -1322,6 +1335,9 @@ impl Checker<'_> {
             self.unhandled_error,
             self.unstable.clone(),
         );
+        if *ret != Type::Infer {
+            self.valid_type(ret, span)?;
+        }
         self.ret = if *ret == Type::Infer {
             hints
                 .map(|f| (*f.return_type).clone())
@@ -1425,6 +1441,15 @@ impl Checker<'_> {
     }
 
     fn valid_type(&self, t: &Type, s: Span) -> Result<()> {
+        self.valid_type_impl(t, s, true)
+    }
+    fn valid_type_allowing_tasks(&self, t: &Type, s: Span) -> Result<()> {
+        self.valid_type_impl(t, s, false)
+    }
+    fn valid_type_impl(&self, t: &Type, s: Span, reject_tasks: bool) -> Result<()> {
+        if reject_tasks && carries_task(t) {
+            return Err(err("task handles cannot escape their owner", s));
+        }
         match t {
             Type::Named(n, a) => {
                 let arity = match n.as_str() {
@@ -1463,7 +1488,7 @@ impl Checker<'_> {
                     return Err(err("Weak target must be List or View", s));
                 }
                 for a in a {
-                    self.valid_type(a, s)?;
+                    self.valid_type_impl(a, s, reject_tasks)?;
                 }
                 let generics = self
                     .structs
@@ -1480,7 +1505,9 @@ impl Checker<'_> {
                     self.finish_generics(generics, &bindings, s)?;
                 }
             }
-            Type::Slice(t) | Type::Array(t, _) | Type::Nullable(t) => self.valid_type(t, s)?,
+            Type::Slice(t) | Type::Array(t, _) | Type::Nullable(t) => {
+                self.valid_type_impl(t, s, reject_tasks)?
+            }
             Type::Dyn(n) => {
                 if !self.interfaces.contains_key(n) {
                     return Err(err(format!("unknown interface `{n}`"), s));
@@ -1488,9 +1515,9 @@ impl Checker<'_> {
             }
             Type::Function(f) => {
                 for p in &f.params {
-                    self.valid_type(&p.ty, s)?;
+                    self.valid_type_impl(&p.ty, s, reject_tasks)?;
                 }
-                self.valid_type(&f.return_type, s)?;
+                self.valid_type_impl(&f.return_type, s, reject_tasks)?;
             }
             Type::Unit | Type::Infer => {}
         }
@@ -1709,6 +1736,9 @@ impl Checker<'_> {
                 } else {
                     Type::Unit
                 };
+                if carries_task(&actual) {
+                    return Err(err("task handles cannot escape their owner", s.span));
+                }
                 if self.infer_return && self.ret == Type::Infer {
                     self.ret = actual.clone();
                 }
@@ -2462,7 +2492,7 @@ impl Checker<'_> {
                     && context == &n
                 {
                     if inference_known(expected.unwrap()) {
-                        self.valid_type(expected.unwrap(), e.span)?;
+                        self.valid_type_allowing_tasks(expected.unwrap(), e.span)?;
                     }
                     bindings.extend(
                         definition
